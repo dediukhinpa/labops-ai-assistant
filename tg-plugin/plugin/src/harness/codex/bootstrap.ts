@@ -41,6 +41,7 @@ export const SECRETS_NOT_FOR_CODEX = [
   'TELEGRAM_WEBHOOK_TOKEN',
   'VOICE_TRANSCRIBER_TOKEN',
   'SUPPORT_FOLLOWUP_TOKEN',
+  'SUPPORT_REPLY_TOKEN',
 ] as const
 
 /** Файлы инструкций, которые Codex читает при создании нити (имя в CODEX_HOME и в cwd). */
