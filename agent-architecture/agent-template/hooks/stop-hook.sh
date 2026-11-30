@@ -105,4 +105,16 @@ if [ "$HK_INTERVAL" -gt 0 ] && [ $(( now - last )) -ge "$HK_INTERVAL" ]; then
 fi
 
 log "appended episodic entry and verbose line"
+
+# Страховка: сообщение оператора осталось без reply -> ход не завершается, агент получает
+# напоминание; не помогло -> ответ отправляет плагин (см. reply_guard.py). Только её вывод
+# идёт в stdout хука. Нет скрипта (старая рабочая папка) или он упал -- ход завершается.
+GUARD="$SCRIPT_DIR/../scripts/reply_guard.py"
+if [ -f "$GUARD" ]; then
+    DECISION=$(printf '%s' "$PAYLOAD" | AGENT_WORKSPACE="$WS" python3 "$GUARD" 2>>"$HOOK_LOG") || DECISION=""
+    if [ -n "$DECISION" ]; then
+        log "reply-guard: operator message left without reply, turn continued"
+        printf '%s\n' "$DECISION"
+    fi
+fi
 exit 0

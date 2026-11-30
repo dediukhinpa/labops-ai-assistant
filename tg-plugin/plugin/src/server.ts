@@ -1184,6 +1184,15 @@ const mcpHttp = codexMode
     })
   : undefined
 
+/** Отправляет ответ агента без его участия тем же кодом, что у инструмента reply. */
+async function sendFinalReply(chatId: string, text: string): Promise<void> {
+  const result = await callTool(
+    { params: { name: 'reply', arguments: { chat_id: chatId, text } } } as Parameters<typeof callTool>[0],
+    toolDeps,
+  )
+  if (result.isError === true) throw new Error('reply tool refused the final message')
+}
+
 try {
   webhookHandle = await startWebhookServer(config, {
     ...(mcpHttp !== undefined ? { mcpHttp } : {}),
@@ -1208,6 +1217,7 @@ try {
     // call goes through, so 👀 reactions share the per-chat rate budget.
     reactToMessage: (chatId, messageId, emoji) =>
       telegramApi.setMessageReaction(chatId, messageId, emoji),
+    sendReply: sendFinalReply,
   })
 } catch (err) {
   log.error('webhook server failed to start', {
@@ -1252,13 +1262,7 @@ if (codexMode) {
         ...(memoryWriter !== undefined ? { memoryWriter } : {}),
       })
     },
-    sendReply: async (chatId, text) => {
-      const result = await callTool(
-        { params: { name: 'reply', arguments: { chat_id: chatId, text } } } as Parameters<typeof callTool>[0],
-        toolDeps,
-      )
-      if (result.isError === true) throw new Error('reply tool refused the final message')
-    },
+    sendReply: sendFinalReply,
     react: (chatId, messageId, emoji) => telegramApi.setMessageReaction(chatId, messageId, emoji),
   })
   const driver = codexDriver

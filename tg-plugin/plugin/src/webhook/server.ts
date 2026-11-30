@@ -27,6 +27,7 @@ import {
   AskUserQuestionAnswerSchema,
   AskUserQuestionRequestSchema,
   ReactRouteRequestSchema,
+  ReplyRouteRequestSchema,
   WebhookPayloadSchema,
   type AskUserQuestionAnswer,
   type AskUserQuestionRequest,
@@ -55,6 +56,10 @@ const ASK_BODY_LIMIT_BYTES = 64 * 1024
 // Read-receipt bodies are tiny ({chat_id, message_id, emoji}); 4 KB is
 // generous and keeps the route cheap to abuse-proof.
 const REACT_BODY_LIMIT_BYTES = 4 * 1024
+// Досылаемый ответ - целое сообщение агента, иногда длинный отчёт.
+const REPLY_BODY_LIMIT_BYTES = 256 * 1024
+// Сколько последних досланных ответов помнить, чтобы не отправить их дважды.
+const MAX_DELIVERED_KEYS = 200
 const DEFAULT_AGENT_ID = 'labops-channel'
 
 // Margin added on top of the configured AskUserQuestion timeout to set
@@ -171,6 +176,9 @@ export interface WebhookDeps {
   // plugin". Optional so tests/legacy paths can omit; when absent the route
   // answers 503 and the hook degrades to a no-op (no read receipt, no crash).
   reactToMessage?: (chatId: string, messageId: number, emoji: string) => Promise<void>
+  // Маршрут /hooks/reply: отправка тем же кодом, что у инструмента reply. Бросает ошибку,
+  // если сообщение не ушло. Не передан - маршрут отвечает 503, хук повторит позже.
+  sendReply?: (chatId: string, text: string) => Promise<void>
   // Харнес Codex: инструменты канала по MCP over HTTP (маршрут /mcp), см.
   // harness/codex/mcp-http.ts. Доступ проверяет сам обработчик (loopback + свой токен).
   mcpHttp?: (req: IncomingMessage, res: ServerResponse) => Promise<void>
@@ -436,6 +444,11 @@ async function handleRequest(
   // bearer + chat allowlist, then sets 👀 via deps.reactToMessage.
   if (method === 'POST' && path === '/hooks/react') {
     await handleReact(req, res, deps, webhookToken)
+    return
+  }
+
+  if (method === 'POST' && path === '/hooks/reply') {
+    await handleReplyFallback(req, res, deps, webhookToken)
     return
   }
 
@@ -753,6 +766,89 @@ function authGate(
     return false
   }
   return true
+}
+
+type DeliveryState = 'in_flight' | 'delivered'
+
+// Состояние досылки живёт вместе с deps сервера: у каждого сервера (и теста) своё.
+const deliveriesByDeps = new WeakMap<WebhookDeps, Map<string, DeliveryState>>()
+
+function deliveriesOf(deps: WebhookDeps): Map<string, DeliveryState> {
+  const known = deliveriesByDeps.get(deps)
+  if (known !== undefined) return known
+  const created = new Map<string, DeliveryState>()
+  deliveriesByDeps.set(deps, created)
+  return created
+}
+
+/**
+ * POST /hooks/reply: отправляет оператору ответ, который агент не отправил сам.
+ *
+ * Хук ждёт ответа всего несколько секунд и при таймауте повторит запрос, хотя Telegram мог
+ * уже принять сообщение. Поэтому повтор во время отправки получает 409 (хук попробует
+ * позже), а повтор после неё - 200 без второй отправки.
+ */
+async function handleReplyFallback(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: WebhookDeps,
+  webhookToken: string | undefined,
+): Promise<void> {
+  const { config, log, sendReply } = deps
+
+  if (!authGate(req, res, webhookToken)) return
+  if (!sendReply) {
+    reply(res, 503, { status: 'reply_unavailable' })
+    return
+  }
+
+  const parsed = await readJsonBody(
+    req,
+    res,
+    log,
+    REPLY_BODY_LIMIT_BYTES,
+    ReplyRouteRequestSchema,
+    'reply',
+  )
+  if (!parsed.ok) return
+  const { chat_id: chatId, message_id: messageId, text } = parsed.value
+
+  if (!chatIdAllowed(config, chatId)) {
+    log.warn('reply fallback chatId not in allowlist', { chat_id: chatId })
+    reply(res, 403, { error: 'chatId not in allowlist' })
+    return
+  }
+
+  const deliveries = deliveriesOf(deps)
+  const key = `${chatId}:${messageId}`
+  const known = deliveries.get(key)
+  if (known !== undefined) {
+    const status = known === 'delivered' ? 200 : 409
+    reply(res, status, { status: known })
+    return
+  }
+
+  deliveries.set(key, 'in_flight')
+  try {
+    await sendReply(chatId, text)
+  } catch (err) {
+    deliveries.delete(key)
+    log.warn('reply fallback failed', {
+      chat_id: chatId,
+      message_id: messageId,
+      error: err instanceof Error ? err.message : String(err),
+    })
+    reply(res, 502, { error: 'delivery failed' })
+    return
+  }
+  deliveries.set(key, 'delivered')
+  const oldest = deliveries.keys().next()
+  if (deliveries.size > MAX_DELIVERED_KEYS && !oldest.done) deliveries.delete(oldest.value)
+  log.warn('reply fallback delivered an answer the agent did not send', {
+    chat_id: chatId,
+    message_id: messageId,
+  })
+  reply(res, 200, { status: 'delivered' })
 }
 
 // fix/eyes-on-read (2026-05-28): POST /hooks/react — set the 👀 read

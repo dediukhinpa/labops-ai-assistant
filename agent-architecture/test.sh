@@ -234,6 +234,10 @@ echo "── 7a. sdk-guard во всех хуках (защита от реку�
 unit "session-start-hook.sh: хвост эпизодической памяти выдаётся в контекст — юнит-тест зелёный" "session-start-hook.sh: юнит-тест провален (agent-template/hooks/session-start-hook.test.sh)" bash agent-template/hooks/session-start-hook.test.sh
 unit "sdk-guard: stop/session-start/precompact выходят без побочных эффектов — юнит-тест зелёный" "sdk-guard: юнит-тест провален (agent-template/hooks/sdk-guard.test.sh)" bash agent-template/hooks/sdk-guard.test.sh
 
+unit "reply_guard.py: ответ без reply — напоминание, затем отправка через плагин — юнит-тест зелёный" \
+     "reply_guard.py: юнит-тест провален (agent-template/scripts/reply_guard.test.py)" \
+     python3 agent-template/scripts/reply_guard.test.py
+
 echo "── 7b. start-agent: проброс agent.env с placeholder-guard ──"
 # Регрессия сессии 2026-07-19: agent.env существовал, но start-agent.sh не
 # пробрасывал его в tmux-сессию → хуки не видели MCP_HOST/AGENT_BEARER даже при
