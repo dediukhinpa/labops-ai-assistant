@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# agent-tidy — безопасная уборка ЗА СОБОЙ: освобождает диск/RAM от РАЗОВОГО мусора, НЕ трогая
+# основной стек, память, секреты и ЖИВЫЕ сессии.
+#
+# По умолчанию НЕ закрывает ни одной браузерной сессии (их закрывает только agent-sweep и только
+# по явному распоряжению). Делает:
+#   1) удаляет ОСИРОТЕВШИЕ /tmp/agent-browser-chrome-* (без живого процесса);
+#   2) чистит HYGIENE_SCRATCH_DIRS по возрасту (сам каталог не удаляет);
+#   3) чистит свои логи HYGIENE_LOG_DIRS по возрасту;
+#   4) опц. (HYGIENE_PURGE_CACHES=yes) чистит общие build-кэши;
+#   5) показывает живые сессии, которые НЕ тронул.
+# НЕ трогает: second-brain/vault/opt, pii-proxy, core/ hot/ raw/ secrets/ state/ .ssh,
+#   системные логи, git-remote/bundle, сервисы, чужие процессы, живые сессии.
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+
+CONF="${HYGIENE_CONFIG:-$HOME/.config/agent-hygiene/hygiene.env}"
+# shellcheck source=/dev/null
+[ -f "$CONF" ] && . "$CONF"
+: "${HYGIENE_SCRATCH_DIRS:=}"
+: "${HYGIENE_SCRATCH_MAX_AGE_DAYS:=3}"
+: "${HYGIENE_LOG_DIRS:=}"
+: "${HYGIENE_LOG_MAX_AGE_DAYS:=14}"
+: "${HYGIENE_BROWSER_ORPHANS:=yes}"
+: "${HYGIENE_PURGE_CACHES:=no}"
+
+# Каталог безопасен для чистки ПО ВОЗРАСТУ, только если он строго под $HOME, не равен $HOME и
+# не содержит сегментов стека/памяти/секретов. Иначе пропускаем.
+is_safe_dir() {
+  local d; d="$(readlink -f -- "$1" 2>/dev/null || true)"
+  [ -n "$d" ] || return 1
+  [ "$d" != "$HOME" ] && [ "$d" != "/" ] || return 1
+  case "$d/" in
+    "$HOME"/*) : ;;
+    *) return 1 ;;
+  esac
+  case "/$d/" in
+    */.ssh/*|*/.gnupg/*|*/secrets/*|*/state/*|*/core/*|*/hot/*|*/raw/*|*/vault/*|*/.claude/*|*/.config/*|*/.local/bin/*|*/.mcp/*)
+      return 1 ;;
+  esac
+  return 0
+}
+
+clean_by_age() { # <dir> <days>
+  local d="$1" days="$2" before after
+  [ -d "$d" ] || { echo "  нет каталога, пропуск: $d"; return; }
+  if ! is_safe_dir "$d"; then echo "  НЕБЕЗОПАСНО (стек/память/секреты?), пропуск: $d"; return; fi
+  before=$(du -sm "$d" 2>/dev/null | cut -f1); before=${before:-0}
+  # удаляем только записи верхнего уровня старше N дней; сам каталог остаётся
+  find "$d" -mindepth 1 -maxdepth 1 -mtime "+$days" -exec rm -rf -- {} + 2>/dev/null || true
+  after=$(du -sm "$d" 2>/dev/null | cut -f1); after=${after:-0}
+  echo "  $d: $(( before - after ))M освобождено (было ${before}M, старше ${days}д)"
+}
+
+echo "== 1. Осиротевшие временные профили Chrome в /tmp (диск) =="
+if [ "$HYGIENE_BROWSER_ORPHANS" = yes ]; then
+  live=$(ps -u "$(id -un)" -o args 2>/dev/null | grep -oE "/tmp/agent-browser-chrome-[A-Za-z0-9-]+" | sort -u)
+  removed=0; freed=0
+  for dd in /tmp/agent-browser-chrome-*; do
+    [ -d "$dd" ] || continue
+    if printf "%s\n" "$live" | grep -qxF "$dd"; then
+      echo "  занят живым chrome, пропуск: $(basename "$dd")"
+    else
+      sz=$(du -sm "$dd" 2>/dev/null | cut -f1); sz=${sz:-0}
+      rm -rf -- "$dd" && { echo "  удалён сирота: $(basename "$dd") (~${sz}M)"; freed=$((freed+sz)); removed=$((removed+1)); }
+    fi
+  done
+  echo "  сирот удалено: $removed (~${freed}M)"
+else
+  echo "  отключено (HYGIENE_BROWSER_ORPHANS=no)"
+fi
+
+echo "== 2. Scratch-каталоги по возрасту (диск) =="
+if [ -n "$HYGIENE_SCRATCH_DIRS" ]; then
+  for d in $HYGIENE_SCRATCH_DIRS; do clean_by_age "$(eval echo "$d")" "$HYGIENE_SCRATCH_MAX_AGE_DAYS"; done
+else echo "  HYGIENE_SCRATCH_DIRS пуст — нечего чистить"; fi
+
+echo "== 3. Свои логи по возрасту (диск) =="
+if [ -n "$HYGIENE_LOG_DIRS" ]; then
+  for d in $HYGIENE_LOG_DIRS; do
+    d="$(eval echo "$d")"
+    if [ -d "$d" ] && is_safe_dir "$d"; then
+      n=$(find "$d" -mindepth 1 -maxdepth 1 -type f -mtime "+$HYGIENE_LOG_MAX_AGE_DAYS" -print 2>/dev/null | wc -l)
+      find "$d" -mindepth 1 -maxdepth 1 -type f -mtime "+$HYGIENE_LOG_MAX_AGE_DAYS" -delete 2>/dev/null || true
+      echo "  $d: удалено логов старше ${HYGIENE_LOG_MAX_AGE_DAYS}д: $n"
+    else echo "  пропуск (нет/небезопасно): $d"; fi
+  done
+else echo "  HYGIENE_LOG_DIRS пуст — логи не трогаю"; fi
+
+echo "== 4. Build-кэши (опционально) =="
+if [ "$HYGIENE_PURGE_CACHES" = yes ]; then
+  command -v pip >/dev/null && { pip cache purge >/dev/null 2>&1 && echo "  pip cache purge: ок" || true; }
+  command -v npm >/dev/null && { npm cache clean --force >/dev/null 2>&1 && echo "  npm cache clean: ок" || true; }
+else echo "  отключено (HYGIENE_PURGE_CACHES=no) — build-кэши не трогаю"; fi
+
+echo "== 5. Живые браузерные сессии (НЕ тронуты) =="
+if command -v agent-browser >/dev/null; then
+  agent-browser session list 2>/dev/null | grep -viE "active session" | sed -E "s/^[[:space:]]*→?[[:space:]]*//" | awk "NF{print \"  живая сессия (не трогаю): \" \$1}" || true
+  echo "  (закрыть сессию можно только явно: agent-sweep --yes [session])"
+else echo "  agent-browser не установлен"; fi
+
+echo "[agent-tidy] готово. Стек, память, секреты, state, logs сервисов, живые сессии — не тронуты."
