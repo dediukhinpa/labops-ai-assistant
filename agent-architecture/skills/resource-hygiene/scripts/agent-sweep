@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# agent-sweep — ЗАКРЫВАЕТ лишние браузерные сессии, КРОМЕ защищённых (HYGIENE_PROTECT_SESSIONS).
+#
+# ВНИМАНИЕ: закрытие сессий — НЕ рутина. В сессии может работать другой агент, или это нужный
+# залогиненный вход. Запускай ТОЛЬКО по явному распоряжению пользователя (поэтому нужен --yes).
+#   agent-sweep --yes                 # закрыть все лишние, кроме защищённых
+#   agent-sweep --yes <s1> <s2> ...   # закрыть только указанные (защищённые всё равно не тронет)
+# Для рутинной безопасной уборки используй agent-tidy (он сессии НЕ трогает).
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+
+CONF="${HYGIENE_CONFIG:-$HOME/.config/agent-hygiene/hygiene.env}"
+# shellcheck source=/dev/null
+[ -f "$CONF" ] && . "$CONF"
+: "${HYGIENE_PROTECT_SESSIONS:=}"
+
+if [ "${1:-}" != "--yes" ]; then
+  echo "agent-sweep закрывает ЖИВЫЕ сессии — запускай только по явному распоряжению пользователя:" >&2
+  echo "  agent-sweep --yes [session...]   (защищённые сессии не трогаются)" >&2
+  exit 2
+fi
+shift
+want=("$@")  # конкретные сессии (если заданы)
+
+command -v agent-browser >/dev/null || { echo "agent-browser не установлен"; exit 1; }
+
+protected() { for p in $HYGIENE_PROTECT_SESSIONS; do [ "$1" = "$p" ] && return 0; done; return 1; }
+wanted() { [ ${#want[@]} -eq 0 ] && return 0; for w in "${want[@]}"; do [ "$1" = "$w" ] && return 0; done; return 1; }
+
+sessions=$(agent-browser session list 2>/dev/null | grep -viE "active session" | sed -E "s/^[[:space:]]*→?[[:space:]]*//" | awk "NF{print \$1}")
+closed=0
+for s in $sessions; do
+  if protected "$s"; then echo "защищена, пропуск: $s"; continue; fi
+  if ! wanted "$s"; then echo "не в списке, пропуск: $s"; continue; fi
+  if agent-browser --session "$s" close >/dev/null 2>&1; then echo "закрыта: $s"; closed=$((closed+1)); fi
+done
+echo "[agent-sweep] закрыто сессий: $closed; защищённые ($HYGIENE_PROTECT_SESSIONS) не тронуты."

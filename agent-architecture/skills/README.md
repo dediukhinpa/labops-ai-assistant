@@ -31,6 +31,8 @@ it when the description matches.
 | `second_brain-doctor` | Diagnose the agent's second_brain setup end to end; output is redacted. | second_brain |
 | `local-voice` | Transcribe voice/audio files (`.ogg`) with the local voice-transcriber service (faster-whisper); audio never leaves the host. | `VOICE_TRANSCRIBER_TOKEN` |
 | `agent-browser` | Browser automation CLI (Chrome/Chromium via CDP). Navigate, click, fill forms, screenshot. | `agent-browser` binary + Chrome, installed by `install.sh` (step 2e) |
+| `egress-browser` | Reach sites that block this server's IP (WAF 403 / geo-block) via a clean-IP egress VPS over an SSH SOCKS tunnel; one fingerprinted shared browser session (`egress-web`). Config-driven, no hardcoded IPs/keys. | a clean-IP VPS + `agent-browser` |
+| `resource-hygiene` | Agent cleans up after itself safely: free disk/RAM from its own throwaway (scratch by age, own logs, dead browser temp profiles) without touching the stack, memory, secrets or live sessions. `agent-tidy` never closes live sessions. | - |
 
 | `deep-research` | Cited, cross-checked research report with stated confidence and gaps. | web search; perplexity-research skill optional |
 | `report-generator` | Formatted report from numbers, tables and metrics. | - |

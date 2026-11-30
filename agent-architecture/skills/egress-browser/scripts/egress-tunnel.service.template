@@ -1,0 +1,19 @@
+# egress-tunnel.service — systemd-юнит SSH-туннеля до VPS-трубы.
+# Плейсхолдеры подставляет setup-egress.sh из egress.env; результат кладётся под root в
+# /etc/systemd/system/egress-tunnel.service, затем: systemctl daemon-reload; systemctl enable --now egress-tunnel
+[Unit]
+Description=SOCKS egress tunnel to clean-IP VPS (browser egress for geo/WAF-blocked sites)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=__AGENT_USER__
+ExecStart=/usr/bin/ssh -NT \
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 \
+  -i __KEY__ -D 127.0.0.1:__PORT__ __VPS_USER__@__VPS_HOST__
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

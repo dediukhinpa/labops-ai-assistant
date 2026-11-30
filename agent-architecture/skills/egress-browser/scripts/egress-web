@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# egress-web — единая безопасная обёртка над agent-browser для сайтов, которые блокируют IP
+# сервера. Форвардит любую команду agent-browser в общий сеанс $EGRESS_SESSION, который ВСЕГДА
+# стартует с --proxy (egress через чистый IP VPS по SSH-туннелю) + подогнанный отпечаток.
+# Chromium при недоступном прокси НЕ ходит напрямую — реальный IP сервера не утечёт.
+# Агенты обязаны ходить на заблокированные сайты ТОЛЬКО через эту команду, НИКОГДА через голый
+# agent-browser: пустой сеанс стартует без прокси => IP сервера => WAF.
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+
+CONF="${EGRESS_CONFIG:-$HOME/.config/egress-browser/egress.env}"
+# shellcheck source=/dev/null
+[ -f "$CONF" ] && . "$CONF"
+
+SESS="${EGRESS_SESSION:-egress}"
+PORT="${EGRESS_SOCKS_PORT:-1080}"
+PROXY="socks5://127.0.0.1:${PORT}"
+UA="${EGRESS_UA:-Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36}"
+INIT="${EGRESS_INIT:-$HOME/.agent-browser/egress-stealth.js}"
+
+# ЗАЩИТА: нельзя закрыть общий залогиненный сеанс.
+case "${1:-}" in
+  close|--all)
+    echo "[egress-web] 'close' запрещён: '$SESS' — общий залогиненный сеанс (потеряется вход и прокси). Закрыть вкладку — egress-web tab close." >&2
+    exit 2;;
+esac
+
+session_alive() { agent-browser session list 2>/dev/null | grep -qE "(^|[[:space:]])${SESS}([[:space:]]|$)"; }
+
+if ! session_alive; then
+  init_args=()
+  [ -f "$INIT" ] && init_args=(--init-script "$INIT")
+  agent-browser --session "$SESS" \
+    --proxy "$PROXY" --user-agent "$UA" \
+    --args "--disable-blink-features=AutomationControlled,--lang=ru-RU,--window-size=1920,1080,--force-webrtc-ip-handling-policy=disable_non_proxied_udp" \
+    "${init_args[@]}" --color-scheme light --restore "$SESS" \
+    open about:blank >/dev/null 2>&1
+  agent-browser --session "$SESS" set viewport 1920 1080 >/dev/null 2>&1 || true
+fi
+
+if [ "$#" -eq 0 ]; then
+  echo "[egress-web] сеанс '$SESS' готов (прокси вшит, egress через туннель). Примеры: egress-web open <url> | egress-web snapshot -i | egress-web read"
+  exit 0
+fi
+exec agent-browser --session "$SESS" "$@"
