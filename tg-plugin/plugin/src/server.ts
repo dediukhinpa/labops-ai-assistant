@@ -123,6 +123,7 @@ import {
 import { MediaConsent } from './channel/media-consent.js'
 import { sendChannelNotification } from './channel/notify.js'
 import { createClientRelayFromEnv } from './telegram/client-relay.js'
+import { createSupportReplyFromEnv, registerSupportReply } from './telegram/support-reply.js'
 import { createTimedTelegramFetch } from './telegram/timed-fetch.js'
 import { syncCommandMenu } from './telegram/command-menu.js'
 import { AlbumBuffer } from './telegram/album-buffer.js'
@@ -338,6 +339,11 @@ if (env.TELEGRAM_WEBHOOK_TOKEN) {
 if (env.VOICE_TRANSCRIBER_TOKEN) {
   logSecrets.push(env.VOICE_TRANSCRIBER_TOKEN)
   crashSecrets.push(env.VOICE_TRANSCRIBER_TOKEN)
+}
+const supportReplyToken = process.env.SUPPORT_REPLY_TOKEN?.trim()
+if (supportReplyToken) {
+  logSecrets.push(supportReplyToken)
+  crashSecrets.push(supportReplyToken)
 }
 const log = createLogger('labops-channel', { secrets: logSecrets, stream: stderrSink })
 
@@ -774,6 +780,20 @@ const choiceDialog: ChoiceDialogRelay | undefined =
     : undefined
 const stopChoiceDialog = choiceDialog?.start(CHOICE_POLL_MS)
 if (choiceDialog !== undefined) log.info('choice-dialog relay enabled', { session: choiceSession })
+
+// Ответ клиенту поддержки кнопками (SUPPORT_REPLY_* из channel.env). Регистрируется первым:
+// общий обработчик кнопок ниже не передаёт нажатия дальше, а фильтр multichat на Codex
+// отбрасывает сообщения групп.
+const supportReply = createSupportReplyFromEnv(process.env, {
+  botId: () => botIdentity.id,
+  telegramApi,
+  redact: text => redactSecrets(text, apiSecrets),
+  log,
+})
+if (supportReply !== undefined) {
+  registerSupportReply(bot, supportReply)
+  log.info('support reply buttons enabled')
+}
 
 // Adapt grammY's Context to our structural CallbackQueryLike. grammY's
 // answerCallbackQuery returns Promise<true>; the structural type expects

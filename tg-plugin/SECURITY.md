@@ -38,8 +38,8 @@ On a swarm that runs on Codex CLI the plugin is the agent's main process and sta
 - The channel tools are served to Codex as MCP over HTTP on the plugin's internal
   `127.0.0.1:6000+` webhook server (`/mcp`), protected by a random Bearer token that is generated
   at every start and kept only in memory and in the Codex child's environment.
-- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_TOKEN`, `VOICE_TRANSCRIBER_TOKEN` and
-  `SUPPORT_FOLLOWUP_TOKEN` are removed from the environment Codex (and every command the model
+- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_TOKEN`, `VOICE_TRANSCRIBER_TOKEN`,
+  `SUPPORT_FOLLOWUP_TOKEN` and `SUPPORT_REPLY_TOKEN` are removed from the environment Codex (and every command the model
   runs) receives.
 - Codex runs with `approval_policy = "never"` and `sandbox_mode = "danger-full-access"`; approval
   requests, if any arrive, are declined. Run agents as a dedicated non-root user without sudo.
