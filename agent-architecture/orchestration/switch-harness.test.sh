@@ -61,6 +61,8 @@ check "полный прогон claude→codex -> rc 0" eq "$?" "0"
 check "swarm.env переключён на codex" eq "$(harness_of "$lab")" "codex"
 check "codex config.toml отрендерен" eq "$([ -f "$lab/$AG/.codex/config.toml" ] && echo y)" "y"
 check "идентичность codex посеяна" eq "$([ -f "$lab/$AG/.claude/AGENTS.src.md" ] && echo y)" "y"
+check "вход ChatGPT — ссылка на общий вход роя" \
+  eq "$(readlink "$lab/$AG/.codex/auth.json")" "$lab/shared/codex/auth.json"
 check "память сохранена при переходе" \
   eq "$(grep -c 'ФАКТ-ПАМЯТИ-SW-4242' "$lab/$AG/.claude/core/USER.md")" "1"
 check "бэкап создан" eq "$([ -d "$lab/shared/backups" ] && echo y)" "y"
@@ -91,6 +93,83 @@ check "реальный путь: codex-конфиг убран откатом" 
   eq "$([ -e "$lab/$AG/.codex/config.toml" ] && echo y || echo n)" "n"
 check "реальный путь: память цела" \
   eq "$(grep -c 'ФАКТ-ПАМЯТИ-SW-4242' "$lab/$AG/.claude/core/USER.md")" "1"
+
+# 9. Откат возвращает то, чего нет в архиве: симлинк node_modules плагина и .git в рабочей папке.
+read -r lab home <<<"$(real_lab 9)"
+mkdir -p "$TMP/nm" "$lab/$AG/.claude/labops-tg-plugin/plugin" "$lab/$AG/.claude/work/.git"
+ln -s "$TMP/nm" "$lab/$AG/.claude/labops-tg-plugin/plugin/node_modules"
+echo 'ref: refs/heads/main' > "$lab/$AG/.claude/work/.git/HEAD"
+CLAUDE_LAB="$lab" HOME="$home" SKIP_LOGIN=1 SKIP_PII_PROXY=1 SKIP_RUNTIME_INSTALL=1 \
+  SWITCH_UNITCTL=false bash "$SWITCH" codex >/dev/null 2>&1
+check "откат вернул swarm.env (папки с node_modules и .git)" eq "$(harness_of "$lab")" "claude"
+check "откат сохранил симлинк node_modules плагина" \
+  eq "$(readlink "$lab/$AG/.claude/labops-tg-plugin/plugin/node_modules")" "$TMP/nm"
+check "откат сохранил .git рабочей папки" \
+  eq "$(cat "$lab/$AG/.claude/work/.git/HEAD" 2>/dev/null)" "ref: refs/heads/main"
+
+# 10. Отключённый оператором агент (юнит disabled, watchdog нет) не роняет перевод: папка
+#     конвертируется, но stop/restart зовутся только для работающего агента.
+read -r lab home <<<"$(real_lab 10)"
+OFF="swhoff"
+env -i PATH="$PATH" HOME="$home" CLAUDE_LAB="$lab" NONINTERACTIVE=1 ENABLE_ALL=n CONFIRM=y \
+  AGENT_NAME="$OFF" LANGUAGE=Russian COMMIT_LANGUAGE=English GITHUB_USERNAME=op \
+  MCP_HOST=127.0.0.1 AGENT_BEARER=bearer-x AGENT_SCOPES=decisions \
+  bash "$ROOT/agent-template/install.sh" >/dev/null 2>&1
+cat > "$TMP/sysctl-off" <<SH
+#!/usr/bin/env bash
+[ "\$1 \$2" = "is-enabled claude-agent-$OFF.service" ] && { echo disabled; exit 1; }
+exit 1
+SH
+cat > "$TMP/unitctl" <<SH
+#!/usr/bin/env bash
+echo "\$1 \$2" >> "$TMP/unitctl.log"
+[ "\$2" != "$OFF" ]
+SH
+chmod +x "$TMP/sysctl-off" "$TMP/unitctl"
+CLAUDE_LAB="$lab" HOME="$home" SKIP_LOGIN=1 SKIP_PII_PROXY=1 SKIP_RUNTIME_INSTALL=1 \
+  SWITCH_SYSTEMCTL="$TMP/sysctl-off" SWITCH_UNITCTL="$TMP/unitctl" \
+  bash "$SWITCH" codex >/dev/null 2>&1
+check "отключённый агент не роняет перевод -> rc 0" eq "$?" "0"
+check "отключённого агента не останавливали и не запускали" \
+  eq "$(grep -c " $OFF\$" "$TMP/unitctl.log")" "0"
+check "работающий агент перезапущен" eq "$(grep -c "^restart $AG\$" "$TMP/unitctl.log")" "1"
+check "папка отключённого агента сконвертирована" \
+  eq "$([ -f "$lab/$OFF/.codex/config.toml" ] && echo y)" "y"
+
+# 11. pii-proxy: прокси агента ведёт к ChatGPT, а settings.json claude остаётся без прокси
+#     (pii-setup.sh agent зовётся после флипа). systemctl — заглушка, сеть не нужна.
+pii_run() {   # <lab> <home> <SWITCH_UNITCTL>
+  CLAUDE_LAB="$1" HOME="$2" SKIP_LOGIN=1 SKIP_RUNTIME_INSTALL=1 SWITCH_UNITCTL="$3" \
+    PII_RUNTIME_DIR="$2/rt" PII_CONFIG_DIR="$2/cfg" PII_UNIT_DIR="$2/units" PII_SKIP_BUILD=1 \
+    PII_SYSTEMCTL="$TMP/pii-sysctl" PII_TESSERACT_CMD="$TMP/none" bash "$SWITCH" codex >/dev/null 2>&1
+}
+printf '#!/usr/bin/env bash\necho "$*" >> "%s"\n' "$TMP/pii-sysctl.log" > "$TMP/pii-sysctl"
+chmod +x "$TMP/pii-sysctl"
+read -r lab home <<<"$(real_lab 11)"
+pii_run "$lab" "$home" true
+check "перевод с pii-proxy -> rc 0" eq "$?" "0"
+envf="$lab/$AG/.claude/secrets/pii-proxy.env"
+port="$(sed -n 's/^PII_PROXY_PORT=//p' "$envf")"
+check "upstream прокси — ChatGPT" \
+  eq "$(sed -n 's/^PII_PROXY_UPSTREAM=//p' "$envf")" "https://chatgpt.com"
+check "config.toml ходит через этот прокси" \
+  eq "$(grep -c "127.0.0.1:$port/backend-api/codex" "$lab/$AG/.codex/config.toml")" "1"
+check "settings.json claude без ANTHROPIC_BASE_URL" \
+  eq "$(grep -c 'ANTHROPIC_BASE_URL' "$lab/$AG/.claude/settings.json")" "0"
+
+# 12. Откат с уже существовавшим прокси: upstream claude вернулся, прокси перезапущен.
+read -r lab home <<<"$(real_lab 12)"
+mkdir -p "$lab/$AG/.claude/secrets"
+printf 'PII_PROXY_PORT=6377\nPII_PROXY_UPSTREAM=https://api.anthropic.com\n' \
+  > "$lab/$AG/.claude/secrets/pii-proxy.env"
+: > "$TMP/pii-sysctl.log"
+pii_run "$lab" "$home" false
+check "откат с прокси -> rc 1" eq "$?" "1"
+check "откат вернул upstream claude" \
+  eq "$(sed -n 's/^PII_PROXY_UPSTREAM=//p' "$lab/$AG/.claude/secrets/pii-proxy.env")" \
+  "https://api.anthropic.com"
+check "откат перезапустил прокси" \
+  eq "$(grep -c "try-restart labops-pii-proxy@$AG.service" "$TMP/pii-sysctl.log")" "1"
 
 echo "switch-harness.test.sh: $PASS ok, $FAIL fail"
 [ "$FAIL" -eq 0 ]

@@ -376,6 +376,25 @@ upgrade_media_policy() {   # <env-file>
   fi
 }
 
+# Адреса бэкендов моделей по харнесам.
+UPSTREAM_CLAUDE="https://api.anthropic.com"
+UPSTREAM_CODEX="https://chatgpt.com"
+
+# align_upstream <env-file> <upstream> — env-файл прокси пережил перевод роя на другой харнес:
+# адрес бэкенда в нём от прежнего, и каждый ход модели падал бы. Меняем только между двумя
+# штатными адресами; свой адрес оператора не трогаем. 0 — адрес изменён, нужен рестарт прокси.
+align_upstream() {
+  local cur
+  cur="$(sed -n 's/^PII_PROXY_UPSTREAM=//p' "$1" | tail -n 1)"
+  [ "$cur" != "$2" ] || return 1
+  case "$cur" in
+    "$UPSTREAM_CLAUDE"|"$UPSTREAM_CODEX") ;;
+    *) warn "env прокси: нестандартный PII_PROXY_UPSTREAM=$cur — оставляю (ожидался $2)"; return 1 ;;
+  esac
+  sed -i "s|^PII_PROXY_UPSTREAM=.*|PII_PROXY_UPSTREAM=$2|" "$1"
+  ok "env прокси: upstream $cur → $2"
+}
+
 warn_no_tesseract_agent() {
   warn "агент $1: media-masker не подключён, фото и PDF модели не передаются (strip)."
   warn "Поставьте Tesseract и выполните pii-setup.sh host, затем повторите agent $1."
@@ -383,7 +402,7 @@ warn_no_tesseract_agent() {
 
 cmd_agent() {
   local agent="${1:?использование: pii-setup.sh agent <agent-id>}" env_file port token_file ws settings
-  local harness upstream
+  local harness upstream restart=0
   if ! pii_enabled; then warn_disabled; return 0; fi
   [[ "$agent" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "недопустимое имя агента: $agent"
   harness="$(harness_current)" || die "не прочитать харнес роя"
@@ -393,9 +412,9 @@ cmd_agent() {
     # Codex при входе через ChatGPT ходит на chatgpt.com/backend-api/codex/responses; прокси
     # передаёт путь как есть. settings.json у Codex нет: адрес прокси — model_provider в
     # config.toml, его вписывает рендер воркспейса (PII_PROXY_URL).
-    upstream="https://chatgpt.com"
+    upstream="$UPSTREAM_CODEX"
   else
-    upstream="https://api.anthropic.com"
+    upstream="$UPSTREAM_CLAUDE"
     [ -f "$settings" ] || die "нет $settings - сначала создайте воркспейс агента"
   fi
   token_file="$CONFIG_DIR/pseudonymizer.token"
@@ -406,6 +425,7 @@ cmd_agent() {
   if [ -s "$env_file" ]; then
     note "env-файл прокси уже есть - оставляю: $env_file"
     upgrade_media_policy "$env_file"
+    if align_upstream "$env_file" "$upstream"; then restart=1; fi
   else
     port="$(pii_pick_port "$agent")" || die "нет свободного порта в диапазоне ${PII_PROXY_BASE_PORT}+"
     umask 077
@@ -439,6 +459,11 @@ cmd_agent() {
   ucmd daemon-reload
   ucmd enable --now "labops-pii-proxy@$agent.service" \
     || warn "не удалось запустить labops-pii-proxy@$agent (watchdog попробует сам)"
+  # enable --now не трогает уже работающий юнит: без рестарта он держал бы прежний адрес.
+  if [ "$restart" = "1" ]; then
+    ucmd restart "labops-pii-proxy@$agent.service" \
+      || warn "не перезапустил labops-pii-proxy@$agent — прокси держит прежний адрес бэкенда"
+  fi
   if [ "$harness" = "codex" ]; then
     # Хука SessionEnd для сервиса нет: таблицу замен нити чистит срок хранения сервиса.
     ok "pii-proxy агента: http://127.0.0.1:$port → $upstream (адрес войдёт в config.toml)"
