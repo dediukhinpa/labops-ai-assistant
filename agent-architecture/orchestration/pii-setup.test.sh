@@ -149,6 +149,21 @@ grep -qx 'PII_PROXY_UPSTREAM=https://chatgpt.com' "$cxenv" || fail "codex: upstr
 grep -q 'enable --now labops-pii-proxy@cx.service' "$TMP/systemctl.log" || fail "codex: юнит не включён"
 grep -qx 'PII_PROXY_UPSTREAM=https://api.anthropic.com' "$CLAUDE_LAB/alpha/.claude/secrets/pii-proxy.env" \
   || fail "claude-агент потерял upstream Anthropic"
+
+# 5b. env-файл пережил перевод роя на codex: штатный адрес меняется и прокси перезапускается;
+# повтор ничего не делает; свой адрес оператора остаётся.
+betaenv="$CLAUDE_LAB/beta/.claude/secrets/pii-proxy.env"
+: > "$TMP/systemctl.log"
+bash "$HERE/pii-setup.sh" agent beta >/dev/null 2>&1 || fail "codex: agent beta упал"
+grep -qx 'PII_PROXY_UPSTREAM=https://chatgpt.com' "$betaenv" || fail "codex: старый upstream остался"
+grep -qx -- '--user restart labops-pii-proxy@beta.service' "$TMP/systemctl.log" \
+  || fail "codex: прокси не перезапущен после смены адреса"
+: > "$TMP/systemctl.log"
+bash "$HERE/pii-setup.sh" agent beta >/dev/null 2>&1
+grep -q 'restart labops-pii-proxy@beta' "$TMP/systemctl.log" && fail "лишний рестарт прокси"
+sed -i 's|^PII_PROXY_UPSTREAM=.*|PII_PROXY_UPSTREAM=https://gw.example|' "$betaenv"
+bash "$HERE/pii-setup.sh" agent beta >/dev/null 2>&1 || fail "codex: свой адрес уронил agent"
+grep -qx 'PII_PROXY_UPSTREAM=https://gw.example' "$betaenv" || fail "свой адрес оператора перезаписан"
 rm -f "$CLAUDE_LAB/shared/swarm.env"
 
 # 6. Имена агентов в исключениях маскирования: латиница и кириллица, ручные слова целы,
