@@ -49,6 +49,16 @@ export const ReactRouteRequestSchema = z.object({
 })
 export type ReactRouteRequest = z.infer<typeof ReactRouteRequestSchema>
 
+// POST /hooks/reply: страховка Stop-хука (agent-template/scripts/reply_guard.py) досылает
+// ответ, который агент написал в сессии, но не отправил через reply. chat_id + message_id
+// сообщения оператора - ключ от повторной отправки.
+export const ReplyRouteRequestSchema = z.object({
+  chat_id: z.string().min(1),
+  message_id: z.string().min(1),
+  text: z.string().min(1),
+})
+export type ReplyRouteRequest = z.infer<typeof ReplyRouteRequestSchema>
+
 // Tool args - download_attachment. chat_id is required so the tool can
 // gate the download through the chat allowlist — without it, Claude could
 // be tricked into fetching an arbitrary file_id (e.g. one leaked into a

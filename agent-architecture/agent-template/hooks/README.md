@@ -16,6 +16,20 @@ so the harness is never stalled.
 | `precompact-hook.sh` | `PreCompact` | Snapshot `core/active/episodic.md` to `core/active/pre-compact/recent-<ts>.md`; keep newest `KEEP_SNAPSHOTS` (default 10); then `scripts/brain-flush.sh --reason precompact`. |
 | `heartbeat-hook.sh` | SessionStart, UserPromptSubmit, Pre/PostToolUse, Notification, Stop | Touch `state/heartbeat` -- the watchdog reads it as the liveness signal. |
 
+### Lost replies (`scripts/reply_guard.py`)
+
+`stop-hook.sh` ends with `reply_guard.py`. It reads the session transcript and looks for a
+direct-chat Telegram message with no successful `reply` after it:
+
+1. first Stop -- the answer is saved to `state/reply-guard.json`, the turn is continued
+   (`decision: block`) and the agent is told to call `reply`;
+2. still no `reply` -- the saved answer is sent by the plugin (`POST /hooks/reply`, same code
+   as the tool). A failed delivery is retried on later Stops, including after a restart.
+
+Groups and service runs (`source="webhook"`) are skipped. Turn it off with `REPLY_GUARD=off`.
+Not covered: an agent that sends only "working on it" through `reply` and writes the result
+in the session.
+
 `SessionEnd` runs `scripts/brain-flush.sh --reason session-end` directly (no wrapper hook).
 
 Recall under a task is not a hook: `CLAUDE.md` tells the agent to query the shared
