@@ -54,7 +54,8 @@ clean_by_age() { # <dir> <days>
 
 echo "== 1. Осиротевшие временные профили Chrome в /tmp (диск) =="
 if [ "$HYGIENE_BROWSER_ORPHANS" = yes ]; then
-  live=$(ps -u "$(id -un)" -o args 2>/dev/null | grep -oE "/tmp/agent-browser-chrome-[A-Za-z0-9-]+" | sort -u)
+  # || true: без живых chrome grep ничего не находит и под set -e/pipefail оборвал бы уборку
+  live=$(ps -u "$(id -un)" -o args 2>/dev/null | grep -oE "/tmp/agent-browser-chrome-[A-Za-z0-9-]+" | sort -u || true)
   removed=0; freed=0
   for dd in /tmp/agent-browser-chrome-*; do
     [ -d "$dd" ] || continue
