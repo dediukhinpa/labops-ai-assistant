@@ -51,6 +51,10 @@ bash orchestration/switch-harness.sh codex --dry-run # показать план
    Доки памяти (`core/AGENTS.md`, `USER.md`, `rules.md`, `TOOLS.md`) при переходе на claude
    правятся на месте (`harness_reverse_adapt_core` → `adapt --reverse`); в сторону codex их
    адаптирует сам установщик. Упоминания путей/подагентов, без потери содержимого.
+   На codex вход агента привязывается ссылками к общему `shared/codex` (`codex_link_shared_auth`).
+   Свой раздел о канале в `CLAUDE.md` должен начинаться с заголовка
+   `## Talking to the operator (channel)` (дальше текст любой): иначе конвертер его не найдёт и
+   остановит перевод ещё до остановки агентов.
 8. **Переподъём агентов на новый харнес** и проверка готовности (webhook-порт, auth-state,
    health). Делается **без sudo** (у пользователя-агента его может не быть на `systemctl`):
    стоп — `stop-agent.sh` (ставит `agent_stop_mark`, снимает сессию/драйвер/канал); «рестарт» —

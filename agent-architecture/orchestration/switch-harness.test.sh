@@ -61,6 +61,8 @@ check "полный прогон claude→codex -> rc 0" eq "$?" "0"
 check "swarm.env переключён на codex" eq "$(harness_of "$lab")" "codex"
 check "codex config.toml отрендерен" eq "$([ -f "$lab/$AG/.codex/config.toml" ] && echo y)" "y"
 check "идентичность codex посеяна" eq "$([ -f "$lab/$AG/.claude/AGENTS.src.md" ] && echo y)" "y"
+check "вход ChatGPT — ссылка на общий вход роя" \
+  eq "$(readlink "$lab/$AG/.codex/auth.json")" "$lab/shared/codex/auth.json"
 check "память сохранена при переходе" \
   eq "$(grep -c 'ФАКТ-ПАМЯТИ-SW-4242' "$lab/$AG/.claude/core/USER.md")" "1"
 check "бэкап создан" eq "$([ -d "$lab/shared/backups" ] && echo y)" "y"

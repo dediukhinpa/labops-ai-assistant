@@ -334,6 +334,11 @@ convert_all() {
     ws="$LAB/$a/.claude"
     [ -d "$ws" ] || continue
     harness_render_agent "$a" "$TARGET" "$MODEL" >/dev/null || { warn "$a: рендер конфигов $TARGET не удался"; return 1; }
+    if [ "$TARGET" = codex ]; then
+      # Вход ChatGPT один на рой, у агента — ссылки на него (как в new-agent.sh): без них
+      # start-agent.sh отказывает «Codex не вошёл в ChatGPT», хотя вход роя выполнен.
+      codex_link_shared_auth "$a" || { warn "$a: общий вход ChatGPT не привязан"; return 1; }
+    fi
     if [ "$TARGET" = claude ]; then
       harness_reverse_adapt_core "$ws" "$a" || warn "$a: обратная адаптация доков памяти не удалась"
     fi
