@@ -43,6 +43,12 @@ On a swarm that runs on Codex CLI the plugin is the agent's main process and sta
   runs) receives.
 - Codex runs with `approval_policy = "never"` and `sandbox_mode = "danger-full-access"`; approval
   requests, if any arrive, are declined. Run agents as a dedicated non-root user without sudo.
+- `CODEX_REQUIRED_HOOK` makes the driver refuse to start turns without a trusted, blocking
+  PreToolUse hook. It is a guard against mistakes, not a sandbox: input sent with `write_stdin` to
+  an already open interactive shell does not trigger PreToolUse (the hook should deny starting such
+  shells); trust covers the `hooks.json` entry, not the hook script, so keep the script and
+  `CODEX_HOME` out of the agent's writable paths. Only the driver runs this check: `codex exec` in
+  the webhook-listener does not. Hooks in Codex sub-agents have not been tested.
 - The swarm's ChatGPT sign-in (`~/.claude-lab/shared/codex/auth.json`, `600` in a `700` folder)
   gives access to the owner's ChatGPT subscription — treat it as a password. Details:
   [`../agent-architecture/SECURITY.md`](../agent-architecture/SECURITY.md).

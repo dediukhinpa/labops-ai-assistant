@@ -16,6 +16,7 @@ import {
   type MemoryHook,
   type PiiMode,
 } from '../../src/harness/codex/driver.js'
+import type { RequiredHook } from '../../src/harness/codex/required-hook.js'
 import type { LineTransport } from '../../src/harness/codex/rpc.js'
 
 const silent = createLogger('test', { stream: new Writable({ write: (_c, _e, cb) => cb() }) })
@@ -38,6 +39,8 @@ class FakeServer implements LineTransport {
   failResume: false | 'missing' | 'other' = false
   failTurnStart = false
   failSteer = false
+  /** Состояние доверия хука в hooks/list; по умолчанию метод не поддержан. */
+  hookTrust: string | undefined
   /** Чем закончить ход на turn/interrupt (как настоящий app-server); не задано — молчать. */
   interruptStatus: string | undefined
 
@@ -84,6 +87,17 @@ class FakeServer implements LineTransport {
         if (this.failResume === 'missing') return fail(`no rollout found for thread id ${String(msg.params?.threadId)}`)
         if (this.failResume === 'other') return fail('mcp startup timed out')
         return reply({ thread: { id: String(msg.params?.threadId) } })
+      case 'hooks/list':
+        if (this.hookTrust === undefined) return fail('unknown method')
+        return reply({
+          data: [{
+            cwd: '/w', errors: [], warnings: [],
+            hooks: [{
+              key: 'k', currentHash: 'h', eventName: 'preToolUse', enabled: true,
+              trustStatus: this.hookTrust, handlerType: 'command', command: 'guard', matcher: '',
+            }],
+          }],
+        })
       case 'turn/start':
         if (this.failTurnStart) return fail('turn rejected')
         this.turnSeq += 1
@@ -134,6 +148,9 @@ function setup(
     itemStallMs?: number
     turnWatchMs?: number
     stallGraceMs?: number
+    requiredHook?: RequiredHook
+    /** Доверие хука у следующих запусков app-server (смена режима). */
+    laterHookTrust?: string
   } = {},
 ) {
   const dir = opts.dir ?? mkdtempSync(join(tmpdir(), 'codex-driver-'))
@@ -181,6 +198,7 @@ function setup(
     if (opts.servers === undefined) return server
     const fresh = opts.servers.length === 0 ? server : new FakeServer()
     if (fresh !== server && opts.laterFailResume === true) fresh.failResume = 'other'
+    if (fresh !== server) fresh.hookTrust = opts.laterHookTrust
     opts.servers.push({ mode, server: fresh })
     return fresh
   }
@@ -197,6 +215,7 @@ function setup(
     ...(opts.itemStallMs !== undefined ? { itemStallMs: opts.itemStallMs } : {}),
     ...(opts.turnWatchMs !== undefined ? { turnWatchMs: opts.turnWatchMs } : {}),
     ...(opts.stallGraceMs !== undefined ? { stallGraceMs: opts.stallGraceMs } : {}),
+    ...(opts.requiredHook !== undefined ? { requiredHook: opts.requiredHook } : {}),
   })
   return { driver, server, rec, stateFile, dir }
 }
@@ -1177,5 +1196,108 @@ describe('незавершённые элементы хода', () => {
     await waitFor(() => server.requests('turn/interrupt').length > 0)
     expect(server.requests('turn/interrupt')).toHaveLength(1)
     expect(rec.finals[0]!.text).toContain('прерываю')
+  })
+})
+
+describe('обязательный хук', () => {
+  const hook = (code: number | null = 2, stderr = 'запрещено'): RequiredHook => ({
+    command: 'guard',
+    probe: async () => ({ code, stderr }),
+  })
+
+  test('без настройки hooks/list не запрашивается', async () => {
+    const { driver, server } = setup()
+    await driver.start()
+    expect(server.requests('hooks/list')).toHaveLength(0)
+  })
+
+  test('доверенный хук: проверяется загруженная нить, ходы идут', async () => {
+    const { driver, server } = setup({ saved: 'thr-old', requiredHook: hook() })
+    server.hookTrust = 'trusted'
+    await driver.start()
+    expect(server.requests('hooks/list').map(m => m.params)).toEqual([{ threadId: 'thr-old' }])
+    await driver.deliver(msg('42', 'Привет'))
+    await tick()
+    expect(server.requests('turn/start')).toHaveLength(1)
+  })
+
+  const broken: Array<[string, string | undefined, number | null, string?]> = [
+    ['отказал молча', 'trusted', 2, ''],
+    ['не подтверждён', 'untrusted', 2],
+    ['изменён', 'modified', 2],
+    ['hooks/list не поддержан', undefined, 2],
+    ['упал с кодом 1', 'trusted', 1],
+    ['завис', 'trusted', null],
+  ]
+  test.each(broken)('хук %s: старта и ходов нет, оператор предупреждён', async (...row) => {
+    const [, trust, code, stderr] = row
+    const { driver, server, rec } = setup({ requiredHook: hook(code, stderr) })
+    server.hookTrust = trust
+    await driver.deliver(msg('42', 'до старта'))
+    await expect(driver.start()).rejects.toThrow('required hook check failed')
+    await driver.deliver(msg('42', 'после отказа'))
+    await tick()
+    expect(server.requests('turn/start')).toHaveLength(0)
+    expect(rec.notices).toHaveLength(1)
+    expect(rec.notices[0]).toContain('защитный хук')
+  })
+
+  test('перезапуски по кругу не засыпают оператора, новая причина сообщается сразу', async () => {
+    let now = 1_000
+    const run = async (dir: string | undefined, trust: string) => {
+      const s = setup({
+        requiredHook: hook(), now: () => now, ...(dir !== undefined ? { dir } : {}),
+      })
+      s.server.hookTrust = trust
+      await s.driver.start().catch(() => undefined)
+      return s
+    }
+    const first = await run(undefined, 'untrusted')
+    expect(first.rec.notices).toHaveLength(1)
+    now += 60_000
+    expect((await run(first.dir, 'untrusted')).rec.notices).toHaveLength(0)
+    expect((await run(first.dir, 'modified')).rec.notices).toHaveLength(1)
+    expect((await run(first.dir, 'trusted')).rec.notices).toHaveLength(0)
+    expect((await run(first.dir, 'modified')).rec.notices).toHaveLength(1)
+  })
+
+  test('/reset: новая нить без доверенного хука — выход, ходов нет', async () => {
+    const { driver, server } = setup({ saved: 'thr-old', requiredHook: hook() })
+    server.hookTrust = 'trusted'
+    await driver.start()
+    const exits: Array<number | null> = []
+    driver.onExit(code => exits.push(code))
+    server.hookTrust = 'modified'
+    await expect(driver.resetThread()).rejects.toThrow('required hook check failed')
+    expect(driver.thread).toBe('thr-new')
+    expect(exits).toEqual([null])
+    await driver.deliver(msg('42', 'после сброса'))
+    await tick()
+    expect(server.requests('turn/start')).toHaveLength(0)
+  })
+
+  const later: Array<[string, string, number]> = [
+    ['trusted', 'ходы идут', 1],
+    ['modified', 'выход без ходов', 0],
+  ]
+  test.each(later)('смена режима прокси, хук %s: %s', async (trust, _n, turns) => {
+    let mode: PiiMode = 'proxy'
+    const servers: Array<{ mode: PiiMode; server: FakeServer }> = []
+    const { driver, server } = setup({
+      requiredHook: hook(), piiMode: () => mode, servers, laterHookTrust: trust,
+    })
+    server.hookTrust = 'trusted'
+    await driver.start()
+    const exits: Array<number | null> = []
+    driver.onExit(code => exits.push(code))
+    mode = 'direct'
+    for (let i = 0; i < 40 && servers.length < 2; i += 1) await tick()
+    await tick()
+    await driver.deliver(msg('42', 'после смены'))
+    await tick()
+    const second = servers[1]!.server
+    expect(second.requests('hooks/list')).toHaveLength(1)
+    expect(second.requests('turn/start')).toHaveLength(turns)
+    expect(exits).toEqual(turns === 0 ? [null] : [])
   })
 })

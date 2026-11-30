@@ -32,6 +32,13 @@ import { dirname, join } from 'path'
 import type { Logger } from '../../log.js'
 import type { ChannelEvent } from '../../channel/notify.js'
 import { formatChannelInbound } from '../../channel/notify.js'
+import {
+  clearHookNotice,
+  findRequiredHookProblem,
+  hookNoticeDue,
+  markHookNotice,
+  type RequiredHook,
+} from './required-hook.js'
 import { AppServerConnection, RPC_METHOD_NOT_FOUND, RpcError, type LineTransport } from './rpc.js'
 import {
   isAsyncAgentMessage,
@@ -216,6 +223,8 @@ export interface CodexDriverDeps {
    * при создании нити; изменился отпечаток — нужна новая нить. Не задан — не сравнивается.
    */
   identityHash?: () => string
+  /** Обязательный защитный хук: без него в загруженной нити ходы не начинаются. */
+  requiredHook?: RequiredHook
   /** Файл очереди входящих; по умолчанию codex-queue.json рядом с stateFile. */
   queueFile?: string
   /** Предел молчания хода без незавершённых элементов, мс (по умолчанию TURN_STALL_DEFAULT_MS). */
@@ -319,6 +328,8 @@ export class CodexDriver {
   private identityHash: string | undefined
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined
   private modeTimer: ReturnType<typeof setInterval> | undefined
+  /** Нить, в которой проверен обязательный хук; сбрасывается с каждым app-server. */
+  private hookCheckedThread: string | undefined
   /** Режим, в котором запущен текущий app-server. */
   private appliedMode: PiiMode = 'proxy'
   /** Идёт смена режима: старый app-server закрыт, новый поднимается. */
@@ -396,6 +407,7 @@ export class CodexDriver {
     // запоминается, чтобы обновление драйвера не обнулило контекст всем агентам сразу.
     this.identityHash = hash ?? saved.identityHash
     this.saveThread()
+    await this.checkRequiredHook()
     this.ready = true
     this.deps.log.info('codex thread ready', { thread_id: this.threadId, resumed: resumed && !identityChanged })
     void this.heartbeat(true)
@@ -566,6 +578,7 @@ export class CodexDriver {
       this.deps.log.warn('codex app-server protocol', { message }),
     )
     this.conn = conn
+    this.hookCheckedThread = undefined
     this.appliedMode = mode
     conn.onNotification((method, params) => {
       if (this.conn === conn) this.onNotification(method, params)
@@ -628,6 +641,7 @@ export class CodexDriver {
       const params = { threadId: this.threadId, excludeTurns: true }
       const res = record(await conn.request('thread/resume', params, THREAD_START_TIMEOUT_MS))
       this.adoptThread(record(res.thread))
+      await this.checkRequiredHook()
       this.ready = true
       this.deps.log.info('codex pii mode switched', {
         mode: this.appliedMode,
@@ -760,11 +774,57 @@ export class CodexDriver {
       this.identityHash = this.deps.identityHash?.() ?? this.identityHash
       await this.startNewThread('clear')
       this.saveThread()
+      await this.checkRequiredHook().catch((err: unknown) => {
+        this.exit(null)
+        throw err
+      })
       this.deps.log.info('codex thread reset', { thread_id: this.threadId })
     } finally {
       this.ready = true
       void this.pump()
     }
+  }
+
+  /**
+   * Проверить обязательный хук загруженной нити. До успешной проверки pump не начинает ходы.
+   *
+   * @throws Если хук не защищает нить: драйвер должен завершиться.
+   */
+  private async checkRequiredHook(): Promise<void> {
+    const hook = this.deps.requiredHook
+    if (hook === undefined) return
+    const threadId = this.threadId
+    const problem = await findRequiredHookProblem(hook, () =>
+      this.conn!.request('hooks/list', { threadId }),
+    )
+    const noticeFile = join(dirname(this.deps.stateFile), 'codex-hook-notice.json')
+    if (problem === undefined) {
+      this.hookCheckedThread = threadId
+      clearHookNotice(noticeFile)
+      this.deps.log.info('codex required hook verified', { thread_id: threadId })
+      return
+    }
+    this.deps.log.error('codex required hook check failed — no turns will start', { problem })
+    try {
+      if (hookNoticeDue(noticeFile, problem, this.now())) {
+        await this.deps.effects.notifyOperator(
+          `⛔ Агент не запущен: защитный хук Codex не прошёл проверку (${problem}). ` +
+            'Без него запреты не действуют. Проверьте хук и подтвердите его: ' +
+            'scripts/codex-hook-trust.ts в папке плагина.',
+        )
+        markHookNotice(noticeFile, problem, this.now())
+      }
+    } catch (err) {
+      this.deps.log.warn('codex hook notice failed', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    throw new Error(`required hook check failed: ${problem}`)
+  }
+
+  /** Нить можно использовать: обязательный хук не нужен или проверен именно в ней. */
+  private hookReady(): boolean {
+    return this.deps.requiredHook === undefined || this.hookCheckedThread === this.threadId
   }
 
   private async startNewThread(source: 'startup' | 'clear'): Promise<void> {
@@ -917,6 +977,7 @@ export class CodexDriver {
   /** Начать ход из очереди, если нить свободна. */
   private async pump(): Promise<void> {
     if (!this.ready || this.stopping || this.active !== undefined || this.queue.length === 0) return
+    if (!this.hookReady()) return
     // Режим сменился — сначала переключиться: сообщение уйдёт уже в нужном режиме.
     if (this.desiredMode() !== this.appliedMode) {
       void this.maybeSwitchMode()

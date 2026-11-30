@@ -18,6 +18,7 @@ import {
 import { CHANNEL_SERVER_NAME } from './events.js'
 import { CHANNEL_TOKEN_ENV, MCP_HTTP_PATH } from './mcp-http.js'
 import { rebuildAgentsMd, runMemoryHook } from './memory-hooks.js'
+import { probeHookCommand, REQUIRED_HOOK_ENV } from './required-hook.js'
 import { spawnAppServer } from './rpc.js'
 
 /** Переменная окружения: какой харнес у роя (её ставит watchdog из swarm.env). */
@@ -185,6 +186,7 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
   const turnStallMs = turnStallFromEnv(env)
   const itemStallMs = itemStallFromEnv(env)
   const codexHome = env.CODEX_HOME ?? ''
+  const hookCommand = env[REQUIRED_HOOK_ENV]?.trim() ?? ''
   let driver: CodexDriver | undefined
   driver = new CodexDriver({
     workspace: deps.workspace,
@@ -192,6 +194,15 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
     queueFile: join(deps.stateRoot, 'codex-queue.json'),
     log: deps.log,
     identityHash: () => instructionsHash(deps.workspace, codexHome),
+    ...(hookCommand !== ''
+      ? {
+          requiredHook: {
+            command: hookCommand,
+            probe: () =>
+              probeHookCommand(hookCommand, { cwd: deps.workspace, env: childEnv }),
+          },
+        }
+      : {}),
     ...(turnStallMs !== undefined ? { turnStallMs } : {}),
     ...(itemStallMs !== undefined ? { itemStallMs } : {}),
     ...(modeFile !== '' ? { piiMode: piiModeReader(modeFile) } : {}),
