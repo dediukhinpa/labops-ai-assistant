@@ -17,9 +17,9 @@ source "$(dirname "$0")/lib/pane.sh"
 # Харнес роя (claude|codex) и проверки агента на Codex.
 source "$(dirname "$0")/lib/harness.sh"
 source "$(dirname "$0")/lib/codex-watch.sh"
-HARNESS="$(harness_current)"
-
 AGENT="$1"
+HARNESS="$(harness_current "$AGENT")"
+
 SESSION="labops-$AGENT"
 WORKSPACE="$CLAUDE_LAB/$AGENT/.claude"
 

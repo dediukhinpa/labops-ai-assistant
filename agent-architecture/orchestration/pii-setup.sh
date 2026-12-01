@@ -405,7 +405,7 @@ cmd_agent() {
   local harness upstream restart=0
   if ! pii_enabled; then warn_disabled; return 0; fi
   [[ "$agent" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "недопустимое имя агента: $agent"
-  harness="$(harness_current)" || die "не прочитать харнес роя"
+  harness="$(harness_current "$agent")" || die "не прочитать харнес агента"
   ws="$(pii_lab)/$agent/.claude"
   settings="$ws/settings.json"
   if [ "$harness" = "codex" ]; then

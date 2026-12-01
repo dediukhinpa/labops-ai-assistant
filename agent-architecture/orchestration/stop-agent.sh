@@ -66,7 +66,7 @@ echo "[stop-agent] поллеров остановлено: $stopped_pollers"
 # 3a. Codex: драйвер — главный процесс панели, и перед выходом он сбрасывает память в общий
 #     мозг. Сразу SIGKILL терял этот сброс, поэтому сначала SIGTERM и ожидание (не дольше
 #     CODEX_STOP_WAIT_DEFAULT_SEC), и только потом -9. App-server агента — по его порту.
-if [ "$(harness_current)" = "codex" ]; then
+if [ "$(harness_current "$AGENT")" = "codex" ]; then
   # Порт — как у start-agent и watchdog: из channel.env, иначе 6000 + индекс в ростере. Без
   # запасного варианта app-server агента без порта в channel.env оставался сиротой.
   CODEX_PORT="$(agent_env_webhook_port "$AGENT" 2>/dev/null || true)"

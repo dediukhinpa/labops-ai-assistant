@@ -171,5 +171,73 @@ check "откат вернул upstream claude" \
 check "откат перезапустил прокси" \
   eq "$(grep -c "try-restart labops-pii-proxy@$AG.service" "$TMP/pii-sysctl.log")" "1"
 
+# 13. --agent: переводится только он; соседа не останавливают, его файлы и харнес роя прежние.
+NEIGH="swhneigh"
+two_agents_lab() {   # <номер>
+  local lab home
+  read -r lab home <<<"$(real_lab "$1")"
+  env -i PATH="$PATH" HOME="$home" CLAUDE_LAB="$lab" NONINTERACTIVE=1 ENABLE_ALL=n CONFIRM=y \
+    AGENT_NAME="$NEIGH" LANGUAGE=Russian COMMIT_LANGUAGE=English GITHUB_USERNAME=op \
+    MCP_HOST=127.0.0.1 AGENT_BEARER=bearer-x AGENT_SCOPES=decisions \
+    bash "$ROOT/agent-template/install.sh" >/dev/null 2>&1
+  printf '%s %s' "$lab" "$home"
+}
+tree_sum() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum); }
+agent_line() { grep '^HARNESS_AGENT_' "$1/shared/swarm.env" || true; }
+run_agent() {   # <lab> <home> <SWITCH_UNITCTL> <аргументы…>
+  CLAUDE_LAB="$1" HOME="$2" SKIP_LOGIN=1 SKIP_PII_PROXY=1 SKIP_RUNTIME_INSTALL=1 \
+    SWITCH_UNITCTL="$3" bash "$SWITCH" "${@:4}" >/dev/null 2>&1
+}
+cat > "$TMP/unitctl-one" <<SH
+#!/usr/bin/env bash
+echo "\$1 \$2" >> "$TMP/unitctl-one.log"
+SH
+chmod +x "$TMP/unitctl-one"
+read -r lab home <<<"$(two_agents_lab 13)"
+before="$(tree_sum "$lab/$NEIGH")"
+run_agent "$lab" "$home" "$TMP/unitctl-one" codex --agent "$AG" --dry-run
+check "--agent --dry-run -> rc 0" eq "$?" "0"
+check "--agent --dry-run ничего не записал" eq "$(agent_line "$lab")" ""
+run_agent "$lab" "$home" "$TMP/unitctl-one" codex --agent "$AG"
+check "--agent: перевод -> rc 0" eq "$?" "0"
+check "--agent: строка агента записана" eq "$(agent_line "$lab")" "HARNESS_AGENT_SWHPROBE=codex"
+check "--agent: харнес роя прежний" eq "$(harness_of "$lab")" "claude"
+check "--agent: config.toml агента создан" eq "$([ -f "$lab/$AG/.codex/config.toml" ] && echo y)" "y"
+check "--agent: сосед не тронут" eq "$(tree_sum "$lab/$NEIGH")" "$before"
+check "--agent: у соседа нет .codex" eq "$([ -e "$lab/$NEIGH/.codex" ] && echo y || echo n)" "n"
+check "--agent: соседа не останавливали и не запускали" \
+  eq "$(grep -c " $NEIGH\$" "$TMP/unitctl-one.log")" "0"
+check "--agent: в бэкапе только он" \
+  eq "$(cd "$lab"/shared/backups/* && echo *.tgz)" "$AG.tgz"
+run_agent "$lab" "$home" true codex --agent "$AG"
+check "--agent: повтор — делать нечего, rc 0" eq "$?" "0"
+
+# 14. Пока у агента свой харнес, перевод всего роя отказывает и ничего не меняет.
+run_agent "$lab" "$home" true codex
+check "рой при своём харнесе агента -> rc 1" eq "$?" "1"
+check "рой при своём харнесе агента: swarm.env прежний" eq "$(harness_of "$lab")" "claude"
+
+# 15. Возврат одного агента к харнесу роя убирает его строку.
+run_agent "$lab" "$home" true claude --agent "$AG"
+check "--agent: возврат -> rc 0" eq "$?" "0"
+check "--agent: возврат убрал строку" eq "$(agent_line "$lab")" ""
+
+# 16. Сбой при переводе одного агента: откат только его, харнес роя и сосед прежние.
+read -r lab home <<<"$(two_agents_lab 16)"
+before="$(tree_sum "$lab/$NEIGH")"
+run_agent "$lab" "$home" false codex --agent "$AG"
+check "--agent: сбой -> rc 1" eq "$?" "1"
+check "--agent: откат убрал строку" eq "$(agent_line "$lab")" ""
+check "--agent: откат убрал codex-конфиг" \
+  eq "$([ -e "$lab/$AG/.codex/config.toml" ] && echo y || echo n)" "n"
+check "--agent: откат не тронул соседа" eq "$(tree_sum "$lab/$NEIGH")" "$before"
+
+# 17. Неизвестный агент и --agent без значения — отказ до любых изменений.
+run_agent "$lab" "$home" true codex --agent nosuch
+check "--agent: неизвестный агент -> rc 1" eq "$?" "1"
+run_agent "$lab" "$home" true codex --agent
+check "--agent без id -> rc 1" eq "$?" "1"
+check "--agent: отказы ничего не записали" eq "$(agent_line "$lab")" ""
+
 echo "switch-harness.test.sh: $PASS ok, $FAIL fail"
 [ "$FAIL" -eq 0 ]

@@ -130,6 +130,23 @@ class HarnessSelectionTest(_EnvGuard):
         self.lab.set_swarm("HARNESS=claude\n  HARNESS=\"codex\"  \n")
         self.assertEqual(self.lab.load().HARNESS, "codex")
 
+    def _agent_key(self) -> str:
+        return f"HARNESS_AGENT_{AGENT_ID.upper().replace('-', '_')}"
+
+    def test_agent_harness_overrides_swarm(self) -> None:
+        self.lab.add_codex_config()
+        self.lab.set_swarm(f"HARNESS=claude\n{self._agent_key()}=codex\n")
+        self.assertEqual(self.lab.load().HARNESS, "codex")
+
+    def test_other_agent_harness_is_ignored(self) -> None:
+        self.lab.set_swarm("HARNESS_AGENT_SOMEONE_ELSE=codex\n")
+        self.assertEqual(self.lab.load().HARNESS, "claude")
+
+    def test_unknown_agent_harness_aborts_startup(self) -> None:
+        self.lab.set_swarm(f"HARNESS=claude\n{self._agent_key()}=gemini\n")
+        with self.assertRaises(SystemExit):
+            self.lab.load()
+
     def test_unknown_harness_aborts_startup(self) -> None:
         self.lab.set_swarm("HARNESS=gemini\n")
         with self.assertRaises(SystemExit):

@@ -282,6 +282,10 @@ valid_agent_name "$AGENT_NAME" || die "имя: до 40 символов, без 
 AGENT_ID="${NEW_AGENT_ID:-$(derive_agent_id "$AGENT_NAME")}"
 [ -n "$AGENT_ID" ] || ask AGENT_ID "Служебный id латиницей — папка, юнит (напр. igor)" ""
 valid_agent_id "$AGENT_ID" || die "id агента: только латиница/цифры/дефис, ≤31 (NEW_AGENT_ID=…)"
+# Выше всё посчитано для харнеса роя. Агента со своим харнесом (switch-harness.sh --agent)
+# пересоздание перевело бы на чужие конфиги — отказываем, пока ничего не изменено.
+[ "$(harness_current "$AGENT_ID")" = "$HARNESS" ] \
+  || die "у агента $AGENT_ID свой харнес: сначала верните его: switch-harness.sh $HARNESS --agent $AGENT_ID"
 # Идемпотентность: не затираем уже существующего агента молча.
 if [ -d "$LAB_DIR/$AGENT_ID/.claude" ] && [ "${REUSE_EXISTING:-0}" != "1" ]; then
   die "агент '$AGENT_ID' уже существует ($LAB_DIR/$AGENT_ID/.claude). Выберите другое имя, либо REUSE_EXISTING=1 чтобы донастроить поверх (существующие файлы не перезапишутся)."
