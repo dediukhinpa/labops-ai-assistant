@@ -30,6 +30,7 @@
 //     Раньше команда пересылала модели текст «/reset force» и сразу отвечала
 //     «сброшено», хотя сброса не было.
 
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
@@ -173,18 +174,78 @@ function helpText(): string {
 // бота нельзя, он убил бы собственную сессию. Текст — для нетехнического клиента:
 // значения Claude/GPT, без слов «харнес»/«рой». Текущий ИИ читаем из того же признака,
 // что и /help//stop (активный приёмник драйвера ⇒ GPT/codex).
-function providerText(): string {
+// Откуда root собирает копию роя (пишет install.sh, читать может любой).
+const RUNTIME_CONF = '/etc/labops/runtime.conf'
+const SWITCH_SCRIPT = 'orchestration/switch-harness.sh'
+// Путь и id попадают в команду для терминала: только то, что не требует кавычек.
+const SAFE_PATH_RE = /^\/[A-Za-z0-9._/-]+$/
+const AGENT_ID_RE = /^[a-z0-9][a-z0-9-]*$/
+
+function readTextOrEmpty(path: string): string {
+  try {
+    return readFileSync(path, 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Каталог agent-architecture, из которого сработает switch-harness.sh; пусто — не найден.
+ * Сначала полный checkout из runtime.conf: в копии /opt нет pii-proxy, и перевод на codex
+ * оттуда падает, если маскирование ещё не ставили. Затем каталог, из которого запущен агент
+ * (LABOPS_AGENT_ARCH_DIR из session-exec.sh), — для серверов без копии.
+ */
+export function resolveSwitchDir(env: NodeJS.ProcessEnv = process.env): string {
+  const conf = readTextOrEmpty(env.LABOPS_RUNTIME_CONF ?? RUNTIME_CONF)
+  const source = [...conf.matchAll(/^SOURCE="?([^"\n]*)"?$/gm)].at(-1)?.[1] ?? ''
+  const candidates = [
+    source.length > 0 ? `${source}/agent-architecture` : '',
+    env.LABOPS_AGENT_ARCH_DIR ?? '',
+  ]
+  return candidates.find(
+    (dir) => SAFE_PATH_RE.test(dir) && existsSync(`${dir}/${SWITCH_SCRIPT}`),
+  ) ?? ''
+}
+
+/**
+ * id агента, если переводить надо только его, иначе пусто. Пока в swarm.env у кого-то есть
+ * свой харнес (HARNESS_AGENT_<ID>), перевод всего роя switch-harness.sh отклоняет.
+ */
+function resolveSwitchAgent(env: NodeJS.ProcessEnv): string {
+  const id = (env.AGENT_ID ?? '').toLowerCase()
+  const lab = resolveLabDir(env)
+  if (lab.length === 0 || !AGENT_ID_RE.test(id)) return ''
+  const swarmEnv = readTextOrEmpty(`${lab}/shared/swarm.env`)
+  return /^[ \t]*HARNESS_AGENT_[A-Z0-9_]+=/m.test(swarmEnv) ? id : ''
+}
+
+// Короткий вид пути для команды: ~ раскроет сама оболочка.
+function shortenHome(dir: string, env: NodeJS.ProcessEnv): string {
+  const home = env.HOME ?? ''
+  return home.length > 0 && dir.startsWith(`${home}/`) ? `~${dir.slice(home.length)}` : dir
+}
+
+function providerText(env: NodeJS.ProcessEnv = process.env): string {
   const codex = codexHarness()
   const currentName = codex ? 'GPT' : 'Claude'
   const targetName = codex ? 'Claude' : 'GPT'
   const targetArg = codex ? 'claude' : 'codex'    // аргумент скрипта остаётся техническим
+  const head = `<b>ИИ агентов</b>\n\nсейчас: <code>${currentName}</code>\n\n`
+  const dir = resolveSwitchDir(env)
+  if (dir.length === 0) {
+    return head + `переключение на <code>${targetName}</code> на этом сервере не установлено.`
+  }
+  const agent = resolveSwitchAgent(env)
+  const agentArg = agent.length > 0 ? ` --agent ${agent}` : ''
+  const restartNote = agent.length > 0
+    ? 'команда переводит только этого агента и перезапускает его.'
+    : 'смена перезапускает агентов, включая этого.'
   return (
-    '<b>ИИ агентов</b>\n\n'
-    + `сейчас: <code>${currentName}</code>\n\n`
+    head
     + `переключить на <code>${targetName}</code> — одной командой:\n`
-    + `<code>bash orchestration/switch-harness.sh ${targetArg}</code>\n\n`
+    + `<pre>cd ${shortenHome(dir, env)}\nbash ${SWITCH_SCRIPT} ${targetArg}${agentArg}</pre>\n\n`
     + '<i>настройки и память агентов сохраняются; переписка начнётся заново. '
-    + 'Отсюда не переключаю: смена перезапускает агентов, включая этого.</i>'
+    + `Отсюда не переключаю: ${restartNote}</i>`
   )
 }
 
@@ -254,10 +315,14 @@ export function resolveResetRequestPath(
   return resolveStateRequestPath('reset.request', env)
 }
 
+function resolveLabDir(env: NodeJS.ProcessEnv): string {
+  return env.CLAUDE_LAB ?? (env.HOME !== undefined ? `${env.HOME}/.claude-lab` : '')
+}
+
 function resolveStateRequestPath(file: string, env: NodeJS.ProcessEnv): string {
   const id = env.AGENT_ID ?? env.TELEGRAM_MEMORY_AGENT_LABEL ?? ''
   if (id.length === 0) return ''
-  const lab = env.CLAUDE_LAB ?? (env.HOME !== undefined ? `${env.HOME}/.claude-lab` : '')
+  const lab = resolveLabDir(env)
   if (lab.length === 0) return ''
   return `${lab}/shared/state/${id.toLowerCase()}/${file}`
 }

@@ -1,6 +1,6 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -476,43 +476,129 @@ describe('oob texts per harness', () => {
 // из бота нельзя. Текущий ИИ берётся из того же признака, что /help и /stop. Текст — для
 // нетехнического клиента: значения Claude/GPT, без слов «харнес»/«рой».
 describe('/provider', () => {
-  const codexOn = (): void => setInboundSink(async () => true)
-  const codexOff = (): void => setInboundSink(undefined)
+  const ENV_KEYS = [
+    'HOME', 'CLAUDE_LAB', 'AGENT_ID', 'LABOPS_RUNTIME_CONF', 'LABOPS_AGENT_ARCH_DIR',
+  ] as const
+  const saved = new Map<string, string | undefined>()
+  let home = ''
+
+  // Заглушка вместо switch-harness.sh: печатает, откуда и с чем её вызвали.
+  const addScript = (archDir: string): string => {
+    mkdirSync(join(archDir, 'orchestration'), { recursive: true })
+    writeFileSync(
+      join(archDir, 'orchestration', 'switch-harness.sh'),
+      'echo "$PWD|$*"\n',
+    )
+    return archDir
+  }
+  const setHarness = (codex: boolean): void =>
+    setInboundSink(codex ? async () => true : undefined)
+  const providerReply = async (): Promise<string> => {
+    const result = await handleOobCommand(parseOobCommand('/provider')!, makeCtx())
+    expect(result.command).toBe('provider')
+    // Отчёт, не действие: модель не будим и заявку не кладём.
+    expect(result.notifyChannel).toBeUndefined()
+    expect(result.writeRequest).toBeUndefined()
+    expect(result.replyToTelegram!.parseMode).toBe('HTML')
+    return result.replyToTelegram!.text
+  }
+  const commandOf = (text: string): string => /<pre>([^<]+)<\/pre>/.exec(text)?.[1] ?? ''
+  // Как у оператора: вставить обе строки в терминал, находясь в посторонней папке.
+  const runCommand = (command: string): string => {
+    const res = Bun.spawnSync(['bash', '-c', command], { cwd: '/', env: { ...process.env } })
+    expect(res.exitCode).toBe(0)
+    return res.stdout.toString().trim()
+  }
+
+  beforeEach(() => {
+    for (const key of ENV_KEYS) saved.set(key, process.env[key])
+    home = mkdtempSync(join(tmpdir(), 'oob-provider-'))
+    process.env.HOME = home
+    process.env.AGENT_ID = 'tony'
+    process.env.LABOPS_RUNTIME_CONF = join(home, 'runtime.conf')
+    delete process.env.CLAUDE_LAB
+    process.env.LABOPS_AGENT_ARCH_DIR = addScript(join(home, 'repo', 'agent-architecture'))
+    setHarness(false)
+  })
+
+  afterEach(() => {
+    setHarness(false)
+    for (const key of ENV_KEYS) {
+      const value = saved.get(key)
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    rmSync(home, { recursive: true, force: true })
+  })
 
   test('parses /provider and /provider@botname', () => {
     expect(parseOobCommand('/provider')!.name).toBe('provider')
     expect(parseOobCommand('/provider@christopher_coderbot')!.name).toBe('provider')
   })
 
-  test('claude (default): reports Claude now, GPT as the one-command switch', async () => {
-    codexOff()
-    const result = await handleOobCommand(parseOobCommand('/provider')!, makeCtx())
-    expect(result.command).toBe('provider')
-    // Отчёт, не действие: модель не будим и заявку не кладём.
-    expect(result.notifyChannel).toBeUndefined()
-    expect(result.writeRequest).toBeUndefined()
-    const text = result.replyToTelegram!.text
-    expect(result.replyToTelegram!.parseMode).toBe('HTML')
-    expect(text).toContain('<code>Claude</code>')
-    expect(text).toContain('<code>GPT</code>')
-    expect(text).toContain('switch-harness.sh codex')
+  test.each([
+    { codex: false, now: 'Claude', target: 'GPT', arg: 'codex' },
+    { codex: true, now: 'GPT', target: 'Claude', arg: 'claude' },
+  ])('now $now: the shown command switches to $target and runs from any folder', async (c) => {
+    setHarness(c.codex)
+    const text = await providerReply()
+    expect(text).toContain(`сейчас: <code>${c.now}</code>`)
+    expect(text).toContain(`переключить на <code>${c.target}</code>`)
+    const command = commandOf(text)
+    expect(command).toBe(
+      `cd ~/repo/agent-architecture\nbash orchestration/switch-harness.sh ${c.arg}`,
+    )
+    expect(runCommand(command)).toBe(`${join(home, 'repo', 'agent-architecture')}|${c.arg}`)
     // Клиентский текст без технического жаргона.
     expect(text).not.toContain('харнес')
     expect(text).not.toContain('рантайм')
   })
 
-  test('codex: reports GPT now, Claude as the one-command switch', async () => {
-    codexOn()
-    try {
-      const result = await handleOobCommand(parseOobCommand('/provider')!, makeCtx())
-      const text = result.replyToTelegram!.text
-      expect(text).toContain('switch-harness.sh claude')
-      expect(text).toContain('<code>GPT</code>')
-      expect(text).toContain('<code>Claude</code>')
-    } finally {
-      codexOff()
-    }
+  test('prefers the full checkout from runtime.conf over the running copy', async () => {
+    addScript(join(home, 'checkout', 'agent-architecture'))
+    writeFileSync(join(home, 'runtime.conf'), `# c\nSOURCE=${home}/checkout\nOWNER=x\n`)
+    expect(commandOf(await providerReply())).toContain('cd ~/checkout/agent-architecture\n')
   })
+
+  test('falls back to the running copy when the recorded checkout is gone', async () => {
+    writeFileSync(join(home, 'runtime.conf'), `SOURCE=${home}/removed\n`)
+    expect(commandOf(await providerReply())).toContain('cd ~/repo/agent-architecture\n')
+  })
+
+  test('keeps an absolute path outside HOME', async () => {
+    process.env.HOME = join(home, 'other')
+    const dir = join(home, 'repo', 'agent-architecture')
+    expect(commandOf(await providerReply())).toStartWith(`cd ${dir}\n`)
+  })
+
+  test('targets only this agent while swarm.env has per-agent choices', async () => {
+    const shared = join(home, '.claude-lab', 'shared')
+    mkdirSync(shared, { recursive: true })
+    writeFileSync(join(shared, 'swarm.env'), 'HARNESS=claude\nHARNESS_AGENT_TONY=codex\n')
+    setHarness(true)
+    const text = await providerReply()
+    expect(runCommand(commandOf(text))).toEndWith('|claude --agent tony')
+    expect(text).toContain('только этого агента')
+  })
+
+  test('switches the whole swarm when swarm.env has no per-agent choices', async () => {
+    const shared = join(home, '.claude-lab', 'shared')
+    mkdirSync(shared, { recursive: true })
+    writeFileSync(join(shared, 'swarm.env'), 'HARNESS=codex\n')
+    expect(commandOf(await providerReply())).not.toContain('--agent')
+  })
+
+  test.each(['/nonexistent/agent-architecture', 'relative/dir', '/tmp/x; echo pwned', ''])(
+    'shows no command when the script cannot be resolved: %p',
+    async (dir) => {
+      process.env.LABOPS_AGENT_ARCH_DIR = dir
+      const text = await providerReply()
+      expect(text).toContain('сейчас: <code>Claude</code>')
+      expect(text).toContain('не установлено')
+      expect(text).not.toContain('switch-harness.sh')
+      expect(text).not.toContain('pwned')
+    },
+  )
 
   test('is listed in /help and in the bot command menu', async () => {
     const help = await handleOobCommand(parseOobCommand('/help')!, makeCtx())
