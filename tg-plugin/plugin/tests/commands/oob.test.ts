@@ -542,7 +542,7 @@ describe('/provider', () => {
   ])('now $now: the shown command switches to $target and runs from any folder', async (c) => {
     setHarness(c.codex)
     const text = await providerReply()
-    expect(text).toContain(`сейчас: <code>${c.now}</code>`)
+    expect(text).toStartWith(`сейчас: <code>${c.now}</code>\n\n`)
     expect(text).toContain(`переключить на <code>${c.target}</code>`)
     const command = commandOf(text)
     expect(command).toBe(

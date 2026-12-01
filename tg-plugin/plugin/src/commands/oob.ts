@@ -230,7 +230,7 @@ function providerText(env: NodeJS.ProcessEnv = process.env): string {
   const currentName = codex ? 'GPT' : 'Claude'
   const targetName = codex ? 'Claude' : 'GPT'
   const targetArg = codex ? 'claude' : 'codex'    // аргумент скрипта остаётся техническим
-  const head = `<b>ИИ агентов</b>\n\nсейчас: <code>${currentName}</code>\n\n`
+  const head = `сейчас: <code>${currentName}</code>\n\n`
   const dir = resolveSwitchDir(env)
   if (dir.length === 0) {
     return head + `переключение на <code>${targetName}</code> на этом сервере не установлено.`
