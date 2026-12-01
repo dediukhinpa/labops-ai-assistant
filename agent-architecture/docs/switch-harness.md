@@ -91,8 +91,13 @@ bash orchestration/switch-harness.sh claude --agent <id>   # вернуть
 |---|---|
 | `core/` (вся память: USER.md, decisions, preferences, episodic, pre-compact, archived) | идентичность: `CLAUDE.md` ⇄ `AGENTS.src.md` (+ собранный `AGENTS.md`) — тело «души» сохраняется, меняется раздел о канале |
 | `tools/TOOLS.md`, `agent.env` (bearer, scopes, URL мозга) | модель/MCP: `settings.json`+`.mcp.json` ⇄ `.codex/config.toml` |
-| `channel.env` (бот-токен, id операторов, порт) | глобальные правила: `~/.claude/{CLAUDE.md,rules/}` ⇄ `.codex/{AGENTS.md,rules/}` |
+| `channel.env` (бот-токен, id операторов, порт) | глобальные правила: на codex копируются из `~/.claude/{CLAUDE.md,rules/}` в `.codex/{AGENTS.md,rules/}` (нет своих — шаблон) |
 | секреты `shared/secrets/` | symlink `.agents/skills` (codex), `.codex/` home (700) + вход `shared/codex` |
+
+**Агент без общей памяти** (в `.mcp.json` нет серверов `second_brain*`) и на codex остаётся без
+неё: в `config.toml` этих серверов нет, новые скрипты, хуки, `AGENT_ROUTER.md` и
+`SECONDBRAIN_WRITE_RULES.md` ему не добавляются (иначе сам запустился бы task-poller).
+Исключение — `scripts/codex_workspace.py`, без него драйвер не соберёт инструкцию.
 
 ## Неустранимые ограничения
 
