@@ -95,6 +95,7 @@ echo "ENV_BEARER:${AGENT_BEARER:-}"
 echo "ENV_VOICE:${VOICE_TRANSCRIBER_TOKEN:-}"
 echo "ENV_WHTOK:${TELEGRAM_WEBHOOK_TOKEN:-}"
 echo "ENV_BASE_URL:${ANTHROPIC_BASE_URL:-}"
+echo "ENV_ARCH_DIR:${LABOPS_AGENT_ARCH_DIR:-}"
 EOF
 chmod +x "$HOME/.local/bin/claude"
 
@@ -105,6 +106,10 @@ printf '%s' "$OUT" | grep -q "ENV_TOKEN:$TOK"     || fail "бот-токен н�
 printf '%s' "$OUT" | grep -q "ENV_BEARER:$BEARER" || fail "bearer не доехал до процесса через окружение"
 printf '%s' "$OUT" | grep -q "ENV_VOICE:$VOICE"   || fail "токен voice-transcriber не доехал до процесса через окружение"
 printf '%s' "$OUT" | grep -q "ENV_WHTOK:$WHTOK"   || fail "webhook-токен не доехал до процесса через окружение"
+
+# 5а. Каталог agent-architecture: по нему плагин показывает команду в /provider.
+printf '%s\n' "$OUT" | grep -qxF "ENV_ARCH_DIR:$(cd "$ORCH/.." && pwd -P)" \
+  || fail "LABOPS_AGENT_ARCH_DIR не доехал до процесса или указывает не туда"
 
 # 6. И ни одного из них нет в командной строке — ради этого всё и затевалось.
 CMDLINE="$(printf '%s' "$OUT" | grep '^CMDLINE:')"

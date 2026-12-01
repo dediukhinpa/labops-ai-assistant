@@ -26,6 +26,10 @@ HERE="$(cd "$(dirname "$(realpath "$0")")" && pwd)"
 
 resolve_agent_env "$AGENT"
 
+# Откуда запущен агент: плагин показывает в /provider команду перевода на другой ИИ.
+# Экспорт здесь, а не в start-agent.sh: панель получает окружение tmux-сервера, не его.
+export LABOPS_AGENT_ARCH_DIR="${HERE%/*}"
+
 # Режим относительно pii-proxy выбрал start-agent.sh (lib/pii.sh: pii_mode_resolve_start).
 # shellcheck source=lib/pii.sh
 . "$HERE/lib/pii.sh"
