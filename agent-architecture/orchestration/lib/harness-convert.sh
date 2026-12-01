@@ -77,6 +77,68 @@ harness_reverse_adapt_core() {
   python3 "$py" adapt --reverse --agent-id "$agent" "${files[@]}"
 }
 
+# harness_without_brain <workspace> — 0, если агент намеренно живёт без общей памяти: его
+# .mcp.json читается, а серверов second_brain* в нём нет. Нет файла или он не разбирается — 1:
+# тогда агент конвертируется как обычный.
+harness_without_brain() {
+  [ -f "$1/.mcp.json" ] || return 1
+  python3 -I - "$1/.mcp.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        servers = json.load(handle)["mcpServers"]
+    has_brain = any(name.startswith("second_brain") for name in servers)
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    sys.exit(1)
+sys.exit(1 if has_brain else 0)
+PY
+}
+
+# harness_toml_without_brain <config.toml> — убрать серверы second_brain* и комментарий над ними.
+# Таблица идёт от своего заголовка до следующего заголовка или комментария.
+harness_toml_without_brain() {
+  python3 -I - "$1" <<'PY'
+import os
+import re
+import sys
+
+BRAIN_TABLE = r"(?m)^(?:#.*\n)*\[mcp_servers\.second_brain[^\]]*\]\n(?:(?![\[#]).*\n)*"
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read().rstrip("\n") + "\n"
+text = re.sub(BRAIN_TABLE, "", text)
+tmp = f"{path}.tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    handle.write(text.rstrip("\n") + "\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+}
+
+# harness_seed_global_rules <agent_id> <codex_home> — общие правила владельца (~/.claude/CLAUDE.md
+# и rules/) для Codex. Без этого установщик взял бы шаблон, и правила владельца потерялись бы.
+# Уже существующие файлы не трогаем.
+harness_seed_global_rules() {
+  local agent="$1" codex_home="$2" root rule
+  root="$(_hc_root)"
+  mkdir -p "$codex_home/rules" || return 1
+  chmod 700 "$codex_home" || return 1
+  if [ -f "$HOME/.claude/CLAUDE.md" ] && [ ! -f "$codex_home/AGENTS.md" ]; then
+    cp "$HOME/.claude/CLAUDE.md" "$codex_home/AGENTS.md" || return 1
+    python3 "$root/agent-template/codex_workspace.py" adapt --agent-id "$agent" \
+      "$codex_home/AGENTS.md" || return 1
+  fi
+  for rule in "$HOME"/.claude/rules/*.md; do
+    [ -f "$rule" ] || continue
+    [ -f "$codex_home/rules/$(basename "$rule")" ] && continue
+    cp "$rule" "$codex_home/rules/" || return 1
+  done
+  return 0
+}
+
 # harness_render_agent <agent_id> <target_harness> <model>
 # Отрендерить конфиги целевого харнеса поверх существующего воркспейса, переиспользуя штатный
 # agent-template/install.sh. Его fill_template — skip-if-exists, поэтому память (core/), канал,
@@ -86,7 +148,7 @@ harness_reverse_adapt_core() {
 # Значения берём из сохранённого agent.env; pii-адрес (codex) детерминирован через pii_proxy_port.
 harness_render_agent() {
   local agent="$1" target="$2" model="$3"
-  local root at lab ws env_file bearer scopes lang pii_env=""
+  local root at lab ws env_file bearer scopes lang pii_env="" no_brain="" new_toml=""
   root="$(_hc_root)"; at="$root/agent-template"
   lab="${CLAUDE_LAB:-$HOME/.claude-lab}"
   ws="$lab/$agent/.claude"; env_file="$ws/agent.env"
@@ -101,12 +163,18 @@ harness_render_agent() {
     . "$root/orchestration/lib/pii.sh" 2>/dev/null || true
     local port; port="$(CLAUDE_LAB="$lab" pii_proxy_port "$agent" 2>/dev/null || true)"
     [ -n "$port" ] && pii_env="http://127.0.0.1:$port"
+    harness_seed_global_rules "$agent" "$lab/$agent/.codex" || return 1
+    if harness_without_brain "$ws"; then
+      no_brain=1
+      [ -f "$lab/$agent/.codex/config.toml" ] || new_toml="$lab/$agent/.codex/config.toml"
+    fi
   fi
   env -i PATH="$PATH" HOME="$HOME" CLAUDE_LAB="$lab" \
     NONINTERACTIVE=1 ENABLE_ALL=n CONFIRM=y \
     AGENT_NAME="$agent" LANGUAGE="$lang" COMMIT_LANGUAGE=English GITHUB_USERNAME=labops \
     PRIMARY_MODEL="$model" MCP_HOST=127.0.0.1 \
     AGENT_BEARER="$bearer" AGENT_SCOPES="$scopes" \
-    ${pii_env:+PII_PROXY_URL="$pii_env"} \
-    bash "$at/install.sh"
+    ${pii_env:+PII_PROXY_URL="$pii_env"} ${no_brain:+CONVERT_WITHOUT_BRAIN=1} \
+    bash "$at/install.sh" || return 1
+  [ -z "$new_toml" ] || harness_toml_without_brain "$new_toml"
 }

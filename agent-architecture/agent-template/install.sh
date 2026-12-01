@@ -44,6 +44,10 @@ SHARED_SKILLS_SRC="${DISTRO_ROOT}/skills"
 # уже известен (неинтерактивный запуск), учитываем и его собственный харнес.
 HARNESS_FOR_ID="${NEW_AGENT_ID:-$(echo "${AGENT_NAME:-}" | tr '[:upper:]' '[:lower:]' | tr ' ' '-')}"
 HARNESS="$(harness_current "$HARNESS_FOR_ID")" || exit 1
+# CONVERT_WITHOUT_BRAIN=1 ставит только lib/harness-convert.sh: агент, намеренно живущий без
+# общей памяти, меняет харнес. Новые скрипты, хуки и документы ему не добавляем: иначе,
+# например, сам запустился бы task-poller, которого у него не было.
+CONVERT_WITHOUT_BRAIN="${CONVERT_WITHOUT_BRAIN:-0}"
 CODEX_TEMPLATES_DIR="${TEMPLATES_DIR}/codex"
 CODEX_WORKSPACE_PY="${SCRIPT_DIR}/codex_workspace.py"
 log()   { ok "$1"; }
@@ -339,8 +343,10 @@ copy_doc() {
 }
 
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [ "$CONVERT_WITHOUT_BRAIN" != "1" ]; then
 copy_doc "${REPO_ROOT}/SECONDBRAIN_WRITE_RULES.md" "${WORKSPACE}/SECONDBRAIN_WRITE_RULES.md"
 copy_doc "${REPO_ROOT}/AGENT_ROUTER.md"            "${WORKSPACE}/AGENT_ROUTER.md"
+fi
 
 log "Filling templates..."
 
@@ -444,7 +450,9 @@ log "Copying memory-management scripts..."
 # его в своём каталоге и без него молча выходит, а доставка задач умирает.
 for script in active-writer.sh reflect-nudge.sh decay-sweep.sh archive-roll.sh brain-flush.sh task-poller.sh task_poller.py mcp-call.sh reply_guard.py; do
     if [ -f "${SCRIPTS_DIR}/${script}" ]; then
-        if [ ! -f "${WORKSPACE}/scripts/${script}" ]; then
+        if [ "$CONVERT_WITHOUT_BRAIN" = "1" ]; then
+            note "Skipping (no shared memory): scripts/${script}"
+        elif [ ! -f "${WORKSPACE}/scripts/${script}" ]; then
             cp "${SCRIPTS_DIR}/${script}" "${WORKSPACE}/scripts/${script}"
             chmod +x "${WORKSPACE}/scripts/${script}"
             log "Copied: scripts/${script}"
@@ -459,7 +467,9 @@ done
 log "Copying hooks..."
 for hook in heartbeat-hook.sh session-start-hook.sh stop-hook.sh precompact-hook.sh; do
     if [ -f "${HOOKS_DIR}/${hook}" ]; then
-        if [ ! -f "${WORKSPACE}/hooks/${hook}" ]; then
+        if [ "$CONVERT_WITHOUT_BRAIN" = "1" ]; then
+            note "Skipping (no shared memory): hooks/${hook}"
+        elif [ ! -f "${WORKSPACE}/hooks/${hook}" ]; then
             cp "${HOOKS_DIR}/${hook}" "${WORKSPACE}/hooks/${hook}"
             chmod +x "${WORKSPACE}/hooks/${hook}"
             log "Copied: hooks/${hook}"
