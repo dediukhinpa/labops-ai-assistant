@@ -134,5 +134,33 @@ harness_switch_swarm gemini >/dev/null 2>&1; rc=$?
 check "switch_swarm отвергает неизвестный харнес" eq "$rc" "1"
 check "switch_swarm после отказа не сломал значение" eq "$(harness_current)" "codex"
 
+# — Собственный харнес агента (HARNESS_AGENT_<ИМЯ>): сильнее харнеса роя, других не трогает —
+fresh_lab agent
+mkdir -p "$CLAUDE_LAB/shared"
+harness_switch_agent tony codex >/dev/null
+check "агент: рой без HARNESS остаётся claude" eq "$(harness_current)" "claude"
+check "агент: свой харнес codex" eq "$(harness_current tony)" "codex"
+check "агент: соседний агент на харнесе роя" eq "$(harness_current developer)" "claude"
+check "агент: имя-продолжение — другой агент" eq "$(harness_current tony-two)" "claude"
+check "агент: права 600" eq "$(stat -c %a "$CLAUDE_LAB/shared/swarm.env")" "600"
+check "агент: строка видна в списке" eq "$(harness_agent_overrides)" "HARNESS_AGENT_TONY=codex"
+harness_switch_agent my-bot codex >/dev/null
+check "агент: дефис в имени" eq "$(harness_current my-bot)" "codex"
+check "агент: вторая запись не стёрла первую" eq "$(harness_current tony)" "codex"
+harness_switch_swarm claude >/dev/null
+check "агент: запись роя сохраняет строки агентов" eq "$(harness_current tony)" "codex"
+harness_switch_agent tony claude >/dev/null
+check "агент: возврат к харнесу роя убирает строку" \
+  eq "$(harness_agent_overrides)" "HARNESS_AGENT_MY_BOT=codex"
+harness_switch_agent tony gemini >/dev/null 2>&1; rc=$?
+check "агент: неизвестный харнес — код 1" eq "$rc" "1"
+harness_switch_agent '../x' codex >/dev/null 2>&1; rc=$?
+check "агент: недопустимый id — код 1" eq "$rc" "1"
+check "агент: недопустимый id читает харнес роя" eq "$(harness_current '.*')" "claude"
+printf 'HARNESS=claude\nHARNESS_AGENT_TONY=gemini\n' > "$CLAUDE_LAB/shared/swarm.env"
+harness_current tony >/dev/null 2>&1; rc=$?
+check "агент: мусор в его строке — код 1, а не харнес роя" eq "$rc" "1"
+check "агент: мусор в чужой строке рою не мешает" eq "$(harness_current developer)" "claude"
+
 echo "harness.test.sh: $PASS ok, $FAIL fail"
 [ "$FAIL" -eq 0 ]

@@ -16,7 +16,7 @@ ORCH_LIB="$SCRIPT_DIR/lib"
 # Харнес роя: claude (по умолчанию) или codex — см. lib/harness.sh и ветку codex ниже.
 # shellcheck source=lib/harness.sh
 source "$ORCH_LIB/harness.sh"
-WATCHDOG_HARNESS="$(harness_current 2>/dev/null || echo claude)"
+WATCHDOG_HARNESS="$(harness_current "$AGENT" 2>/dev/null || echo claude)"
 
 # Idle-triggered memory consolidation: after the agent sits on a clean idle prompt
 # for MEMORY_IDLE_CONSOLIDATE_MIN minutes, nudge the session to reflect (once per

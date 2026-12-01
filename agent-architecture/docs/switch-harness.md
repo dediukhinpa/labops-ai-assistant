@@ -5,7 +5,8 @@
 `harness_set_swarm` (установщик менять харнес существующего роя отказывается — см.
 [codex-harness.md](codex-harness.md)).
 
-Харнес один на весь рой и хранится в `~/.claude-lab/shared/swarm.env` (`HARNESS=claude|codex`).
+Харнес роя хранится в `~/.claude-lab/shared/swarm.env` (`HARNESS=claude|codex`). Отдельному
+агенту можно задать свой — см. «Один агент».
 
 ## Команда
 
@@ -16,6 +17,23 @@ bash orchestration/switch-harness.sh codex --dry-run # показать план
 ```
 
 Запускать **от пользователя агентов** (у него лаборатория и `swarm.env`), не от root.
+
+### Один агент
+
+```bash
+bash orchestration/switch-harness.sh codex --agent <id> --dry-run
+bash orchestration/switch-harness.sh codex --agent <id>
+bash orchestration/switch-harness.sh claude --agent <id>   # вернуть
+```
+
+Бэкап, остановка, конвертация, запуск и откат касаются только этого агента, остальных не
+останавливаем. Исключение — общий сервис маскирования: шаг `pii-setup.sh host` один на хост.
+В `swarm.env` пишется строка `HARNESS_AGENT_<ID>` (заглавными, `-` → `_`), она сильнее
+`HARNESS`. При возврате к харнесу роя строка убирается. Пока такая строка есть, перевод всего
+роя отказывает: сначала верните агента через `--agent`.
+
+Отдельный webhook-listener (`tg-plugin/webhook-listener`) читает ту же строку по имени папки
+агента, но только при старте: после перевода такого агента listener нужно перезапустить.
 
 Переменные: `PRIMARY_MODEL=<модель>` (умолчание — дефолт целевого харнеса: `sonnet` для claude,
 `gpt-6.2-sol` для codex), `SKIP_LOGIN=1` (подписка уже готова).

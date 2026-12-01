@@ -40,8 +40,10 @@ SHARED_SKILLS_SRC="${DISTRO_ROOT}/skills"
 # shellcheck source=../orchestration/lib/harness.sh
 . "${DISTRO_ROOT}/orchestration/lib/harness.sh"
 # Харнес роя (claude|codex) выбран первым вопросом установки и записан в shared/swarm.env;
-# здесь только читается. Для claude всё ниже работает как раньше, побайтно.
-HARNESS="$(harness_current)" || exit 1
+# здесь только читается. Для claude всё ниже работает как раньше, побайтно. Если id агента
+# уже известен (неинтерактивный запуск), учитываем и его собственный харнес.
+HARNESS_FOR_ID="${NEW_AGENT_ID:-$(echo "${AGENT_NAME:-}" | tr '[:upper:]' '[:lower:]' | tr ' ' '-')}"
+HARNESS="$(harness_current "$HARNESS_FOR_ID")" || exit 1
 CODEX_TEMPLATES_DIR="${TEMPLATES_DIR}/codex"
 CODEX_WORKSPACE_PY="${SCRIPT_DIR}/codex_workspace.py"
 log()   { ok "$1"; }

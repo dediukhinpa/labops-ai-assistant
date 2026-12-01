@@ -23,6 +23,8 @@
 #   bash switch-harness.sh codex            # перевести рой на Codex (ChatGPT)
 #   bash switch-harness.sh claude           # перевести рой на Claude Code
 #   bash switch-harness.sh codex --dry-run  # показать план, ничего не меняя
+#   bash switch-harness.sh codex --agent <id>  # перевести только одного агента; остальные
+#                            не останавливаются, в swarm.env пишется HARNESS_AGENT_<ID>
 #
 # Переменные:
 #   PRIMARY_MODEL=<модель>   модель для всех агентов после перехода (умолчание — дефолт
@@ -58,13 +60,16 @@ die()  { printf '[switch-harness] ОШИБКА: %s\n' "$*" >&2; exit 1; }
 # ── Аргументы ─────────────────────────────────────────────────────
 TARGET=""
 DRY_RUN=0
-for arg in "$@"; do
-  case "$arg" in
-    claude|codex) TARGET="$arg" ;;
+ONLY_AGENT=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    claude|codex) TARGET="$1" ;;
     --dry-run)    DRY_RUN=1 ;;
-    -h|--help)    sed -n '2,27p' "$0"; exit 0 ;;
-    *)            die "неизвестный аргумент: $arg (ожидается: claude|codex [--dry-run])" ;;
+    --agent)      ONLY_AGENT="${2:-}"; [ -n "$ONLY_AGENT" ] || die "--agent: не указан id агента"; shift ;;
+    -h|--help)    sed -n '2,29p' "$0"; exit 0 ;;
+    *)            die "неизвестный аргумент: $1 (ожидается: claude|codex [--agent <id>] [--dry-run])" ;;
   esac
+  shift
 done
 [ -n "$TARGET" ] || die "не указан целевой харнес: claude или codex"
 harness_is_known "$TARGET" || die "неизвестный харнес '$TARGET' (ожидается: $HARNESS_KNOWN)"
@@ -74,13 +79,26 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 
 # ── Предполётная проверка ─────────────────────────────────────────
-CURRENT="$(harness_current)" || die "не удалось прочитать текущий харнес из swarm.env"
+CURRENT="$(harness_current "$ONLY_AGENT")" || die "не удалось прочитать текущий харнес из swarm.env"
 LAB="${CLAUDE_LAB:-$HOME/.claude-lab}"
 MODEL="${PRIMARY_MODEL:-$(harness_default_model "$TARGET")}"
 
 mapfile -t AGENTS < <(list_agents)
 if [ "${#AGENTS[@]}" -eq 0 ]; then
   die "в лаборатории $LAB нет агентов — переключать нечего (для нового роя просто поставь его на нужном харнесе)."
+fi
+if [ -n "$ONLY_AGENT" ]; then
+  printf '%s\n' "${AGENTS[@]}" | grep -qxF -- "$ONLY_AGENT" \
+    || die "агента '$ONLY_AGENT' нет в лаборатории $LAB (есть: ${AGENTS[*]})"
+  AGENTS=("$ONLY_AGENT")
+  SCOPE="агент $ONLY_AGENT"
+else
+  # Собственный харнес агента сильнее харнеса роя: перевод роя его бы не коснулся, а конфиги
+  # агента были бы уже сконвертированы. Поэтому сначала агента возвращают к харнесу роя.
+  OVERRIDES="$(harness_agent_overrides)"
+  [ -z "$OVERRIDES" ] \
+    || die "у агентов свой харнес ($(tr '\n' ' ' <<< "$OVERRIDES")): сначала верни их: switch-harness.sh $CURRENT --agent <id>"
+  SCOPE="рой"
 fi
 
 # agent_disabled <agent> — агент отключён оператором: юнит есть, но disabled, и watchdog не
@@ -103,13 +121,14 @@ log "рой: $LAB"
 log "агенты (${#AGENTS[@]}): ${AGENTS[*]}"
 [ "${#DISABLED[@]}" -eq 0 ] \
   || log "отключены оператором (конвертирую, но не запускаю): ${DISABLED[*]}"
+[ -z "$ONLY_AGENT" ] || log "перевожу только: $ONLY_AGENT (остальные агенты не затрагиваются)"
 log "харнес: $CURRENT → $TARGET"
 log "модель после перехода: $MODEL"
 [ "${SKIP_LOGIN:-0}" = "1" ] && log "встроенный вход: пропущен (SKIP_LOGIN=1)"
 [ "$DRY_RUN" = "1" ] && log "режим: --dry-run (ничего не меняется)"
 
 if [ "$CURRENT" = "$TARGET" ]; then
-  log "рой уже на $TARGET — делать нечего."
+  log "$SCOPE уже на $TARGET — делать нечего."
   exit 0
 fi
 
@@ -304,10 +323,16 @@ stop_all() {
   done
   return 0
 }
+flip_to() {  # <харнес>: весь рой или только выбранный агент
+  if [ -n "$ONLY_AGENT" ]; then harness_switch_agent "$ONLY_AGENT" "$1"; else harness_switch_swarm "$1"; fi
+}
 flip_swarm() {
   step "Переключение swarm.env → $TARGET"
-  [ "$DRY_RUN" = "1" ] && { log "· (план) harness_switch_swarm $TARGET"; return 0; }
-  harness_switch_swarm "$TARGET"
+  if [ "$DRY_RUN" = "1" ]; then
+    log "· (план) записать харнес $TARGET ($SCOPE)"
+    return 0
+  fi
+  flip_to "$TARGET"
 }
 # pii_agents — прокси каждого агента. После флипа (харнес уже codex) и до конвертации: порт из
 # env-файла прокси попадает в config.toml. Отключённому агенту прокси настраиваем, но не держим
@@ -389,7 +414,7 @@ restore_proxy() {
 rollback() {
   warn "СБОЙ перехода — откат из бэкапа $BACKUP_DIR"
   local a
-  harness_switch_swarm "$CURRENT" 2>/dev/null || true
+  flip_to "$CURRENT" 2>/dev/null || true
   [ -f "$BACKUP_DIR/swarm.env" ] && cp -a "$BACKUP_DIR/swarm.env" "$LAB/shared/swarm.env"
   for a in "${AGENTS[@]}"; do
     if [ -f "$BACKUP_DIR/$a.tgz" ]; then
@@ -422,6 +447,6 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-step "Готово: рой переведён $CURRENT → $TARGET (модель: $MODEL)"
+step "Готово: $SCOPE, $CURRENT → $TARGET (модель: $MODEL)"
 log "диалоговая история не переносится — агенты стартовали свежими сессиями; память в core/ цела, вспомнят через recall."
 log "бэкап для отката: $BACKUP_DIR"

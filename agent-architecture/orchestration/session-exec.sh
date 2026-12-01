@@ -38,7 +38,7 @@ PII_MODE="$(pii_mode_get "$AGENT")"
 # ./src/server.ts его не видно — watchdog перезапускал живого агента каждые 30 с.
 . "$HERE/lib/harness.sh"
 . "$HERE/lib/codex-watch.sh"
-if [ "$(harness_current)" = "codex" ]; then
+if [ "$(harness_current "$AGENT")" = "codex" ]; then
   export LABOPS_HARNESS=codex
   CODEX_HOME="$(codex_home_of "$AGENT")"
   export CODEX_HOME

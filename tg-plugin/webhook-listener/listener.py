@@ -175,12 +175,24 @@ def _read_env_file_value(path: Path, key: str) -> str:
     return value
 
 
-def _read_harness(swarm_env: Path) -> str:
-    """Харнес роя из swarm.env. Неизвестное значение — отказ старта, а не тихий claude.
+def _read_harness(swarm_env: Path, agent: str = "") -> str:
+    """Харнес агента из swarm.env: собственный (HARNESS_AGENT_<ИМЯ>), иначе харнес роя.
 
-    Агент codex, запущенный как claude, ушёл бы мимо своего конфига и pii-proxy.
+    Неизвестное значение — отказ старта, а не тихий claude: агент codex, запущенный как
+    claude, ушёл бы мимо своего конфига и pii-proxy.
+
+    Args:
+        swarm_env: Путь к swarm.env.
+        agent: Id агента; пусто или не id — только харнес роя.
+
+    Returns:
+        Имя харнеса: claude или codex.
     """
-    value = _read_env_file_value(swarm_env, "HARNESS")
+    value = ""
+    if re.fullmatch(r"[a-z0-9][a-z0-9-]*", agent):
+        key = f"HARNESS_AGENT_{agent.upper().replace('-', '_')}"
+        value = _read_env_file_value(swarm_env, key)
+    value = value or _read_env_file_value(swarm_env, "HARNESS")
     if not value:
         return HARNESS_CLAUDE
     if value not in HARNESS_KNOWN:
@@ -190,7 +202,8 @@ def _read_harness(swarm_env: Path) -> str:
     return value
 
 
-HARNESS = _read_harness(SWARM_ENV_PATH)
+# Папка агента — <lab>/<agent>/.claude, её имя и есть id.
+HARNESS = _read_harness(SWARM_ENV_PATH, AGENT_WORKSPACE.parent.name)
 # CODEX_HOME агента — сосед рабочей папки: <lab>/<agent>/.claude и <lab>/<agent>/.codex.
 CODEX_HOME = Path(os.environ.get("WEBHOOK_CODEX_HOME") or str(AGENT_WORKSPACE.parent / ".codex"))
 if HARNESS == HARNESS_CODEX and not (CODEX_HOME / "config.toml").is_file():

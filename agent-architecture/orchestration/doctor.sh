@@ -62,7 +62,7 @@ source "$SCRIPT_DIR/lib/codex-watch.sh"
 source "$SCRIPT_DIR/lib/agent-env.sh"
 # shellcheck source=lib/pii.sh
 source "$SCRIPT_DIR/lib/pii.sh"
-DOCTOR_HARNESS="$(harness_current 2>/dev/null || echo claude)"
+DOCTOR_HARNESS="$(harness_current "$AGENT" 2>/dev/null || echo claude)"
 # Сколько секунд heartbeat драйвера Codex считается свежим (драйвер пишет его раз в минуту).
 DOCTOR_CODEX_HEARTBEAT_STALE="${DOCTOR_CODEX_HEARTBEAT_STALE:-300}"
 

@@ -16,7 +16,7 @@
 # Подключается через source; set -e не включает.
 #
 # Использование:
-#   harness_current                 печатает claude|codex (код 1 — в swarm.env мусор)
+#   harness_current [агент]         печатает claude|codex (код 1 — в swarm.env мусор)
 #   harness_set_swarm <харнес>      записывает выбор установщика (см. ниже правила)
 #   harness_default_model <харнес>  модель по умолчанию для новых агентов
 #   harness_bin <харнес>            имя исполняемого файла CLI
@@ -43,25 +43,40 @@ harness_is_known() {
   esac
 }
 
-# harness_read_swarm — значение HARNESS из swarm.env как есть (пусто — не задано).
-# Последняя строка выигрывает, как при source; кавычки и пробелы по краям срезаются.
+# harness_agent_key <агент> — имя строки swarm.env с собственным харнесом агента
+# (tony → HARNESS_AGENT_TONY). Код 1 — это не id агента. В id нет «_», поэтому замена «-» на
+# «_» не сводит двух разных агентов к одной строке.
+harness_agent_key() {
+  local name="$1"
+  [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 1
+  name="${name^^}"
+  printf 'HARNESS_AGENT_%s' "${name//-/_}"
+}
+
+# harness_read_swarm [ключ] — значение строки swarm.env как есть (пусто — не задано), по
+# умолчанию HARNESS. Последняя строка выигрывает, как при source; кавычки и пробелы по краям
+# срезаются.
 harness_read_swarm() {
-  local file value=""
+  local key="${1:-HARNESS}" file value=""
   file="$(harness_swarm_env)"
   [ -f "$file" ] || return 0
-  value="$(sed -n 's/^[[:space:]]*HARNESS=//p' "$file" | tail -n 1)"
+  value="$(sed -n "s/^[[:space:]]*${key}=//p" "$file" | tail -n 1)"
   value="${value%"${value##*[![:space:]]}"}"
   value="${value#\"}"; value="${value%\"}"
   value="${value#\'}"; value="${value%\'}"
   printf '%s' "$value"
 }
 
-# harness_current — харнес роя. Неизвестное значение в swarm.env — ошибка, а не
+# harness_current [агент] — харнес агента: его собственный (HARNESS_AGENT_<ИМЯ>), а если не
+# задан или агент не указан — харнес роя. Неизвестное значение в swarm.env — ошибка, а не
 # тихий откат на claude: агент codex, запущенный как claude, ушёл бы мимо своего
 # конфига и прокси.
 harness_current() {
-  local value
-  value="$(harness_read_swarm)"
+  local value="" key
+  if [ -n "${1:-}" ] && key="$(harness_agent_key "$1")"; then
+    value="$(harness_read_swarm "$key")"
+  fi
+  [ -n "$value" ] || value="$(harness_read_swarm)"
   if [ -z "$value" ]; then
     printf '%s\n' "$HARNESS_DEFAULT"
     return 0
@@ -113,20 +128,33 @@ harness_set_swarm() {
   harness_write_swarm "$want"
 }
 
-# harness_write_swarm <харнес> — атомарная запись строки HARNESS= в swarm.env (права 600,
-# прочие строки файла сохраняются). Без проверок: их делают вызывающие (set/switch).
-harness_write_swarm() {
-  local want="$1" file tmp
+# harness_write_key <ключ> <значение> — атомарно заменить строку swarm.env (права 600, прочие
+# строки сохраняются). Пустое значение убирает строку. Без проверок: их делают вызывающие.
+harness_write_key() {
+  local key="$1" value="$2" file tmp
   file="$(harness_swarm_env)"
   mkdir -p "$(dirname "$file")"
   tmp="$(mktemp "${file}.XXXXXX")"
   if [ -f "$file" ]; then
-    grep -v '^[[:space:]]*HARNESS=' "$file" > "$tmp" || true
+    grep -v "^[[:space:]]*${key}=" "$file" > "$tmp" || true
   fi
-  printf 'HARNESS=%s\n' "$want" >> "$tmp"
+  if [ -n "$value" ]; then printf '%s=%s\n' "$key" "$value" >> "$tmp"; fi
   chmod 600 "$tmp"
   mv -f "$tmp" "$file"
-  echo "harness: харнес роя — $want ($file)"
+}
+
+# harness_write_swarm <харнес> — запись харнеса роя (строка HARNESS=).
+harness_write_swarm() {
+  harness_write_key HARNESS "$1" || return 1
+  echo "harness: харнес роя — $1 ($(harness_swarm_env))"
+}
+
+# harness_agent_overrides — строки swarm.env с собственным харнесом агентов (пусто — нет).
+harness_agent_overrides() {
+  local file
+  file="$(harness_swarm_env)"
+  [ -f "$file" ] || return 0
+  grep -E '^[[:space:]]*HARNESS_AGENT_[A-Z0-9_]+=' "$file" || true
 }
 
 # harness_switch_swarm <харнес> — ПЕРЕВОД существующего роя на другой харнес: та самая
@@ -141,6 +169,28 @@ harness_switch_swarm() {
     return 1
   fi
   harness_write_swarm "$want"
+}
+
+# harness_switch_agent <агент> <харнес> — то же для ОДНОГО агента, остальной рой не меняется.
+# Харнес совпал с харнесом роя — собственная строка не нужна, убираем её. Вызывать только из
+# switch-harness.sh --agent, после бэкапа и остановки агента.
+harness_switch_agent() {
+  local agent="$1" want="$2" key swarm
+  if ! key="$(harness_agent_key "$agent")"; then
+    echo "harness: недопустимый id агента '$agent'" >&2
+    return 1
+  fi
+  if ! harness_is_known "$want"; then
+    echo "harness: неизвестный харнес '$want' (ожидается: $HARNESS_KNOWN)" >&2
+    return 1
+  fi
+  swarm="$(harness_current)" || return 1
+  if [ "$want" = "$swarm" ]; then
+    harness_write_key "$key" "" || return 1
+  else
+    harness_write_key "$key" "$want" || return 1
+  fi
+  echo "harness: харнес агента $agent — $want ($(harness_swarm_env))"
 }
 
 # harness_default_model <харнес> — модель по умолчанию для новых агентов.
