@@ -120,6 +120,39 @@ def lemma(word: str) -> str:
     return parses[0].normal_form.replace("ё", "е") if parses else lowered
 
 
+def _name_lemma(word: str, gender: str | None) -> str:
+    """Лемма личного имени с учётом рода человека.
+
+    У некоторых женских имён мужской и женский разборы в косвенном падеже равновесны
+    («Марину» → masc «марин» 0.5 / femn «марина» 0.5), и `lemma` брала первый (мужской):
+    ключ ФИО расходился с именительным, и один человек получал несколько токенов. Здесь при
+    равенстве верхних разборов берётся разбор известного рода, а если род неизвестен —
+    женский (как у фамилий на «-а», R3-ALG-14), чтобы косвенная форма давала ту же лемму,
+    что и именительная. Неоднозначности нет (один род у верхних разборов) — как `lemma`.
+
+    Args:
+        word: Слово ФИО в любом падеже.
+        gender: Род человека (`GENDER_MALE`/`GENDER_FEMALE`) или None.
+
+    Returns:
+        Лемма в нижнем регистре.
+    """
+    lowered = word.lower().replace("ё", "е")
+    if len(lowered) == 1:
+        return lowered
+    names = [p for p in _parse(lowered) if "Name" in p.tag and "plur" not in p.tag]
+    if len(names) < 2:
+        return lemma(word)
+    top = names[0].score
+    tied = [p for p in names if p.score >= top]
+    tied_genders = {"masc" if "masc" in p.tag else "femn" if "femn" in p.tag else "" for p in tied}
+    if tied_genders != {"masc", "femn"}:  # верхние разборы одного рода: неоднозначности нет
+        return lemma(word)
+    want = {GENDER_MALE: "masc", GENDER_FEMALE: "femn"}.get(gender or "", "femn")
+    pick = next((p for p in tied if want in p.tag), None)
+    return pick.normal_form.replace("ё", "е") if pick is not None else lemma(word)
+
+
 @lru_cache(maxsize=LEMMA_CACHE_SIZE)
 def common_lemma(word: str) -> str:
     """Лемма слова как обычного слова, без предпочтения разбора «фамилия/имя/отчество».
@@ -190,7 +223,7 @@ def _name_vote(word: str) -> str | None:
     genders = {
         g
         for p in _parse(lowered)
-        if "Name" in p.tag
+        if "Name" in p.tag or "Patr" in p.tag
         for g in (GENDER_MALE if "masc" in p.tag else GENDER_FEMALE if "femn" in p.tag else "",)
         if g
     }
@@ -294,8 +327,9 @@ def person_key(text: str) -> str:
         if known is not None:
             return known
     raw = WORD_RE.findall(text)
-    parts = sorted(lemma(w) for w in raw)
+    # Род определяется до лемм: он снимает неоднозначность леммы личного имени (см. `_name_lemma`).
     gender = gender_of(raw)
+    parts = sorted(_name_lemma(w, gender) for w in raw)
     if gender:
         parts.append(f"{GENDER_PREFIX}{gender}")
     key = " ".join(parts)
@@ -583,11 +617,19 @@ def _name_parses(word: str, grammemes: tuple[str, ...]) -> list[Parse]:
 
 
 def _word_gender(word: str, grammemes: tuple[str, ...]) -> str | None:
-    """Род («masc»/«femn») главного разбора слова с нужной граммемой или None."""
+    """Род («masc»/«femn») слова с нужной граммемой или None.
+
+    Если верхние (равновесные) разборы спорят о роде — «Марину» (masc дат. 0.5 / femn вин. 0.5),
+    «Сашу» — рода нет: прежде брался первый разбор (мужской), и винительная форма женского имени
+    получала ошибочную метку дательного (D4). Единственный род верхних разборов — он и есть.
+    """
     parses = _name_parses(word, grammemes)
     if not parses:
         return None
-    return next((g for g in (GENDER_MASC, GENDER_FEMN) if g in parses[0].tag), None)
+    top = parses[0].score
+    genders = {g for p in parses if p.score >= top
+               for g in (GENDER_MASC, GENDER_FEMN) if g in p.tag}
+    return genders.pop() if len(genders) == 1 else None
 
 
 def _surname_gender(word: str) -> str | None:
@@ -686,17 +728,34 @@ def _word_cases(word: str, gender: str | None) -> frozenset[str] | None:
     return frozenset(cases)
 
 
-def person_case(text: str) -> str | None:
+# Предлоги, однозначно управляющие падежом: ими добивается неоднозначная по форме метка
+# (D5). Многозначные («в», «на», «за», «с», «по», «под») не включены — они метку не навязывают.
+PREPOSITION_CASE = {
+    **dict.fromkeys(("о", "об", "обо", "при"), "loct"),
+    **dict.fromkeys(("к", "ко"), "datv"),
+    **dict.fromkeys(("про", "через", "сквозь"), "accs"),
+    **dict.fromkeys(("над", "перед", "передо"), "ablt"),
+    **dict.fromkeys(
+        ("без", "для", "до", "из", "из-за", "из-под", "от", "у", "около", "возле", "вокруг",
+         "мимо", "кроме", "среди", "против", "ради", "после", "сверх"),
+        "gent",
+    ),
+}
+
+
+def person_case(text: str, preposition: str | None = None) -> str | None:
     """Косвенный падеж ФИО для падежной метки или None, если метку ставить нельзя.
 
     Падеж определяется по словам ФИО: берутся падежи всех разборов каждого слова (род - по
     имени/отчеству, как в `inflect_person`), и ищется пересечение по словам. Метка ставится,
-    только если пересечение - ровно один косвенный падеж. Именительный (метки нет), несколько
-    общих падежей («Иванову»: муж. дат. / жен. вин.; «Иванова»: жен. им. / муж. род.) и ни одного
-    общего - без метки. Инициалы на падеж не влияют; слова без разбора ФИО не учитываются.
+    если пересечение - ровно один косвенный падеж. При нескольких общих падежах («Петровой
+    Ольге»: дат. / предл.) падеж добивается управляющим предлогом перед ФИО, если он однозначен
+    (`preposition`), иначе метки нет. Именительный - без метки. Инициалы на падеж не влияют;
+    слова без разбора ФИО не учитываются.
 
     Args:
         text: ФИО в том виде, как оно стоит в тексте.
+        preposition: Предлог непосредственно перед ФИО (в нижнем регистре) или None.
 
     Returns:
         Код падежа из INFLECT_CASES, кроме «nomn», либо None.
@@ -709,7 +768,12 @@ def person_case(text: str) -> str | None:
         if cases is None:
             continue
         common = cases if common is None else common & cases
-    if common is None or len(common) != 1:
+    if common is None or not common:
         return None
+    if len(common) > 1:
+        governed = PREPOSITION_CASE.get(preposition) if preposition else None
+        if governed is None or governed not in common:
+            return None
+        common = frozenset({governed})
     (case,) = common
     return None if case == "nomn" else case
