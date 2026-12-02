@@ -1,21 +1,21 @@
 # labops-pii: вендоренная копия. Не править руками — тест проекта сверяет хеши.
 # Обновление: tools/vendor.py из репозитория labops-pii (новый тег -> PR в проекте).
-ref: v1.3.0
-tag: v1.3.0
-commit: a4081b048608b6f23d9f7f19df555d94188ccfb9
+ref: v1.3.3
+tag: v1.3.3
+commit: d6742e1449e11231788fb0bbe118a2f8ca227a5d
 parts: media,service,ts
-vendored_at: 2026-11-25T20:51:44Z
+vendored_at: 2026-12-02T10:08:53Z
 hash_algorithm: sha256
 files:
   ff5954d3b42399cef4579d7144a75e2b42c4bd982f549d86d1a46478fa7378b0  LICENSE
-  7746864c3ce24c3ec412a7847a895546e6de72dfedd1c533aef276be7637e427  labops_pii/__init__.py
+  f0d155f7cc7217013d6166d79237f209b4c6c2db0ecf49122b474f144b222e4e  labops_pii/__init__.py
   356ad6a8aee34e5cbcb7e75d1ff954d7391fe8a511484ad71877fde0389a514b  labops_pii/__main__.py
   a6ccef9fc2ca1aa75117541f832702dd9c3d4ebecf2186d0fdef5fd03c8e8e08  labops_pii/allowlist.py
   0e6744aa521f8d2a65e748dabe80c7919da988b481c4eb5c781bac817bd36a27  labops_pii/api.py
   fc9b9cef86099a9999a9423daa03306ee694bd4f2aea090e300f27d0b9ed5189  labops_pii/body_guard.py
   027288d8b935ffce3096ede3689c69ee88c7370f78073286561ed54b8bc08763  labops_pii/checksums.py
   a964090bf6ed0b80fd4633c8c6c9018d9325f3411226b6583af7601b755264f9  labops_pii/config.py
-  3989ec57758870d56dfa1e9a074e36263ca44fb9190c9e69f5ef62f07a1ca228  labops_pii/detector.py
+  6fea64ad6f219155d804db73015969b32bf6dd8f0925bb61e8df141eba4842ff  labops_pii/detector.py
   5f29384a9c7dade20f12992cf9a4cedde0d0e7dd704bd7aac64ebe20f261d9dc  labops_pii/errors.py
   d67189690e9f239b1e93c76ff43943a08d85b278f3f78a7881df249ff872058d  labops_pii/inflect.py
   25a6d3fa10ef26a0804971f13e92793d9cd0ad83604bfeb31d8014a242b4f0b7  labops_pii/jsonlog.py
@@ -31,24 +31,24 @@ files:
   c40d65518719f40faaeb5ad6c776096219ef77a99684b3c9ea279c65f4226e05  labops_pii/media/mask/codes.py
   b4e858cb7741e952cfaf9491ec368332ae86d78ed0bdb65468545a1808046098  labops_pii/media/mask/config.py
   1ebb74afa00c68a7862d01755b7f2526a51d78df1f580353fec9f5117755045a  labops_pii/media/mask/faces.py
-  6c52c863dbea96372894cae709e6fbc53687dda8b2e67ad435a44a15e6cc868a  labops_pii/media/mask/imaging.py
+  324cb86177c19fa606d37ff6b2c6d18fdd557f2d9246df1fa7feef94342ae55c  labops_pii/media/mask/imaging.py
   9b925b7ab0bd0cc4db7c5891acce1c7a3531b3a02a6e84871497434a3b156527  labops_pii/media/mask/jsonlog.py
-  0a18998366bbb2caca3bf17fb394074c79e841775a472d0b5656087dc3cf356c  labops_pii/media/mask/ocr.py
+  9dc2b2c7f5f6ea13db2b2ef5b8c6abd9cdefd6079c732fab24d1111873dfb948  labops_pii/media/mask/ocr.py
   bc6c73cf6fc88ea6135beade2d286225db62e573a3c94a7d550f502a0d287ce1  labops_pii/media/mask/pdfdoc.py
   c6eab763d5cbf8291f8fe791f8b386ce142035b85c0c2c671d5cd4569117c9a9  labops_pii/media/mask/unreadable.py
-  a9bc19df5af8c09dd0cf16df45955611dd220e0b59a730d994852f09ea613f51  labops_pii/morph.py
+  170535116352037e1c8e30437c86aa5d79ddbb131fac8fc8521baf273c385b0c  labops_pii/morph.py
   8310e2d4f00923d92feab6b058e4ba57671d4f5cba8bd32887ab61db8af0065c  labops_pii/name_hints.py
   fda82d1a1be4a98a170fc4361956ce48f5e169d94cf2e7e6a9d92f3c437a2262  labops_pii/patronymic.py
-  102636ed99f4d7f170b3611a9097bbd5235476463487eef1ebca4f3d5b61f83a  labops_pii/pii_patterns.py
+  b524c797d0e0d7335b13f12a46a7e233084e1316335490a682ab95c2630bb96e  labops_pii/pii_patterns.py
   b0f193133e70224e94c8524c4991197114f29fa4b1c8f770d1644824b7ebbb34  labops_pii/rekey.py
-  3ffda7298321623d7c198fe850e4c2ebd2ef27bd2fb0956aef8a643621693426  labops_pii/service.py
+  27527e38d09bf978d48e9c0cdfe3a8912ad7f8d1c2cc59717868d6d23d8ec594  labops_pii/service.py
   a704e20715660579d2e3690356eb97197ced746feeaf22a9a1ebf268c7edb11a  labops_pii/store.py
   06256424fe301305c468d43f2e56dbc9fbf99aed9d6dc06e4d521201d6437b14  labops_pii/tech_tokens.py
   ff5954d3b42399cef4579d7144a75e2b42c4bd982f549d86d1a46478fa7378b0  ts/LICENSE
   a99699e44cc5dc561973aca532fb059c3345cb0c4a6c3eed9ed2a845000e97a3  ts/bun.lock
-  397eecbf53320c3152da078aa333fac9ff44b467249e950f9fadde7d46375366  ts/package.json
+  aa0e22c74e4424e0e91605d3d5098309672cfeba452fd4fc6c338eb33f4ac69e  ts/package.json
   1764223fd09722d0bb2007eeacad777695d3cecfe7ba5e07ab95eb35fec6a16b  ts/src/constants.ts
-  0528858775883fd26b3fe462046d928fedde8273fc2df9dd96acaeb4e89b0b9c  ts/src/detector/address-patterns.ts
+  ce5c326807fbac879dcb820dc204d76376e37adef398a743484b59f913879064  ts/src/detector/address-patterns.ts
   f53c2a4725568adf851c514501d44a753a4833eb78372d0124f9bdcfdf532b08  ts/src/detector/addresses.ts
   e9775efc3b4617653f59a0cbe1823b84bc4da96d13b3011586ff6974dd30e71f  ts/src/detector/allowlist.ts
   776499ea9e80e084a49a29510d5e735891c6831284b1086f91dc21866b9561d6  ts/src/detector/dictionary/latin-names-data.ts
