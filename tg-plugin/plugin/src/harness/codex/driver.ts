@@ -98,6 +98,97 @@ export const PII_INTERRUPT_TIMEOUT_MS = 10_000
 const INTERRUPT_POLL_MS = 50
 /** Сколько id асинхронных сообщений агента помнить, чтобы не отправить одно дважды. */
 export const ASYNC_SEEN_LIMIT = 200
+/**
+ * Запас к объявленному времени снятия лимита использования: бэкенд снимает лимит не минута
+ * в минуту, поэтому авто-повтор ставится позже. Переопределяется USAGE_LIMIT_BUFFER_ENV.
+ */
+export const USAGE_LIMIT_RETRY_BUFFER_DEFAULT_MS = 180_000
+/** Переменная окружения: запас к времени снятия лимита, секунды. */
+export const USAGE_LIMIT_BUFFER_ENV = 'LABOPS_CODEX_LIMIT_BUFFER_SEC'
+/** Отложенный повтор, когда время снятия лимита из текста ошибки не разобрать. */
+export const USAGE_LIMIT_RETRY_FALLBACK_DEFAULT_MS = 1_800_000
+/** Переменная окружения: отложенный повтор при неизвестном времени снятия, секунды. */
+export const USAGE_LIMIT_FALLBACK_ENV = 'LABOPS_CODEX_LIMIT_FALLBACK_SEC'
+/** Верхний предел отложенного повтора: страховка от абсурдной паузы при кривом разборе времени. */
+export const USAGE_LIMIT_RETRY_MAX_MS = 21_600_000
+/**
+ * Переменная окружения: смещение (минуты) часового пояса, в котором бэкенд называет
+ * «try again at H:MM»; по умолчанию UTC (0). Промах пояса безопасен: повтор самокорректируется.
+ */
+export const USAGE_LIMIT_TZ_OFFSET_ENV = 'LABOPS_CODEX_LIMIT_TZ_OFFSET_MIN'
+/** Единица времени → множитель в мс (для «try again in N …»). */
+const RETRY_UNIT_MS: Record<string, number> = { second: 1_000, minute: 60_000, hour: 3_600_000 }
+/** Миллисекунд в сутках (для поиска ближайшего будущего «try again at H:MM»). */
+const DAY_MS = 86_400_000
+
+/**
+ * Ход упал из-за достигнутого лимита использования модели (а не иной ошибки). Распознаётся по
+ * тексту ошибки бэкенда ChatGPT/Codex («You've hit your usage limit … try again at …»).
+ *
+ * @param message Текст ошибки хода (turn.error.message).
+ */
+export function isUsageLimitError(message: string): boolean {
+  return /usage limit|hit your usage|rate.?limit|too many requests|quota|try again (?:at|in)\b/i.test(message)
+}
+
+/**
+ * Время снятия лимита из текста ошибки, мс от now (без запаса). «try again in N minutes/hours» —
+ * прямо; «try again at H:MM AM/PM» — ближайшее будущее в поясе tzOffsetMin. Не разобрать — null.
+ */
+function usageLimitBaseDelayMs(message: string, now: number, tzOffsetMin: number): number | null {
+  const relative = /try again in\s+(\d+)\s*(second|minute|hour)s?/i.exec(message)
+  if (relative !== null) {
+    const amount = Number.parseInt(relative[1]!, 10)
+    const unit = RETRY_UNIT_MS[relative[2]!.toLowerCase()]
+    if (unit !== undefined) return amount * unit
+  }
+  const absolute = /try again at\s+(\d{1,2}):(\d{2})\s*(am|pm)?/i.exec(message)
+  if (absolute !== null) {
+    let hour = Number.parseInt(absolute[1]!, 10)
+    const minute = Number.parseInt(absolute[2]!, 10)
+    const meridiem = absolute[3]?.toLowerCase()
+    if (meridiem === 'pm' && hour < 12) hour += 12
+    if (meridiem === 'am' && hour === 12) hour = 0
+    if (hour > 23 || minute > 59) return null
+    // «Настенное» время указано в поясе tzOffsetMin: считаем в сдвинутой шкале, затем — в UTC.
+    const shifted = new Date(now + tzOffsetMin * 60_000)
+    let target =
+      Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate(), hour, minute, 0) -
+      tzOffsetMin * 60_000
+    while (target <= now) target += DAY_MS
+    return target - now
+  }
+  return null
+}
+
+/**
+ * Через сколько мс повторять упавший по лимиту ход: время из текста ошибки (или fallback) плюс
+ * запас, зажатое в [bufferMs, maxMs]. Промах в разборе времени не опасен — верхний предел и
+ * последующая самокоррекция по новому тексту ошибки доведут повтор до момента снятия лимита.
+ */
+export function usageLimitRetryDelayMs(
+  message: string,
+  now: number,
+  opts: { bufferMs: number; fallbackMs: number; maxMs: number; tzOffsetMin: number },
+): number {
+  const base = usageLimitBaseDelayMs(message, now, opts.tzOffsetMin)
+  const delay = (base ?? opts.fallbackMs) + opts.bufferMs
+  return Math.min(Math.max(delay, opts.bufferMs), opts.maxMs)
+}
+
+/**
+ * Сообщение клиенту о лимите: исходный текст ошибки (в нём названо время снятия) плюс когда
+ * будет авто-повтор. retryAt — абсолютное время запланированного повтора (мс эпохи).
+ */
+export function usageLimitNotice(originalMessage: string, retryAt: number): string {
+  const hhmm = new Date(retryAt).toISOString().slice(11, 16)
+  return (
+    `⚠️ Достигнут лимит использования модели.\n${originalMessage.trim()}\n\n` +
+    `⏳ Повторю ваш последний запрос автоматически после снятия лимита — ориентировочно ${hhmm} UTC ` +
+    `(с запасом). Пока лимит действует, новые сообщения встанут в очередь и уйдут агенту следом.`
+  )
+}
+
 /** Версия клиента в initialize. */
 const CLIENT_INFO = { name: 'labops-codex-driver', version: '1.0.0' }
 
@@ -235,6 +326,12 @@ export interface CodexDriverDeps {
   turnWatchMs?: number
   /** Сколько ждать конца хода после прерывания сторожем, мс. */
   stallGraceMs?: number
+  /** Запас к времени снятия лимита перед авто-повтором, мс (по умолчанию USAGE_LIMIT_RETRY_BUFFER_DEFAULT_MS). */
+  limitRetryBufferMs?: number
+  /** Отложенный повтор при неизвестном времени снятия лимита, мс (по умолчанию USAGE_LIMIT_RETRY_FALLBACK_DEFAULT_MS). */
+  limitRetryFallbackMs?: number
+  /** Смещение пояса (минуты) для разбора «try again at H:MM» в тексте лимита (по умолчанию 0 = UTC). */
+  limitTzOffsetMin?: number
 }
 
 interface QueuedInput {
@@ -338,6 +435,13 @@ export class CodexDriver {
   private interrupting: ActiveTurn | undefined
   private readonly exitListeners: Array<(code: number | null) => void> = []
   private readonly now: () => number
+
+  /** До какого времени (мс эпохи) не стартовать ходы: действует лимит использования модели. */
+  private limitedUntil = 0
+  /** Таймер авто-повтора после снятия лимита. */
+  private limitRetryTimer: ReturnType<typeof setTimeout> | undefined
+  /** Клиент уже уведомлён о текущем эпизоде лимита (чтобы не слать повторные уведомления). */
+  private limitNotified = false
 
   private readonly queueFile: string
 
@@ -712,6 +816,34 @@ export class CodexDriver {
   }
 
   /**
+   * Ход упал из-за лимита использования модели: вернуть вход в очередь (без подтверждения),
+   * один раз уведомить клиента (исходный текст ошибки + время авто-повтора) и запланировать
+   * повтор после снятия лимита с запасом. Пока лимит действует, pump() ходы не стартует.
+   */
+  private handleUsageLimit(turn: ActiveTurn, message: string): void {
+    this.deps.log.warn('codex turn hit usage limit', { turn_id: turn.id, chat_id: turn.chatId })
+    this.requeueForReplay(turn)
+    const delay = usageLimitRetryDelayMs(message, this.now(), {
+      bufferMs: this.deps.limitRetryBufferMs ?? USAGE_LIMIT_RETRY_BUFFER_DEFAULT_MS,
+      fallbackMs: this.deps.limitRetryFallbackMs ?? USAGE_LIMIT_RETRY_FALLBACK_DEFAULT_MS,
+      maxMs: USAGE_LIMIT_RETRY_MAX_MS,
+      tzOffsetMin: this.deps.limitTzOffsetMin ?? 0,
+    })
+    this.limitedUntil = this.now() + delay
+    if (!this.limitNotified) {
+      this.limitNotified = true
+      void this.safeDeliver(turn.chatId, usageLimitNotice(message, this.limitedUntil))
+    }
+    if (this.limitRetryTimer !== undefined) clearTimeout(this.limitRetryTimer)
+    this.limitRetryTimer = setTimeout(() => {
+      this.limitRetryTimer = undefined
+      this.limitedUntil = 0
+      void this.pump()
+    }, delay)
+    this.limitRetryTimer.unref?.()
+  }
+
+  /**
    * Принять входящее сообщение (Telegram, задача, webhook).
    *
    * @param event Событие канала; meta.chat_id обязателен.
@@ -871,6 +1003,7 @@ export class CodexDriver {
     if (this.stopping) return
     this.stopping = true
     if (this.heartbeatTimer !== undefined) clearInterval(this.heartbeatTimer)
+    if (this.limitRetryTimer !== undefined) clearTimeout(this.limitRetryTimer)
     await this.safeMemory('session-end', { hook_event_name: 'SessionEnd', reason: 'driver-stop' })
     this.conn?.close()
   }
@@ -978,6 +1111,8 @@ export class CodexDriver {
   private async pump(): Promise<void> {
     if (!this.ready || this.stopping || this.active !== undefined || this.queue.length === 0) return
     if (!this.hookReady()) return
+    // Действует лимит использования модели: ходы не стартуем, вход копится в очереди до авто-повтора.
+    if (this.now() < this.limitedUntil) return
     // Режим сменился — сначала переключиться: сообщение уйдёт уже в нужном режиме.
     if (this.desiredMode() !== this.appliedMode) {
       void this.maybeSwitchMode()
@@ -1156,10 +1291,19 @@ export class CodexDriver {
       return
     }
 
+    // Лимит использования модели: ход не выполнен, но вход не теряем — уведомляем клиента и
+    // повторяем автоматически после снятия лимита. Вход не подтверждаем (нужен для повтора).
+    if (status === 'failed' && isUsageLimitError(String(record(turnData.error).message ?? ''))) {
+      this.handleUsageLimit(turn, String(record(turnData.error).message ?? ''))
+      return
+    }
+
     const items = Array.isArray(turnData.items) ? (turnData.items as unknown[]) : []
     const finalText = lastAgentMessage(items) || turn.lastAgentText
     // Ход закончился (любым статусом) — задачи, которые он взял, выполнены: удалить их файлы.
     for (const q of turn.inputs) q.handle?.ack()
+    // Ход дошёл до конца не по лимиту — эпизод лимита (если был) закрыт: следующий снова уведомит.
+    if (status !== 'failed') this.limitNotified = false
     if (status === 'failed') {
       const message = String(record(turnData.error).message ?? 'неизвестная ошибка')
       this.deps.log.error('codex turn failed', { turn_id: id, error: message })
