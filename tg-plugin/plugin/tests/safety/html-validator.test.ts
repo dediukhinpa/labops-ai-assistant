@@ -60,12 +60,14 @@ describe('validateTelegramHtml — valid passes', () => {
 })
 
 describe('validateTelegramHtml — invalid downgrades', () => {
-  test('unsupported <script> tag → downgrade + escape', () => {
+  test('unsupported <script> tag → downgrade to readable plain text', () => {
     const r = validateTelegramHtml('<script>alert(1)</script>')
     expect(r.downgraded).toBe(true)
-    expect(r.text).not.toContain('<script>')
-    // Body must be HTML-escaped so the literal `<script>` lands as &lt;script&gt;.
-    expect(r.text).toContain('&lt;script&gt;')
+    // Shipped WITHOUT parse_mode, so the body must be PLAIN. The literal
+    // <script> survives as text (shown, never executed), NOT as the literal
+    // entity `&lt;script&gt;` the user would otherwise see.
+    expect(r.text).toBe('<script>alert(1)</script>')
+    expect(r.text).not.toContain('&lt;')
   })
 
   test('unsupported <div> downgrades', () => {
@@ -98,14 +100,15 @@ describe('validateTelegramHtml — invalid downgrades', () => {
     expect(r.downgraded).toBe(true)
   })
 
-  test('downgraded body escapes raw < and > and &', () => {
-    const r = validateTelegramHtml('<script>1 < 2 & 3 > 0</script>')
+  test('downgrade decodes entities + strips safe tags → readable plain', () => {
+    // Unsafe href triggers the downgrade; the rest is valid escaped HTML.
+    // The user must see readable text, not the literal `&lt;`/`&quot;` that
+    // leaked before (the status/activity mirror `&lt;a &quot;&gt;` symptom).
+    const r = validateTelegramHtml('<a href="javascript:x">клик</a> и &lt;тег&gt; &quot;q&quot;')
     expect(r.downgraded).toBe(true)
-    // No tag survives, ampersand/lt/gt all escaped.
-    expect(r.text).not.toMatch(/<[a-zA-Z]/)
-    expect(r.text).toContain('&amp;')
-    expect(r.text).toContain('&lt;')
-    expect(r.text).toContain('&gt;')
+    expect(r.text).toBe('клик и <тег> "q"')
+    expect(r.text).not.toContain('&lt;')
+    expect(r.text).not.toContain('&quot;')
   })
 
   test('never throws on malformed input', () => {

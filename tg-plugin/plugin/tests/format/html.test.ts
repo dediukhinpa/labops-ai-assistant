@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   escapeHtml,
   escapeHtmlAttr,
+  htmlToPlain,
   isTelegramHtmlParseError,
   markdownToTelegramHtml,
 } from '../../src/format/html.js'
@@ -133,5 +134,43 @@ describe('isTelegramHtmlParseError', () => {
     expect(isTelegramHtmlParseError(null)).toBe(false)
     expect(isTelegramHtmlParseError(undefined)).toBe(false)
     expect(isTelegramHtmlParseError(42)).toBe(false)
+  })
+})
+
+describe('htmlToPlain — downgrade fallback', () => {
+  test('decodes the four escapeHtml entities', () => {
+    expect(htmlToPlain('a &amp; b &lt; c &gt; d &quot;q&quot;')).toBe('a & b < c > d "q"')
+  })
+
+  test('round-trips escapeHtml output back to the original', () => {
+    const original = 'if (a < b && c > d) f("x")'
+    expect(htmlToPlain(escapeHtml(original))).toBe(original)
+  })
+
+  test('strips safe tags but keeps their inner text and <a> label', () => {
+    expect(htmlToPlain('<b>bold</b> <code>x</code> <a href="https://e.org">клик</a>')).toBe(
+      'bold x клик',
+    )
+  })
+
+  test('<br> becomes a newline', () => {
+    expect(htmlToPlain('line1<br>line2<br/>line3')).toBe('line1\nline2\nline3')
+  })
+
+  test('the reported mirror symptom — escaped anchor renders readable', () => {
+    // The pane body `<a "...">` escaped to entities inside a <pre> block;
+    // on downgrade it must read plainly, not as literal `&lt;a &quot;&gt;`.
+    expect(htmlToPlain('<pre>&lt;a &quot;href&quot;&gt;</pre>')).toBe('<a "href">')
+    expect(htmlToPlain('<pre>&lt;a &quot;href&quot;&gt;</pre>')).not.toContain('&lt;')
+  })
+
+  test('decode order: a literal "&lt;" the user typed survives', () => {
+    // escapeHtml('&lt;') === '&amp;lt;' — htmlToPlain must give back '&lt;',
+    // not collapse it to '<'.
+    expect(htmlToPlain('&amp;lt;')).toBe('&lt;')
+  })
+
+  test('unknown tags (not in the safe set) survive as literal text', () => {
+    expect(htmlToPlain('<script>alert(1)</script>')).toBe('<script>alert(1)</script>')
   })
 })

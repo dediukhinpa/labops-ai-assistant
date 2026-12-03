@@ -106,7 +106,7 @@ describe('createSafeTelegramApi — HTML validation', () => {
     expect((calls[0]!.opts as SendMessageOpts).parse_mode).toBe('HTML')
   })
 
-  test('invalid HTML downgrades: parse_mode removed + text escaped', async () => {
+  test('invalid HTML downgrades: parse_mode removed + text downgraded to plain', async () => {
     const { api, calls } = makeStubApi()
     const { log, entries } = makeLog()
     const safe = createSafeTelegramApi(api, log)
@@ -116,8 +116,10 @@ describe('createSafeTelegramApi — HTML validation', () => {
     const body = '<script>SECRET_BODY_TOKEN_XYZ</script>'
     await safe.sendMessage('1', body, { parse_mode: 'HTML' })
     expect((calls[0]!.opts as SendMessageOpts).parse_mode).toBeUndefined()
-    expect(calls[0]!.text).not.toContain('<script>')
-    expect(calls[0]!.text).toContain('&lt;script&gt;')
+    // Downgrade ships plain text (no parse_mode): <script> isn't a safe tag,
+    // so it survives as literal text — never the entity `&lt;script&gt;`.
+    expect(calls[0]!.text).toContain('<script>')
+    expect(calls[0]!.text).not.toContain('&lt;')
     // Warn log fired without leaking original body content.
     const warns = entries.filter((e) => e.level === 'warn')
     expect(warns.length).toBeGreaterThan(0)
