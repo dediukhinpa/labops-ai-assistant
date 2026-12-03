@@ -97,6 +97,7 @@ grep -q "^pip install .*pdfplumber==0.11.11" "$LOG" || fail "pip не получ
 grep -q "^pip install .*httpcore==1.0.9" "$LOG" || fail "pip не закрепил httpcore под h11 0.16"
 grep -q "^npm install -g .*docx@9.16.0.*pptxgenjs@4.0.1" "$LOG" || fail "npm не получил закреплённых версий"
 grep -q "^npm config set prefix $H/.local" "$LOG" || fail "npm-префикс не ~/.local — агент не сможет npm -g без sudo"
+grep -q "^npm install -g .*--no-progress" "$LOG" || fail "npm рисует индикатор в терминал оператора"
 pass "pip и npm ставят закреплённые версии, npm-префикс в ~/.local"
 
 PTH="$(find "$H" -name labops-skills.pth | head -n1)"

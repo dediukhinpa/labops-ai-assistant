@@ -143,8 +143,11 @@ PY
   if command -v npm >/dev/null 2>&1; then
     step "Node-пакеты скиллов (docx, pptxgenjs, sharp, ...)"
     skill_tools_as_user "$user" "$home" npm config set prefix "$home/.local" >/dev/null || return 1
-    skill_tools_as_user "$user" "$home" npm install -g --no-fund --no-audit --loglevel=error \
-      "${SKILL_TOOLS_NPM_PACKAGES[@]}" >/dev/null || { warn "npm не поставил пакеты скиллов"; return 1; }
+    # --no-progress: stdout уходит в /dev/null, а индикатор npm рисуется в stderr-терминал —
+    # оператор видел экран «[####....] \ idealTree: sill idealTree buildDeps» без переводов строк.
+    skill_tools_as_user "$user" "$home" npm install -g --no-fund --no-audit --no-progress \
+      --loglevel=error "${SKILL_TOOLS_NPM_PACKAGES[@]}" >/dev/null \
+      || { warn "npm не поставил пакеты скиллов"; return 1; }
     # Node ищет глобальные модули и в ~/.node_modules: require() работает без NODE_PATH.
     skill_tools_as_user "$user" "$home" ln -sfn "$home/.local/lib/node_modules" "$home/.node_modules" \
       || return 1
