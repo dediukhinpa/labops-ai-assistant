@@ -113,7 +113,11 @@ voice_fetch_model() {
   else
     step "скачиваю модель $VOICE_MODEL_REPO (~0,5 ГБ, huggingface.co)"
     # Скачиваем во временный каталог: оборванная загрузка не выглядит готовой моделью.
-    if ! $SUDO env HF_HUB_DISABLE_TELEMETRY=1 "$LABOPS_VOICE_DIR/.venv/bin/python" - \
+    # HF_HUB_VERBOSITY=error: Hub шлёт без токена заголовок X-HF-Warning, и huggingface_hub
+    # печатал оператору «You are sending unauthenticated requests... set a HF_TOKEN» — токен
+    # для публичной модели не нужен. Ошибки загрузки по-прежнему видны (и код возврата тоже).
+    if ! $SUDO env HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_VERBOSITY=error \
+         "$LABOPS_VOICE_DIR/.venv/bin/python" - \
          "$VOICE_MODEL_REPO" "$VOICE_MODEL_REVISION" "$target.part" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
