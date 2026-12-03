@@ -36,9 +36,14 @@ SKILL_TOOLS_APT_PACKAGES=(
   python3-numpy python3-lxml python3-defusedxml python3-httpx python3-requests
 )
 # Python-пакеты, которых нет в apt. Версии закреплены (проверены 23.11.2026 на Ubuntu 26.04).
+# httpcore==1.0.9 — не скиллам, а паре к h11: mcp тянет h11 0.16, а venv видит системный
+# python3-httpcore (Ubuntu 24.04 — 1.0.2, требует h11<0.15). pip печатал оператору «ERROR: ...
+# httpcore 1.0.2 requires h11<0.15», и системный httpx работал с несовместимой парой.
+# httpcore 1.0.9 требует h11>=0.16 и подходит системному httpx (httpcore==1.*).
 SKILL_TOOLS_PIP_PACKAGES=(
   "pdfplumber==0.11.11" "pdf2image==1.17.0" "pytesseract==0.3.13" "python-pptx==1.0.2"
   "markitdown[pptx,docx,xlsx,pdf]==0.1.9" "yt-dlp==2026.10.26" "mcp==2.3.0" "Telethon==1.46.0"
+  "httpcore==1.0.9"
 )
 # Node-пакеты, которые скиллы docx/pptx подключают через require() как «предустановленные».
 SKILL_TOOLS_NPM_PACKAGES=(

@@ -93,6 +93,8 @@ grep -q "^apt-get" "$LOG" && fail "apt-get вызван, хотя все пак�
 pass "все пакеты apt на месте — apt-get не вызывается"
 
 grep -q "^pip install .*pdfplumber==0.11.11" "$LOG" || fail "pip не получил закреплённых версий"
+# Пара к h11 0.16 из mcp: без неё pip ругается на системный httpcore 1.0.2 (Ubuntu 24.04).
+grep -q "^pip install .*httpcore==1.0.9" "$LOG" || fail "pip не закрепил httpcore под h11 0.16"
 grep -q "^npm install -g .*docx@9.16.0.*pptxgenjs@4.0.1" "$LOG" || fail "npm не получил закреплённых версий"
 grep -q "^npm config set prefix $H/.local" "$LOG" || fail "npm-префикс не ~/.local — агент не сможет npm -g без sudo"
 pass "pip и npm ставят закреплённые версии, npm-префикс в ~/.local"
