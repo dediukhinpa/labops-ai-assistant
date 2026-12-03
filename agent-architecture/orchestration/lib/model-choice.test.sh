@@ -6,6 +6,9 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # Харнес читается из swarm.env — тест не должен зависеть от лаборатории машины.
 export CLAUDE_LAB="$(mktemp -d)"
+# И от окружения вызывающего: установщик на Codex экспортирует HARNESS=codex, а сценарии ниже
+# (кроме явных run_codex) — про рой на claude.
+unset HARNESS LABOPS_HARNESS_DEFAULTED
 trap 'rm -rf "$CLAUDE_LAB"' EXIT
 
 # shellcheck disable=SC1091

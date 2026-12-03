@@ -15,6 +15,11 @@ cd "$REPO_DIR"
 # сервер (lib/tmux-test-isolation.sh); здесь снимаем $TMUX на случай, если
 # кто-то это забудет, и уводим сервер по умолчанию во временный каталог.
 unset TMUX TMUX_PANE
+# Гейт проверяет код, а не окружение установки. install.sh экспортирует выбранный харнес
+# (HARNESS=codex) и зовёт этот гейт как self-test: юнит-тесты, рассчитанные на рой по
+# умолчанию, наследовали codex и падали (model-choice: «haiku: нет ошибки») — установка на
+# Codex останавливалась на шаге 5. Тесты сценариев codex задают харнес сами.
+unset HARNESS LABOPS_HARNESS_DEFAULTED
 GATE_TMP="$(mktemp -d)"
 export TMUX_TMPDIR="$GATE_TMP"
 gate_cleanup() {
@@ -1206,9 +1211,25 @@ named="$(
   # twitter, perplexity-research, gws и ещё полдюжины скиллов, которых в комплекте
   # не было никогда. Флаг, а не sed-диапазон: соседний заголовок тоже может
   # начинаться с той же буквы, и диапазон уезжает в чужой раздел.
-  awk '/^## (Skills in this bundle|Bundled skills|Скиллы в комплекте|Скиллы)$/ {f=1; next}
-       /^## / {f=0}
-       f && /^\|/' \
+  # Имя берётся только из колонки, чей заголовок — «Skill»/«скилл»: в описаниях стоят
+  # команды в обратных кавычках (`agent-tidy`, `egress-web`), и гейт, бравший любое `слово`
+  # строки, принимал их за скиллы — с 30.11 self-test падал на каждой новой установке.
+  # Колонка ищется по заголовку (строка перед разделителем |---|), а не «первая»: в
+  # AGENT-LAWS скилл во второй колонке. Колонка живёт до конца раздела — строки таблицы
+  # после пустой строки тоже проверяются. Литералы вместо [Сс]: mawk (awk по умолчанию в
+  # Ubuntu) сравнивает байты, а не буквы.
+  awk 'function flush() { if (prev != "" && col) { split(prev, c, "|"); print c[col] }; prev = "" }
+       FNR == 1 { flush(); f = 0; col = 0 }
+       /^## (Skills in this bundle|Bundled skills|Скиллы в комплекте|Скиллы)$/ {
+         flush(); f = 1; col = 0; next }
+       /^## / { flush(); f = 0; col = 0; next }
+       f && /^\|[ :|-]*$/ {
+         n = split(prev, c, "|"); col = 0; prev = ""
+         for (i = 1; i <= n; i++) if (c[i] ~ /Skill|skill|Скилл|скилл/) { col = i; break }
+         next }
+       f && /^\|/ { flush(); prev = $0; next }
+       { flush() }
+       END { flush() }' \
       skills/README.md README.md README.ru.md agent-template/docs/AGENT-LAWS.md 2>/dev/null \
     | grep -oE '`[a-z][a-z0-9_-]*`' | tr -d '`'
 )"
