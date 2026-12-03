@@ -13,6 +13,9 @@ import {
   READ_REACTION,
   ITEM_STALL_ENV,
   TURN_STALL_ENV,
+  USAGE_LIMIT_BUFFER_ENV,
+  USAGE_LIMIT_FALLBACK_ENV,
+  USAGE_LIMIT_TZ_OFFSET_ENV,
   type PiiMode,
 } from './driver.js'
 import { CHANNEL_SERVER_NAME } from './events.js'
@@ -85,6 +88,23 @@ export function turnStallFromEnv(env: NodeJS.ProcessEnv): number | undefined {
 /** Предел молчания при незавершённом элементе хода из окружения (секунды → мс). */
 export function itemStallFromEnv(env: NodeJS.ProcessEnv): number | undefined {
   return secondsFromEnv(env, ITEM_STALL_ENV)
+}
+
+/** Запас к времени снятия лимита перед авто-повтором из окружения (секунды → мс). */
+export function limitBufferFromEnv(env: NodeJS.ProcessEnv): number | undefined {
+  return secondsFromEnv(env, USAGE_LIMIT_BUFFER_ENV)
+}
+
+/** Отложенный повтор при неизвестном времени снятия лимита из окружения (секунды → мс). */
+export function limitFallbackFromEnv(env: NodeJS.ProcessEnv): number | undefined {
+  return secondsFromEnv(env, USAGE_LIMIT_FALLBACK_ENV)
+}
+
+/** Смещение пояса (минуты) для разбора «try again at H:MM» из окружения; пусто — undefined. */
+export function limitTzOffsetFromEnv(env: NodeJS.ProcessEnv): number | undefined {
+  const raw = env[USAGE_LIMIT_TZ_OFFSET_ENV]
+  if (raw === undefined || !/^-?\d+$/.test(raw.trim())) return undefined
+  return Number.parseInt(raw.trim(), 10)
 }
 
 function secondsFromEnv(env: NodeJS.ProcessEnv, name: string): number | undefined {
@@ -185,6 +205,9 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
   const modeFile = env[PII_MODE_FILE_ENV] ?? ''
   const turnStallMs = turnStallFromEnv(env)
   const itemStallMs = itemStallFromEnv(env)
+  const limitRetryBufferMs = limitBufferFromEnv(env)
+  const limitRetryFallbackMs = limitFallbackFromEnv(env)
+  const limitTzOffsetMin = limitTzOffsetFromEnv(env)
   const codexHome = env.CODEX_HOME ?? ''
   const hookCommand = env[REQUIRED_HOOK_ENV]?.trim() ?? ''
   let driver: CodexDriver | undefined
@@ -205,6 +228,9 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
       : {}),
     ...(turnStallMs !== undefined ? { turnStallMs } : {}),
     ...(itemStallMs !== undefined ? { itemStallMs } : {}),
+    ...(limitRetryBufferMs !== undefined ? { limitRetryBufferMs } : {}),
+    ...(limitRetryFallbackMs !== undefined ? { limitRetryFallbackMs } : {}),
+    ...(limitTzOffsetMin !== undefined ? { limitTzOffsetMin } : {}),
     ...(modeFile !== '' ? { piiMode: piiModeReader(modeFile) } : {}),
     connect: mode =>
       spawnAppServer({

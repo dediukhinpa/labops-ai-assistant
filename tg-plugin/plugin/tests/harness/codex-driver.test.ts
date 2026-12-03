@@ -11,6 +11,9 @@ import { createLogger } from '../../src/log.js'
 import {
   asyncQuestionsOf,
   CodexDriver,
+  isUsageLimitError,
+  usageLimitNotice,
+  usageLimitRetryDelayMs,
   type DeliveryHandle,
   type DriverEffects,
   type MemoryHook,
@@ -148,6 +151,9 @@ function setup(
     itemStallMs?: number
     turnWatchMs?: number
     stallGraceMs?: number
+    limitRetryBufferMs?: number
+    limitRetryFallbackMs?: number
+    limitTzOffsetMin?: number
     requiredHook?: RequiredHook
     /** Доверие хука у следующих запусков app-server (смена режима). */
     laterHookTrust?: string
@@ -215,6 +221,9 @@ function setup(
     ...(opts.itemStallMs !== undefined ? { itemStallMs: opts.itemStallMs } : {}),
     ...(opts.turnWatchMs !== undefined ? { turnWatchMs: opts.turnWatchMs } : {}),
     ...(opts.stallGraceMs !== undefined ? { stallGraceMs: opts.stallGraceMs } : {}),
+    ...(opts.limitRetryBufferMs !== undefined ? { limitRetryBufferMs: opts.limitRetryBufferMs } : {}),
+    ...(opts.limitRetryFallbackMs !== undefined ? { limitRetryFallbackMs: opts.limitRetryFallbackMs } : {}),
+    ...(opts.limitTzOffsetMin !== undefined ? { limitTzOffsetMin: opts.limitTzOffsetMin } : {}),
     ...(opts.requiredHook !== undefined ? { requiredHook: opts.requiredHook } : {}),
   })
   return { driver, server, rec, stateFile, dir }
@@ -412,10 +421,10 @@ describe('конец хода', () => {
     await tick()
     server.notify('turn/completed', {
       threadId: 'thr-new',
-      turn: { id: 'turn-1', status: 'failed', error: { message: 'usage limit' }, items: [] },
+      turn: { id: 'turn-1', status: 'failed', error: { message: 'внутренняя ошибка' }, items: [] },
     })
     await tick()
-    expect(rec.finals[0]!.text).toContain('usage limit')
+    expect(rec.finals[0]!.text).toContain('внутренняя ошибка')
     const stop = rec.memory.find(m => m.hook === 'stop')!
     expect(String(stop.payload.last_user_message)).toContain('Сделай')
     expect(rec.status.at(-1)).toMatchObject({ hook_event_name: 'Stop', chatId: '42' })
@@ -1299,5 +1308,141 @@ describe('обязательный хук', () => {
     expect(second.requests('hooks/list')).toHaveLength(1)
     expect(second.requests('turn/start')).toHaveLength(turns)
     expect(exits).toEqual(turns === 0 ? [null] : [])
+  })
+})
+
+describe('лимит использования: чистые функции', () => {
+  const OPTS = { bufferMs: 180_000, fallbackMs: 1_800_000, maxMs: 21_600_000, tzOffsetMin: 0 }
+
+  test('реальный текст ChatGPT и прочие формулировки — лимит', () => {
+    const limits = [
+      "You've hit your usage limit. Upgrade to Pro or try again at 5:49 PM.",
+      'rate limit exceeded',
+      'Too Many Requests',
+      'quota exceeded',
+      'please try again in 20 minutes',
+    ]
+    for (const m of limits) expect(isUsageLimitError(m)).toBe(true)
+  })
+
+  test('обычные ошибки — не лимит', () => {
+    for (const m of ['boom', 'внутренняя ошибка', 'connection reset', '']) {
+      expect(isUsageLimitError(m)).toBe(false)
+    }
+  })
+
+  test('«try again at H:MM PM» (UTC) — до ближайшего будущего + запас', () => {
+    const now = Date.UTC(2026, 11, 2, 15, 41, 0) // 15:41 UTC, сброс 17:49 = 128 мин
+    expect(usageLimitRetryDelayMs('try again at 5:49 PM', now, OPTS)).toBe((128 + 3) * 60_000)
+  })
+
+  test('«try again in N minutes» — прямо + запас', () => {
+    expect(usageLimitRetryDelayMs('try again in 20 minutes', 0, OPTS)).toBe(20 * 60_000 + 180_000)
+  })
+
+  test('время не распознано — fallback + запас', () => {
+    expect(usageLimitRetryDelayMs("you've hit your usage limit", 0, OPTS)).toBe(1_800_000 + 180_000)
+  })
+
+  test('время уже прошло в своём поясе — зажато верхним пределом, не мгновенный повтор', () => {
+    const now = Date.UTC(2026, 11, 2, 18, 0, 0) // 18:00 UTC, цель 17:49 уже позади → +24ч
+    expect(usageLimitRetryDelayMs('try again at 5:49 PM', now, OPTS)).toBe(OPTS.maxMs)
+  })
+
+  test('задержка не меньше запаса', () => {
+    expect(usageLimitRetryDelayMs('try again in 0 minutes', 0, OPTS)).toBeGreaterThanOrEqual(OPTS.bufferMs)
+  })
+
+  test('уведомление содержит исходный текст и время авто-повтора', () => {
+    const retryAt = Date.UTC(2026, 11, 2, 17, 52, 0)
+    const n = usageLimitNotice("You've hit your usage limit. try again at 5:49 PM.", retryAt)
+    expect(n).toContain("You've hit your usage limit")
+    expect(n).toContain('17:52')
+    expect(n).toContain('лимит')
+  })
+})
+
+describe('лимит использования: поведение драйвера', () => {
+  function handle(): DeliveryHandle & { acks: number; releases: number } {
+    const h = { acks: 0, releases: 0, ack: () => void (h.acks += 1), release: () => void (h.releases += 1) }
+    return h
+  }
+  const wait = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
+
+  test('лимит: клиенту — уведомление с исходным текстом, без общей ошибки и без stop-хука', async () => {
+    const { driver, server, rec } = setup({ limitRetryBufferMs: 10, limitRetryFallbackMs: 10 })
+    await driver.start()
+    await driver.deliver(msg('42', 'Сделай'))
+    await tick()
+    const err = "You've hit your usage limit. visit settings or try again at 5:49 PM."
+    server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: 'turn-1', status: 'failed', error: { message: err }, items: [] },
+    })
+    await tick()
+    const notice = rec.finals.find(f => f.text.includes('лимит'))
+    expect(notice).toBeDefined()
+    expect(notice!.text).toContain("You've hit your usage limit")
+    expect(rec.finals.some(f => f.text.includes('завершился ошибкой'))).toBe(false)
+    expect(rec.memory.some(m => m.hook === 'stop')).toBe(false)
+    await driver.stop()
+  })
+
+  test('лимит: упавший вход не подтверждается и повторяется после снятия', async () => {
+    const { driver, server, rec } = setup({ limitRetryBufferMs: 5, limitRetryFallbackMs: 5 })
+    await driver.start()
+    const h = handle()
+    await driver.deliver(msg('7', 'задача'), h)
+    await tick()
+    const before = server.requests('turn/start').length
+    server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: 'turn-1', status: 'failed', error: { message: "You've hit your usage limit, please wait." }, items: [] },
+    })
+    await tick()
+    expect(h.acks).toBe(0) // вход сохранён для повтора, не подтверждён
+    expect(rec.finals.some(f => f.text.includes('лимит'))).toBe(true)
+    await wait(40) // ждём авто-повтор (задержка ~10 мс)
+    expect(server.requests('turn/start').length).toBeGreaterThan(before)
+    await driver.stop()
+  })
+
+  test('лимит: пока действует, новый ход не стартует', async () => {
+    const { driver, server } = setup({ limitRetryBufferMs: 60_000, limitRetryFallbackMs: 60_000 })
+    await driver.start()
+    await driver.deliver(msg('7', 'раз'))
+    await tick()
+    const before = server.requests('turn/start').length
+    server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: 'turn-1', status: 'failed', error: { message: "You've hit your usage limit." }, items: [] },
+    })
+    await tick()
+    await driver.deliver(msg('7', 'два')) // пришло во время лимита
+    await tick()
+    expect(server.requests('turn/start').length).toBe(before) // новый ход не начат
+    await driver.stop()
+  })
+
+  test('лимит: повторный сбой того же эпизода не шлёт второе уведомление', async () => {
+    const { driver, server, rec } = setup({ limitRetryBufferMs: 5, limitRetryFallbackMs: 5 })
+    await driver.start()
+    await driver.deliver(msg('9', 'раз'))
+    await tick()
+    const err = "You've hit your usage limit."
+    server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: 'turn-1', status: 'failed', error: { message: err }, items: [] },
+    })
+    await tick()
+    expect(rec.finals.filter(f => f.text.includes('лимит')).length).toBe(1)
+    await wait(40) // авто-повтор → turn-2
+    server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: 'turn-2', status: 'failed', error: { message: err }, items: [] },
+    })
+    await tick()
+    expect(rec.finals.filter(f => f.text.includes('лимит')).length).toBe(1) // без второго уведомления
+    await driver.stop()
   })
 })
