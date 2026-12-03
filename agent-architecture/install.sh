@@ -1215,6 +1215,11 @@ if [ "$MODE" = "full" ] && [ -n "$TG" ] && [ "$TG" = "$MONO_ROOT_NOW/tg-plugin" 
       step "ставлю зависимости плагина (bun install в $TG/plugin)"
       BUN_LOG="$(mktemp)"
       if ( cd "$TG/plugin" && bun install ) >"$BUN_LOG" 2>&1; then
+        # Хелпер копии сверяет mtime: bun.lock новее node_modules — «модули устарели». bun 1.4
+        # пишет bun.lock (он не в git — его создаёт сам bun install) ПОСЛЕ node_modules, и
+        # на каждой новой установке копия роя не собиралась сразу после успешного bun install.
+        # Модули только что сверены с lock-файлом — так и отмечаем.
+        touch "$TG/plugin/node_modules"
         ok "зависимости плагина установлены"
       else
         warn "bun install в $TG/plugin не прошёл — Telegram-канал не запустится, а копия роя не соберётся. Последние строки:"

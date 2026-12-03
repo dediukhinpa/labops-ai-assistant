@@ -1116,6 +1116,14 @@ elif grep -q 'tail -n 15 "$BUN_LOG"' install.sh; then
 else
   bad "не видно, что вывод bun install сохраняется и показывается"
 fi
+# bun 1.4 пишет bun.lock после node_modules, а хелпер копии сравнивает их mtime: без отметки
+# после успешного bun install копия роя не собиралась ни на одной новой установке.
+if grep -q '^        touch "\$TG/plugin/node_modules"$' install.sh \
+   && grep -q '^touch "\$PLUGIN_DIR/node_modules"$' ../tg-plugin/install.sh; then
+  ok "после bun install модули отмечены свежее bun.lock — хелпер копии их принимает"
+else
+  bad "после bun install node_modules не отмечен — bun.lock новее, копия роя не соберётся"
+fi
 # Тот же разбор у new-agent.sh: он ставит зависимости для уже готового дерева.
 if grep -qF 'install --silent )' skills/create-agent/new-agent.sh; then
   bad "new-agent.sh снова ставит зависимости плагина молча"
