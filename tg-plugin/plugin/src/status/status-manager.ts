@@ -23,7 +23,7 @@ import {
   shouldStreamForChat,
   type MultichatPolicy,
 } from '../chats/policy-loader.js'
-import { escapeHtml } from '../format/html.js'
+import { escapeHtml, htmlToPlain } from '../format/html.js'
 import type { ActivityStatusEvent } from '../hooks/claude-events.js'
 import { classifyEditError } from '../safety/telegram-edit-classifier.js'
 import {
@@ -774,9 +774,12 @@ export class StatusManager {
       sendOpts.reply_to_message_id = entry.replyToMessageId
     }
     try {
+      // When parse_mode was dropped (prior downgrade), ship plain text, not
+      // the HTML-escaped body — otherwise Telegram shows literal &lt;/&quot;.
+      const body = sendOpts.parse_mode === undefined ? htmlToPlain(text) : text
       const sent = await this.telegramApi.sendMessage(
         entry.handle.chatId,
-        text,
+        body,
         sendOpts as { parse_mode: 'HTML'; reply_to_message_id?: number },
       )
       entry.handle.messageId = sent.message_id
@@ -818,9 +821,11 @@ export class StatusManager {
           retryOpts.reply_to_message_id = entry.replyToMessageId
         }
         try {
+          // Downgraded: no parse_mode, so send readable plain text instead of
+          // the escaped HTML body (else the user sees literal &lt;/&quot;/&gt;).
           const sent = await this.telegramApi.sendMessage(
             entry.handle.chatId,
-            text,
+            htmlToPlain(text),
             retryOpts as { parse_mode: 'HTML'; reply_to_message_id?: number },
           )
           entry.handle.messageId = sent.message_id
@@ -1227,11 +1232,14 @@ export class StatusManager {
     const parseMode: 'HTML' | undefined = entry.parseDowngraded ? undefined : 'HTML'
     const opts: { parse_mode?: 'HTML' } = {}
     if (parseMode !== undefined) opts.parse_mode = parseMode
+    // Downgraded edit → plain text, not the escaped HTML body (else literal
+    // &lt;/&quot;/&gt; leak into the mirror bubble).
+    const body = parseMode === undefined ? htmlToPlain(text) : text
     try {
       await this.telegramApi.editMessageText(
         entry.handle.chatId,
         entry.handle.messageId,
-        text,
+        body,
         opts as { parse_mode: 'HTML' },
       )
       entry.lastText = text

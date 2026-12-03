@@ -37,6 +37,28 @@ export function escapeHtmlAttr(text: string): string {
   return escapeHtml(text).replace(/'/g, '&#39;')
 }
 
+/**
+ * Convert Telegram-HTML back to readable plain text — for the parse-error
+ * downgrade path, where we must drop parse_mode. Without this the escaped
+ * body ships verbatim and the user sees literal `&lt;`, `&quot;`, `&gt;`
+ * (observed as `&lt;a &quot;&gt;` in the status/activity mirror). Strips the
+ * safe tags (keeping their inner text and <a> labels), turns <br> into
+ * newlines, then decodes the four entities escapeHtml produces.
+ *
+ * Decode order is load-bearing: `&amp;` LAST, otherwise `&amp;lt;` (a literal
+ * "&lt;" the user typed) would wrongly collapse to `<`.
+ */
+export function htmlToPlain(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(SAFE_TAG_RE, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Parse error fingerprint
 // ─────────────────────────────────────────────────────────────────────

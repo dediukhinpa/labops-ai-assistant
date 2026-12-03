@@ -14,7 +14,7 @@
 // NEVER throws. Pathological inputs (`<<<>>>`, unterminated `<a href="…`)
 // always return a `ValidatedHtml`. Empty input is valid.
 
-import { escapeHtml } from '../format/html.js'
+import { htmlToPlain } from '../format/html.js'
 
 // ─────────────────────────────────────────────────────────────────────
 // Allowlist. Source of truth: https://core.telegram.org/bots/api#html-style.
@@ -266,21 +266,16 @@ function extractHref(attrsRaw: string): string | null {
 }
 
 function downgrade(input: string, reason: string): ValidatedHtml {
-  // Escape the ORIGINAL input wholesale rather than stripping tags first.
-  // Rationale:
-  //   1. The user/agent intent is preserved — the receiver sees the literal
-  //      `<script>alert(1)</script>` text and can spot the mis-attempted
-  //      formatting instead of getting a silently-edited body.
-  //   2. Escape-only is a single, predictable transform: every `<`, `>`,
-  //      `&`, `"` becomes its entity form. No tag-stripping edge cases
-  //      (nested tags, malformed brackets) can leak through.
-  //   3. For unsafe-href downgrade specifically, the link text and href
-  //      both land as escaped text — operator sees the suspicious URL
-  //      rather than losing all context.
-  // The downgrade is meant to ship plain text via Telegram WITHOUT
-  // parse_mode, so escaping ensures no entity is re-interpreted later.
+  // The downgrade ships WITHOUT parse_mode, so the body must be PLAIN text.
+  // Earlier this returned escapeHtml(input): that was a bug — escaped entities
+  // sent as plain text render LITERALLY, so the user saw `&lt;a &quot;&gt;`
+  // instead of the intended content (observed in the status/activity mirror).
+  // htmlToPlain strips the safe tags, keeps <a> labels and decodes the four
+  // entities, so the receiver sees readable text. A genuinely unsupported tag
+  // like `<script>` isn't in the safe set, so it survives as literal text —
+  // preserving the "see what was mis-attempted" intent, now correctly.
   return {
-    text: escapeHtml(input),
+    text: htmlToPlain(input),
     downgraded: true,
     reason,
   }
