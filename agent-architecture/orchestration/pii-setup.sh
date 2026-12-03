@@ -48,6 +48,8 @@ UNIT_DIR="${PII_UNIT_DIR:-$HOME/.config/systemd/user}"
 SYSTEMCTL="${PII_SYSTEMCTL:-systemctl}"
 # Сколько секунд ждём /health после запуска сервиса.
 HEALTH_WAIT_SEC=20
+# Сколько секунд ждём user-менеджер systemd после включения linger.
+USER_MANAGER_WAIT_SEC="${PII_USER_MANAGER_WAIT_SEC:-30}"
 # Пароль HTTP-токена: байт случайности для secrets.token_urlsafe (>= 32 по README сервиса).
 TOKEN_BYTES=32
 # Адрес и порт media-masker (OCR для фото и PDF); 8310 занят voice-transcriber.
@@ -179,6 +181,27 @@ ensure_linger() {
     || warn "linger не включён: сервисы маскирования не поднимутся после перезагрузки. Выполните: sudo loginctl enable-linger $(id -un)"
 }
 
+# require_user_manager — без user-менеджера systemd юниты маскирования не поставить.
+# Пользователь агентов, созданный установщиком от root, не входил ни по SSH, ни через su -l:
+# user-менеджера у него нет, и `systemctl --user daemon-reload` под set -e обрывал скрипт
+# голым «Failed to connect to bus» — установка на Codex (без маскирования не ставится)
+# останавливалась на шаге 5b. Linger ему включает install.sh от root; здесь — проверка до
+# минут установки зависимостей, попытка включить linger самому (с polkit это можно) и
+# понятная подсказка вместо ошибки D-Bus.
+user_manager_up() { ucmd show-environment >/dev/null 2>&1; }
+require_user_manager() {
+  local i
+  user_manager_up && return 0
+  ensure_linger
+  for i in $(seq 1 "$USER_MANAGER_WAIT_SEC"); do
+    user_manager_up && return 0
+    sleep 1
+  done
+  die "у $(id -un) нет user-менеджера systemd (systemctl --user не отвечает) —
+    сервисы маскирования не запустить. Выполните от root: loginctl enable-linger $(id -un)
+    и повторите установку."
+}
+
 wait_health() {   # <url> <name>
   local i
   [ "${PII_SKIP_BUILD:-0}" = "1" ] && return 0
@@ -229,6 +252,7 @@ sync_allowed_words() {
 cmd_host() {
   if ! pii_enabled; then warn_disabled; return 0; fi
   say "Сервис псевдонимизации (один на хост)"
+  require_user_manager
   sync_sources
   local token_file env_file
   token_file="$CONFIG_DIR/pseudonymizer.token"
@@ -420,6 +444,7 @@ cmd_agent() {
   token_file="$CONFIG_DIR/pseudonymizer.token"
   [ -s "$token_file" ] || die "нет токена сервиса ($token_file) - сначала: pii-setup.sh host"
   say "pii-proxy агента $agent"
+  require_user_manager
   env_file="$(pii_proxy_env_file "$agent")"
   mkdir -p "$ws/secrets" "$ws/state"; chmod 700 "$ws/secrets" 2>/dev/null || true
   if [ -s "$env_file" ]; then

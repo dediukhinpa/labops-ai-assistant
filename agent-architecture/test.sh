@@ -1411,6 +1411,18 @@ else
   bad "install.sh: право на автостарт выдаётся только при запуске от root"
 fi
 
+# 23d2. Пользователю агентов — linger (user-менеджер systemd): без него pii-setup.sh host
+# падал на «Failed to connect to bus», и установка на Codex останавливалась на шаге 5b.
+_gaa="$(sed -n '/^grant_agent_autostart() {/,/^}/p' install.sh)"
+if printf '%s' "$_gaa" | grep -q '^  enable_agent_linger "\$AGENT_OS_USER"$' \
+   && grep -q '\$SUDO loginctl enable-linger "\$user"' install.sh \
+   && sed -n '/^cmd_host() {/,/^}/p' orchestration/pii-setup.sh | grep -q '^  require_user_manager$' \
+   && sed -n '/^cmd_agent() {/,/^}/p' orchestration/pii-setup.sh | grep -q '^  require_user_manager$'; then
+  ok "linger пользователю агентов, pii-setup проверяет user-менеджер до установки юнитов"
+else
+  bad "нет linger для пользователя агентов или pii-setup ставит юниты без user-менеджера"
+fi
+
 # 23e. Без юнита агент всё равно запускается, а установка не зовёт писать ему,
 # если что-то не включилось.
 if grep -q 'bash "$ORCH_DIR/start-agent.sh" "$AGENT_ID"' skills/create-agent/new-agent.sh \
