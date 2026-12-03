@@ -48,6 +48,46 @@ tok1="$(cat "$TMP/cfg/pseudonymizer.token")"
 bash "$HERE/pii-setup.sh" host >/dev/null 2>&1
 [ "$(cat "$TMP/cfg/pseudonymizer.token")" = "$tok1" ] || fail "повторный host перевыпустил токен"
 
+# 2-bus. Нет user-менеджера systemd (пользователь агентов без входа и без linger): раньше host
+# падал на «Failed to connect to bus». Теперь — linger и ожидание шины; не вышло — понятная
+# подсказка, и юниты не трогаются.
+NOBUS="$TMP/nobus"; mkdir -p "$NOBUS/bin"
+cat > "$NOBUS/systemctl" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$NOBUS/systemctl.log"
+if [ "\$2" = show-environment ] && [ ! -e "$NOBUS/linger-on" ]; then
+  echo "Failed to connect to bus: No such file or directory" >&2; exit 1
+fi
+exit 0
+EOF
+cat > "$NOBUS/bin/loginctl" <<EOF
+#!/usr/bin/env bash
+echo "loginctl \$*" >> "$NOBUS/systemctl.log"
+case "\$1" in
+  show-user) echo "Linger=no" ;;
+  enable-linger) [ -e "$NOBUS/linger-allowed" ] || exit 1; : > "$NOBUS/linger-on" ;;
+esac
+EOF
+chmod +x "$NOBUS/systemctl" "$NOBUS/bin/loginctl"
+nobus_host() {
+  PATH="$NOBUS/bin:$PATH" PII_SYSTEMCTL="$NOBUS/systemctl" PII_USER_MANAGER_WAIT_SEC=1 \
+    PII_RUNTIME_DIR="$NOBUS/runtime" PII_CONFIG_DIR="$NOBUS/cfg" PII_UNIT_DIR="$NOBUS/units" \
+    bash "$HERE/pii-setup.sh" host 2>&1
+}
+: > "$NOBUS/linger-allowed"
+out="$(nobus_host)" || { echo "$out"; fail "host не поднялся после включения linger"; }
+grep -q '^loginctl enable-linger' "$NOBUS/systemctl.log" || fail "host не попытался включить linger"
+[ "$(grep -n 'enable-linger' "$NOBUS/systemctl.log" | head -n1 | cut -d: -f1)" -lt \
+  "$(grep -n 'daemon-reload' "$NOBUS/systemctl.log" | head -n1 | cut -d: -f1)" ] \
+  || fail "linger включается после daemon-reload — юниты ставились без user-менеджера"
+rm -rf "$NOBUS/linger-allowed" "$NOBUS/linger-on" "$NOBUS/runtime" "$NOBUS/cfg" "$NOBUS/units"
+: > "$NOBUS/systemctl.log"
+out="$(nobus_host)" && fail "host без user-менеджера завершился успешно"
+echo "$out" | grep -q 'Failed to connect to bus' && fail "оператору показана голая ошибка D-Bus"
+echo "$out" | grep -q 'loginctl enable-linger' || { echo "$out"; fail "нет подсказки про linger"; }
+grep -q 'daemon-reload' "$NOBUS/systemctl.log" && fail "юниты ставились без user-менеджера"
+[ -e "$NOBUS/cfg/pseudonymizer.token" ] && fail "host без user-менеджера дошёл до установки"
+
 # 2a. labops-pii: вендоренная копия в рабочей папке, юниты на её модули, адреса включены
 [ -f "$TMP/runtime/labops-pii/labops_pii/__main__.py" ] || fail "нет копии labops_pii"
 [ -f "$TMP/runtime/labops-pii/VERSION" ] || fail "нет VERSION вендоренной копии"

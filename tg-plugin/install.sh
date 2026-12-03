@@ -162,6 +162,9 @@ if [ -L "$PLUGIN_DIR/node_modules" ] && [ ! -d "$PLUGIN_DIR/node_modules" ]; the
   rm -f "$PLUGIN_DIR/node_modules"
 fi
 ( cd "$PLUGIN_DIR" && bun install )
+# Хелпер копии роя (labops-runtime-deploy) отказывает, если bun.lock новее node_modules, а
+# bun 1.4 пишет bun.lock после node_modules — отмечаем, что модули сверены с lock-файлом.
+touch "$PLUGIN_DIR/node_modules"
 ok "зависимости установлены"
 
 # ─── 3. Хуки Claude Code ─────────────────────────────────────────

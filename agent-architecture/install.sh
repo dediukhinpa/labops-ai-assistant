@@ -242,12 +242,32 @@ install_needrestart_guard() {
   return 0
 }
 
+# enable_agent_linger <пользователь> — свой user-менеджер systemd у пользователя агентов.
+# Сервисы маскирования ПДн (pseudonymizer, media-masker, pii-proxy@<агент>) — user-юниты.
+# У пользователя, которого создал установщик, нет ни SSH-сессии, ни linger: `systemctl --user`
+# отвечал «Failed to connect to bus», pii-setup.sh host падал, и установка на Codex (без
+# маскирования не ставится) останавливалась на шаге 5b. Сам себе linger он не включит: без
+# polkit logind разрешает это только root. Linger же поднимает эти юниты после перезагрузки.
+enable_agent_linger() {
+  local user="$1"
+  command -v loginctl >/dev/null 2>&1 || return 0
+  loginctl show-user "$user" -p Linger 2>/dev/null | grep -qx 'Linger=yes' && return 0
+  if $SUDO loginctl enable-linger "$user"; then
+    echo "  linger: сервисы маскирования ПДн у $user работают без входа и после перезагрузки"
+  else
+    warn "linger для $user не включён — маскирование ПДн не поднимется после перезагрузки:"
+    warn "  sudo loginctl enable-linger $user"
+  fi
+  return 0
+}
+
 grant_agent_autostart() {
   local AGENT_OS_USER="$1"
   local UNIT_HELPER_SRC="$REPO_DIR/orchestration/labops-agent-unit.sh"
   local UNIT_TMPL_SRC="$REPO_DIR/systemd/claude-agent.service.template"
   local RUNTIME_HELPER_SRC="$REPO_DIR/orchestration/labops-runtime-deploy.sh"
   local SUDOERS_FILE SUDOERS_TMP
+  enable_agent_linger "$AGENT_OS_USER"
   if ! $SUDO sh -c 'command -v visudo' >/dev/null 2>&1; then
     warn "нет visudo — scoped sudo для автостарта не выдан, юнит придётся ставить вручную"
     return 1
@@ -1195,6 +1215,11 @@ if [ "$MODE" = "full" ] && [ -n "$TG" ] && [ "$TG" = "$MONO_ROOT_NOW/tg-plugin" 
       step "ставлю зависимости плагина (bun install в $TG/plugin)"
       BUN_LOG="$(mktemp)"
       if ( cd "$TG/plugin" && bun install ) >"$BUN_LOG" 2>&1; then
+        # Хелпер копии сверяет mtime: bun.lock новее node_modules — «модули устарели». bun 1.4
+        # пишет bun.lock (он не в git — его создаёт сам bun install) ПОСЛЕ node_modules, и
+        # на каждой новой установке копия роя не собиралась сразу после успешного bun install.
+        # Модули только что сверены с lock-файлом — так и отмечаем.
+        touch "$TG/plugin/node_modules"
         ok "зависимости плагина установлены"
       else
         warn "bun install в $TG/plugin не прошёл — Telegram-канал не запустится, а копия роя не соберётся. Последние строки:"

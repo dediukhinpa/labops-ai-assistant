@@ -70,6 +70,16 @@ cat > "$MOCKS/pgrep" <<'EOF'
 exit 1
 EOF
 
+# Канал агента слушает свой порт. Без мока doctor спрашивал настоящий `ss`, и блок Codex был
+# зелёным, только пока на машине жив агент на 127.0.0.1:6000: на чистой машине self-test
+# установщика падал («канал не слушает порт 6000») и останавливал установку.
+# MOCK_SS_PORT — какой порт «слушается» (по умолчанию 6000 — порт первого агента роя).
+cat > "$MOCKS/ss" <<'EOF'
+#!/usr/bin/env bash
+printf 'State  Recv-Q Send-Q Local Address:Port Peer Address:Port\n'
+printf 'LISTEN 0      511        127.0.0.1:%s      0.0.0.0:*\n' "${MOCK_SS_PORT:-6000}"
+EOF
+
 # Заглушка старта агента: MOCK_START_RC задаёт успех/провал.
 cat > "$TMP/start-agent.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -396,6 +406,14 @@ if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -qF "всё в порядке"; 
   ok "codex: статуса размера нет — здоров (базовый сценарий работает)"
 else
   bad "codex: базовый сценарий не здоров (код $rc)"; echo "    $out"
+fi
+
+# Порт канала проверяется по-настоящему: мок ss не делает проверку холостой.
+out="$(codex_run env MOCK_SS_PORT=6099)" && rc=0 || rc=$?
+if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -qF "канал не слушает порт 6000"; then
+  ok "codex: канал не слушает свой порт — поломка"
+else
+  bad "codex: молчит о канале, который не слушает порт (код $rc)"; echo "    $out"
 fi
 
 write_size_status 500 1000

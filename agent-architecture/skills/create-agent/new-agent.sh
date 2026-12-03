@@ -834,6 +834,10 @@ say "7. Smoke-тест"
 SECOND_BRAIN_PROBE_SCOPE="${SECOND_BRAIN_PROBE_SCOPE:-${AGENT_SCOPES%%,*}}"
 
 FAIL=0
+# Codex без входа в ChatGPT: start-agent.sh сессию не запускает (ни канала, ни поллера доски),
+# а watchdog сам поднимет агента после входа. Ждать их по 20 с и писать «часто это медленный
+# старт» — ложный след и минута тишины: причина одна, и она уже названа (вход отложен).
+AGENT_WAITS_LOGIN=0
 # 7a. второй мозг отвечает — только если у нас есть настоящий токен. Без него
 # (AGENT_BEARER=CHANGE_ME) запрос гарантированно провалится: либо second_brain
 # ещё не установлен (штатно, см. шаг 2 — там уже ничего лишнего не пишем),
@@ -882,6 +886,7 @@ if [ "$HARNESS" = "codex" ]; then
     ok "Codex агента вошёл в ChatGPT (общий вход роя)"
   else
     warn "у Codex агента нет входа в ChatGPT — агент не подключится к модели"; FAIL=1
+    AGENT_WAITS_LOGIN=1
   fi
 elif [ -f "$HOME/.claude/.credentials.json" ]; then
   ok "сессия авторизована (\$HOME/.claude/.credentials.json) — tmux-агент подключится к модели"
@@ -890,7 +895,9 @@ else
 fi
 # 7e. плагин (сам работающий claude-процесс) реально поднял внутренний
 # /hooks/agent — чисто сетевая проверка, без единого вызова claude.
-if [ -n "${TELEGRAM_WEBHOOK_PORT:-}" ]; then
+if [ "$AGENT_WAITS_LOGIN" = "1" ]; then
+  note "канал Telegram и поллер доски поднимутся после входа в ChatGPT — watchdog запустит агента сам"
+elif [ -n "${TELEGRAM_WEBHOOK_PORT:-}" ]; then
   # Канал (bun-сервер) claude спавнит через MCP уже ПОСЛЕ старта сессии —
   # к моменту smoke он может ещё не подняться (загрузка claude, MCP-handshake).
   # Поэтому не бьём один раз, а поллим ~20с; иначе получаем ложный degraded на
@@ -937,7 +944,7 @@ fi
 # 7g. поллер доски поднялся. Он живёт отдельным процессом (обёртка + демон) и
 # именно он доставляет задачи в сессию: без него доска работает, а агент о
 # задачах не узнаёт.
-if [ "${AUTOSTART:-1}" = "1" ]; then
+if [ "${AUTOSTART:-1}" = "1" ] && [ "$AGENT_WAITS_LOGIN" = "0" ]; then
   POLLER_OK=0
   for _i in $(seq 1 20); do
     if pgrep -f "$LAB_DIR/$AGENT_ID/.claude/scripts/task_poller.py" >/dev/null 2>&1; then

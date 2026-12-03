@@ -36,9 +36,14 @@ SKILL_TOOLS_APT_PACKAGES=(
   python3-numpy python3-lxml python3-defusedxml python3-httpx python3-requests
 )
 # Python-пакеты, которых нет в apt. Версии закреплены (проверены 23.11.2026 на Ubuntu 26.04).
+# httpcore==1.0.9 — не скиллам, а паре к h11: mcp тянет h11 0.16, а venv видит системный
+# python3-httpcore (Ubuntu 24.04 — 1.0.2, требует h11<0.15). pip печатал оператору «ERROR: ...
+# httpcore 1.0.2 requires h11<0.15», и системный httpx работал с несовместимой парой.
+# httpcore 1.0.9 требует h11>=0.16 и подходит системному httpx (httpcore==1.*).
 SKILL_TOOLS_PIP_PACKAGES=(
   "pdfplumber==0.11.11" "pdf2image==1.17.0" "pytesseract==0.3.13" "python-pptx==1.0.2"
   "markitdown[pptx,docx,xlsx,pdf]==0.1.9" "yt-dlp==2026.10.26" "mcp==2.3.0" "Telethon==1.46.0"
+  "httpcore==1.0.9"
 )
 # Node-пакеты, которые скиллы docx/pptx подключают через require() как «предустановленные».
 SKILL_TOOLS_NPM_PACKAGES=(
@@ -56,6 +61,10 @@ BROWSER_SHA256_ARM64="34be55c2b92d8d199fb9d1d62a905ee5b6ac5b1f3e8c24e5b20597f370
 BROWSER_RELEASE_BASE="${BROWSER_RELEASE_BASE:-https://github.com/vercel-labs/agent-browser/releases/download}"
 # Chrome for Testing ~200 МБ, плюс apt его библиотек: на медленном канале это минуты.
 BROWSER_INSTALL_MAX_SEC=1800
+# Код выхода timeout(1), когда команда не уложилась в срок.
+TIMEOUT_EXIT_CODE=124
+# Сколько последних строк журнала установки Chrome показать оператору при сбое.
+BROWSER_LOG_TAIL_LINES=15
 SKILL_TOOLS_APPARMOR_DIR="${SKILL_TOOLS_APPARMOR_DIR:-/etc/apparmor.d}"
 SKILL_TOOLS_APPARMOR_PROFILE="labops-agent-browser"
 
@@ -134,8 +143,11 @@ PY
   if command -v npm >/dev/null 2>&1; then
     step "Node-пакеты скиллов (docx, pptxgenjs, sharp, ...)"
     skill_tools_as_user "$user" "$home" npm config set prefix "$home/.local" >/dev/null || return 1
-    skill_tools_as_user "$user" "$home" npm install -g --no-fund --no-audit --loglevel=error \
-      "${SKILL_TOOLS_NPM_PACKAGES[@]}" >/dev/null || { warn "npm не поставил пакеты скиллов"; return 1; }
+    # --no-progress: stdout уходит в /dev/null, а индикатор npm рисуется в stderr-терминал —
+    # оператор видел экран «[####....] \ idealTree: sill idealTree buildDeps» без переводов строк.
+    skill_tools_as_user "$user" "$home" npm install -g --no-fund --no-audit --no-progress \
+      --loglevel=error "${SKILL_TOOLS_NPM_PACKAGES[@]}" >/dev/null \
+      || { warn "npm не поставил пакеты скиллов"; return 1; }
     # Node ищет глобальные модули и в ~/.node_modules: require() работает без NODE_PATH.
     skill_tools_as_user "$user" "$home" ln -sfn "$home/.local/lib/node_modules" "$home/.node_modules" \
       || return 1
@@ -190,7 +202,7 @@ skill_tools_install_apparmor() {
 
 # agent-browser в ~/.local/share/labops-agent-browser/<версия> + ссылка, Chrome и его библиотеки.
 skill_tools_install_browser() {
-  local user="$1" home="$2" asset name sum dest link tmp got group
+  local user="$1" home="$2" asset name sum dest link tmp got group log rc=0
   asset="$(browser_asset)" || { warn "agent-browser: платформа $(uname -m) не поддерживается"; return 1; }
   name="${asset% *}"; sum="${asset#* }"
   dest="$home/.local/share/labops-agent-browser/$BROWSER_PINNED_VERSION"
@@ -217,14 +229,34 @@ skill_tools_install_browser() {
   skill_tools_install_apparmor || true
   # --with-deps ставит библиотеки Chrome через apt — нужен root; Chrome ляжет в $home/.agent-browser.
   step "Chrome для agent-browser и его библиотеки (~200 МБ, один раз)"
+  # timeout (без --foreground) уводит команду в свою группу процессов — для терминала она
+  # фоновая. Если stdin — терминал, apt-get внутри --with-deps переводит его в raw (tcsetattr),
+  # ядро шлёт SIGTTOU, и установка молча стоит (STAT T) все 30 минут до таймаута, а терминал
+  # оператора остаётся в raw-режиме (дальше вывод «лесенкой»). Так было у каждого, кто ставит
+  # `bash install.sh` в SSH. Поэтому stdin — /dev/null, apt без вопросов, а вывод — в журнал:
+  # раньше он уходил в /dev/null, и при сбое причину было не узнать.
+  log="$(mktemp)"
   if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; then
-    (cd / && $SUDO env HOME="$home" timeout "$BROWSER_INSTALL_MAX_SEC" "$dest/agent-browser" install \
-       --with-deps >/dev/null 2>&1) || { warn "agent-browser install --with-deps не прошёл"; return 1; }
-    $SUDO chown -R "$user:$group" "$home/.agent-browser" || return 1
+    (cd / && $SUDO env HOME="$home" DEBIAN_FRONTEND=noninteractive \
+       timeout "$BROWSER_INSTALL_MAX_SEC" "$dest/agent-browser" install --with-deps) \
+       </dev/null >"$log" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || $SUDO chown -R "$user:$group" "$home/.agent-browser" || rc=$?
   else
-    skill_tools_as_user "$user" "$home" timeout "$BROWSER_INSTALL_MAX_SEC" "$dest/agent-browser" install \
-      >/dev/null 2>&1 || { warn "agent-browser install не прошёл"; return 1; }
+    skill_tools_as_user "$user" "$home" env DEBIAN_FRONTEND=noninteractive \
+      timeout "$BROWSER_INSTALL_MAX_SEC" "$dest/agent-browser" install \
+      </dev/null >"$log" 2>&1 || rc=$?
   fi
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq "$TIMEOUT_EXIT_CODE" ]; then
+      warn "agent-browser install не уложился в ${BROWSER_INSTALL_MAX_SEC} с — хвост журнала:"
+    else
+      warn "agent-browser install не прошёл (код $rc) — хвост журнала:"
+    fi
+    tail -n "$BROWSER_LOG_TAIL_LINES" "$log" | sed 's/^/      /' >&2
+    warn "полный журнал: $log"
+    return 1
+  fi
+  rm -f "$log"
   ok "agent-browser $BROWSER_PINNED_VERSION: $link"
 }
 

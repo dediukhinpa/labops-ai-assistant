@@ -15,6 +15,11 @@ cd "$REPO_DIR"
 # сервер (lib/tmux-test-isolation.sh); здесь снимаем $TMUX на случай, если
 # кто-то это забудет, и уводим сервер по умолчанию во временный каталог.
 unset TMUX TMUX_PANE
+# Гейт проверяет код, а не окружение установки. install.sh экспортирует выбранный харнес
+# (HARNESS=codex) и зовёт этот гейт как self-test: юнит-тесты, рассчитанные на рой по
+# умолчанию, наследовали codex и падали (model-choice: «haiku: нет ошибки») — установка на
+# Codex останавливалась на шаге 5. Тесты сценариев codex задают харнес сами.
+unset HARNESS LABOPS_HARNESS_DEFAULTED
 GATE_TMP="$(mktemp -d)"
 export TMUX_TMPDIR="$GATE_TMP"
 gate_cleanup() {
@@ -636,6 +641,17 @@ else
   bad "согласие ставится молча — оператор не узнает ни о ключе, ни о способе его снять"
 fi
 
+# 13e2. Codex без входа в ChatGPT: агент не запускается до входа, и smoke не ждёт канал и
+# поллер по 20 с с ложной подсказкой «медленный старт» (стенд 03.12.2026).
+_na=skills/create-agent/new-agent.sh
+if grep -q '^    AGENT_WAITS_LOGIN=1$' "$_na" \
+   && grep -q '^if \[ "\$AGENT_WAITS_LOGIN" = "1" \]; then$' "$_na" \
+   && grep -q '^if \[ "\${AUTOSTART:-1}" = "1" \] && \[ "\$AGENT_WAITS_LOGIN" = "0" \]; then$' "$_na"; then
+  ok "smoke без входа в ChatGPT не ждёт канал и поллер и не винит медленный старт"
+else
+  bad "smoke без входа в ChatGPT снова ждёт канал и поллер и пишет «медленный старт»"
+fi
+
 # 13f. Гейт «Bypass Permissions mode» (CLI 2.1.x) должен быть распознан ВЕЗДЕ,
 # где решается судьба молчащей сессии. Иначе повторится 12.09.2026 у клиента:
 # watchdog крутил рестарты час, smoke писал «часто это медленный старт», а
@@ -1111,6 +1127,14 @@ elif grep -q 'tail -n 15 "$BUN_LOG"' install.sh; then
 else
   bad "не видно, что вывод bun install сохраняется и показывается"
 fi
+# bun 1.4 пишет bun.lock после node_modules, а хелпер копии сравнивает их mtime: без отметки
+# после успешного bun install копия роя не собиралась ни на одной новой установке.
+if grep -q '^        touch "\$TG/plugin/node_modules"$' install.sh \
+   && grep -q '^touch "\$PLUGIN_DIR/node_modules"$' ../tg-plugin/install.sh; then
+  ok "после bun install модули отмечены свежее bun.lock — хелпер копии их принимает"
+else
+  bad "после bun install node_modules не отмечен — bun.lock новее, копия роя не соберётся"
+fi
 # Тот же разбор у new-agent.sh: он ставит зависимости для уже готового дерева.
 if grep -qF 'install --silent )' skills/create-agent/new-agent.sh; then
   bad "new-agent.sh снова ставит зависимости плагина молча"
@@ -1206,9 +1230,25 @@ named="$(
   # twitter, perplexity-research, gws и ещё полдюжины скиллов, которых в комплекте
   # не было никогда. Флаг, а не sed-диапазон: соседний заголовок тоже может
   # начинаться с той же буквы, и диапазон уезжает в чужой раздел.
-  awk '/^## (Skills in this bundle|Bundled skills|Скиллы в комплекте|Скиллы)$/ {f=1; next}
-       /^## / {f=0}
-       f && /^\|/' \
+  # Имя берётся только из колонки, чей заголовок — «Skill»/«скилл»: в описаниях стоят
+  # команды в обратных кавычках (`agent-tidy`, `egress-web`), и гейт, бравший любое `слово`
+  # строки, принимал их за скиллы — с 30.11 self-test падал на каждой новой установке.
+  # Колонка ищется по заголовку (строка перед разделителем |---|), а не «первая»: в
+  # AGENT-LAWS скилл во второй колонке. Колонка живёт до конца раздела — строки таблицы
+  # после пустой строки тоже проверяются. Литералы вместо [Сс]: mawk (awk по умолчанию в
+  # Ubuntu) сравнивает байты, а не буквы.
+  awk 'function flush() { if (prev != "" && col) { split(prev, c, "|"); print c[col] }; prev = "" }
+       FNR == 1 { flush(); f = 0; col = 0 }
+       /^## (Skills in this bundle|Bundled skills|Скиллы в комплекте|Скиллы)$/ {
+         flush(); f = 1; col = 0; next }
+       /^## / { flush(); f = 0; col = 0; next }
+       f && /^\|[ :|-]*$/ {
+         n = split(prev, c, "|"); col = 0; prev = ""
+         for (i = 1; i <= n; i++) if (c[i] ~ /Skill|skill|Скилл|скилл/) { col = i; break }
+         next }
+       f && /^\|/ { flush(); prev = $0; next }
+       { flush() }
+       END { flush() }' \
       skills/README.md README.md README.ru.md agent-template/docs/AGENT-LAWS.md 2>/dev/null \
     | grep -oE '`[a-z][a-z0-9_-]*`' | tr -d '`'
 )"
@@ -1388,6 +1428,18 @@ if grep -q 'grant_agent_autostart "$(id -un)"' install.sh \
   ok "install.sh: право на автостарт выдаётся и при установке без root"
 else
   bad "install.sh: право на автостарт выдаётся только при запуске от root"
+fi
+
+# 23d2. Пользователю агентов — linger (user-менеджер systemd): без него pii-setup.sh host
+# падал на «Failed to connect to bus», и установка на Codex останавливалась на шаге 5b.
+_gaa="$(sed -n '/^grant_agent_autostart() {/,/^}/p' install.sh)"
+if printf '%s' "$_gaa" | grep -q '^  enable_agent_linger "\$AGENT_OS_USER"$' \
+   && grep -q '\$SUDO loginctl enable-linger "\$user"' install.sh \
+   && sed -n '/^cmd_host() {/,/^}/p' orchestration/pii-setup.sh | grep -q '^  require_user_manager$' \
+   && sed -n '/^cmd_agent() {/,/^}/p' orchestration/pii-setup.sh | grep -q '^  require_user_manager$'; then
+  ok "linger пользователю агентов, pii-setup проверяет user-менеджер до установки юнитов"
+else
+  bad "нет linger для пользователя агентов или pii-setup ставит юниты без user-менеджера"
 fi
 
 # 23e. Без юнита агент всё равно запускается, а установка не зовёт писать ему,
