@@ -10,6 +10,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOCTOR="$HERE/doctor.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+# Настоящий /etc/needrestart машины, где идёт тест, вердикт не трогает: по умолчанию
+# needrestart «не установлен», сценарии защиты задают свой каталог.
+export NEEDRESTART_CONF_DIR="$TMP/no-needrestart"
 
 pass=0; fail=0
 ok()  { echo "✓ $*"; pass=$((pass+1)); }
@@ -184,6 +187,34 @@ expect "служба остановлена — нужен root" 1 "служба
 
 expect "агента нет, без --fix только диагноз" 1 "агент не запущен" -- \
   env CLAUDE_CREDENTIALS_FILE="$CREDS_OK" MOCK_SESSION=0
+
+# ── Защита от needrestart ────────────────────────────────────────────────────
+# Серверы, поставленные до install_needrestart_guard, защиты не получили: doctor обязан это
+# сказать (агент при этом на связи — предупреждение, а не поломка) и дать готовую команду.
+NR_DIR="$TMP/needrestart/conf.d"
+mkdir -p "$NR_DIR"
+
+expect "needrestart без защиты: предупреждение с командой, агент на связи" 0 \
+  "$NR_DIR/labops-agents.conf" -- \
+  env CLAUDE_CREDENTIALS_FILE="$CREDS_OK" MOCK_PANE="$IDLE" NEEDRESTART_CONF_DIR="$NR_DIR"
+
+touch "$NR_DIR/labops-agents.conf"
+out="$(run env CLAUDE_CREDENTIALS_FILE="$CREDS_OK" MOCK_PANE="$IDLE" NEEDRESTART_CONF_DIR="$NR_DIR")" \
+  && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qF "автообновления"; then
+  ok "needrestart с защитой: молчим"
+else
+  bad "needrestart с защитой: лишнее предупреждение (код $rc)"; echo "    $out"
+fi
+
+mkdir -p "$TMP/needrestart-empty"
+out="$(run env CLAUDE_CREDENTIALS_FILE="$CREDS_OK" MOCK_PANE="$IDLE" MOCK_UNIT_INSTALLED=0 \
+  NEEDRESTART_CONF_DIR="$TMP/needrestart-empty")" && rc=0 || rc=$?
+if ! printf '%s' "$out" | grep -qF "автообновления"; then
+  ok "нет системного юнита агента: про needrestart не говорим"
+else
+  bad "нет юнита, а doctor требует защиту от needrestart"; echo "    $out"
+fi
 
 # ── --fix действительно чинит ────────────────────────────────────────────────
 fix_run() {
