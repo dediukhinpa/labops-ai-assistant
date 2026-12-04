@@ -12,6 +12,7 @@ import {
   asyncQuestionsOf,
   CodexDriver,
   isUsageLimitError,
+  rotationDue,
   usageLimitNotice,
   usageLimitRetryDelayMs,
   type DeliveryHandle,
@@ -154,6 +155,8 @@ function setup(
     limitRetryBufferMs?: number
     limitRetryFallbackMs?: number
     limitTzOffsetMin?: number
+    rotateEveryTurns?: number
+    rotateAtBytes?: number
     requiredHook?: RequiredHook
     /** Доверие хука у следующих запусков app-server (смена режима). */
     laterHookTrust?: string
@@ -224,6 +227,8 @@ function setup(
     ...(opts.limitRetryBufferMs !== undefined ? { limitRetryBufferMs: opts.limitRetryBufferMs } : {}),
     ...(opts.limitRetryFallbackMs !== undefined ? { limitRetryFallbackMs: opts.limitRetryFallbackMs } : {}),
     ...(opts.limitTzOffsetMin !== undefined ? { limitTzOffsetMin: opts.limitTzOffsetMin } : {}),
+    ...(opts.rotateEveryTurns !== undefined ? { rotateEveryTurns: opts.rotateEveryTurns } : {}),
+    ...(opts.rotateAtBytes !== undefined ? { rotateAtBytes: opts.rotateAtBytes } : {}),
     ...(opts.requiredHook !== undefined ? { requiredHook: opts.requiredHook } : {}),
   })
   return { driver, server, rec, stateFile, dir }
@@ -1444,5 +1449,69 @@ describe('лимит использования: поведение драйве
     await tick()
     expect(rec.finals.filter(f => f.text.includes('лимит')).length).toBe(1) // без второго уведомления
     await driver.stop()
+  })
+})
+
+describe('ротация нити по контексту', () => {
+  test('rotationDue: порог ходов', () => {
+    expect(rotationDue({ turns: 60, bytes: 0, turnsBudget: 60, bytesBudget: 0 })).toBe(true)
+    expect(rotationDue({ turns: 59, bytes: 0, turnsBudget: 60, bytesBudget: 0 })).toBe(false)
+  })
+
+  test('rotationDue: порог размера журнала', () => {
+    expect(rotationDue({ turns: 1, bytes: 7_000_000, turnsBudget: 0, bytesBudget: 6_000_000 })).toBe(true)
+    expect(rotationDue({ turns: 1, bytes: 5_000_000, turnsBudget: 0, bytesBudget: 6_000_000 })).toBe(false)
+  })
+
+  test('rotationDue: любой из порогов (OR)', () => {
+    expect(rotationDue({ turns: 100, bytes: 0, turnsBudget: 60, bytesBudget: 6_000_000 })).toBe(true)
+    expect(rotationDue({ turns: 0, bytes: 9_000_000, turnsBudget: 60, bytesBudget: 6_000_000 })).toBe(true)
+  })
+
+  test('rotationDue: нулевой порог отключает свой сигнал; оба нуля — ротация выкл', () => {
+    expect(rotationDue({ turns: 999, bytes: 0, turnsBudget: 0, bytesBudget: 6_000_000 })).toBe(false)
+    expect(rotationDue({ turns: 0, bytes: 9_999_999, turnsBudget: 60, bytesBudget: 0 })).toBe(false)
+    expect(rotationDue({ turns: 999, bytes: 9_999_999, turnsBudget: 0, bytesBudget: 0 })).toBe(false)
+  })
+
+  async function runTurn(
+    driver: CodexDriver,
+    server: FakeServer,
+    chat: string,
+    text: string,
+    turnId: string,
+  ): Promise<void> {
+    await driver.deliver(msg(chat, text))
+    await tick()
+    server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: turnId, status: 'completed', items: [] },
+    })
+    await tick()
+  }
+
+  test('после N ходов нить пересоздаётся (session-end + новый thread/start), счётчик сбрасывается', async () => {
+    const { driver, server, rec } = setup({ rotateEveryTurns: 2, rotateAtBytes: 0 })
+    await driver.start()
+    expect(server.requests('thread/start')).toHaveLength(1)
+    await runTurn(driver, server, '42', 'a', 'turn-1')
+    expect(server.requests('thread/start')).toHaveLength(1) // бюджет ещё не выбран
+    await runTurn(driver, server, '42', 'b', 'turn-2')
+    await tick()
+    await tick()
+    // Ход №2 достиг бюджета → ротация: свежая нить + сброс памяти в second-brain.
+    expect(server.requests('thread/start')).toHaveLength(2)
+    expect(rec.memory.some(m => m.hook === 'session-end')).toBe(true)
+    expect(rec.rebuilds).toBe(2)
+    // Счётчик сброшен новой нитью: следующий ход снова не ротирует.
+    await runTurn(driver, server, '42', 'c', 'turn-3')
+    expect(server.requests('thread/start')).toHaveLength(2)
+  })
+
+  test('нулевой бюджет — ротации нет даже после многих ходов', async () => {
+    const { driver, server } = setup({ rotateEveryTurns: 0, rotateAtBytes: 0 })
+    await driver.start()
+    for (let i = 1; i <= 5; i++) await runTurn(driver, server, '42', `m${i}`, `turn-${i}`)
+    expect(server.requests('thread/start')).toHaveLength(1)
   })
 })
