@@ -123,6 +123,25 @@ check_unit() {
   if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
     add_broken "служба агента остановлена — нужен запуск с правами root: sudo systemctl start $unit"
   fi
+  check_needrestart_guard
+  return 0
+}
+
+# Защиту от needrestart ставит только install.sh (install_needrestart_guard, 27.11.2026), а
+# серверы, поставленные раньше, её не получают: 04.12.2026 на таком сервере unattended-upgrades
+# снова перезапустил developer шесть раз за минуту, юнит ушёл в start-limit-hit, и агент час
+# молчал. doctor идёт из рабочей копии репо, поэтому после git pull он и подскажет команду.
+# Сам не ставит: для записи в /etc нужен sudo с паролем.
+NEEDRESTART_CONF_DIR="${NEEDRESTART_CONF_DIR:-/etc/needrestart/conf.d}"
+NEEDRESTART_GUARD_NAME="labops-agents.conf"
+check_needrestart_guard() {
+  # Нет needrestart — нечему перезапускать агентов.
+  [ -d "$NEEDRESTART_CONF_DIR" ] || return 0
+  [ -f "$NEEDRESTART_CONF_DIR/$NEEDRESTART_GUARD_NAME" ] && return 0
+  local src
+  src="$(cd "$SCRIPT_DIR/.." && pwd)/systemd/needrestart-labops.conf"
+  add_warn "автообновления пакетов могут перезапускать агента и оставить его выключенным — \
+поставь защиту: sudo install -m 644 $src $NEEDRESTART_CONF_DIR/$NEEDRESTART_GUARD_NAME"
   return 0
 }
 
