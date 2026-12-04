@@ -9,6 +9,8 @@ import type { Logger } from '../../log.js'
 import { ClaudeHookPayloadSchema } from '../../schemas.js'
 import {
   CodexDriver,
+  CONTEXT_ROTATE_BYTES_ENV,
+  CONTEXT_ROTATE_TURNS_ENV,
   DONE_REACTION,
   READ_REACTION,
   ITEM_STALL_ENV,
@@ -114,6 +116,23 @@ function secondsFromEnv(env: NodeJS.ProcessEnv, name: string): number | undefine
   return sec > 0 ? sec * 1000 : undefined
 }
 
+/** Неотрицательное целое из окружения; 0 допустим (отключает свой порог ротации). */
+function nonNegIntFromEnv(env: NodeJS.ProcessEnv, name: string): number | undefined {
+  const raw = env[name]
+  if (raw === undefined || !/^\d+$/.test(raw.trim())) return undefined
+  return Number.parseInt(raw.trim(), 10)
+}
+
+/** Порог ротации нити по числу ходов из окружения (0 — выключить ротацию по ходам). */
+export function rotateTurnsFromEnv(env: NodeJS.ProcessEnv): number | undefined {
+  return nonNegIntFromEnv(env, CONTEXT_ROTATE_TURNS_ENV)
+}
+
+/** Порог ротации нити по размеру журнала (байт) из окружения (0 — выключить ротацию по размеру). */
+export function rotateBytesFromEnv(env: NodeJS.ProcessEnv): number | undefined {
+  return nonNegIntFromEnv(env, CONTEXT_ROTATE_BYTES_ENV)
+}
+
 /** Рой работает на Codex. */
 export function codexHarnessEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[HARNESS_ENV] === 'codex'
@@ -208,6 +227,8 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
   const limitRetryBufferMs = limitBufferFromEnv(env)
   const limitRetryFallbackMs = limitFallbackFromEnv(env)
   const limitTzOffsetMin = limitTzOffsetFromEnv(env)
+  const rotateEveryTurns = rotateTurnsFromEnv(env)
+  const rotateAtBytes = rotateBytesFromEnv(env)
   const codexHome = env.CODEX_HOME ?? ''
   const hookCommand = env[REQUIRED_HOOK_ENV]?.trim() ?? ''
   let driver: CodexDriver | undefined
@@ -231,6 +252,8 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
     ...(limitRetryBufferMs !== undefined ? { limitRetryBufferMs } : {}),
     ...(limitRetryFallbackMs !== undefined ? { limitRetryFallbackMs } : {}),
     ...(limitTzOffsetMin !== undefined ? { limitTzOffsetMin } : {}),
+    ...(rotateEveryTurns !== undefined ? { rotateEveryTurns } : {}),
+    ...(rotateAtBytes !== undefined ? { rotateAtBytes } : {}),
     ...(modeFile !== '' ? { piiMode: piiModeReader(modeFile) } : {}),
     connect: mode =>
       spawnAppServer({

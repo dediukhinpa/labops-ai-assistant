@@ -26,7 +26,7 @@
 // восстанавливаются на старте; задачи из папки-очереди подтверждаются (файл удаляется) только
 // после конца хода, который их взял (DeliveryHandle).
 
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 
 import type { Logger } from '../../log.js'
@@ -84,6 +84,17 @@ export const ITEM_STALL_ENV = 'LABOPS_CODEX_ITEM_STALL_SEC'
 export const STALL_INTERRUPT_GRACE_MS = 30_000
 /** Сколько подряд неудачных thread/resume (не «нити нет») терпеть, прежде чем начать новую. */
 export const MAX_RESUME_FAILURES = 3
+/**
+ * Ротация контекста: после скольких ходов нить пересоздаётся (свежий контекст = быстрые и
+ * неотупевшие ответы; долгая память переживает сброс в second-brain). 0 — ротация по ходам выкл.
+ */
+export const CONTEXT_ROTATE_TURNS_DEFAULT = 60
+/** Переменная окружения: порог ротации по числу ходов (0 — выключить). */
+export const CONTEXT_ROTATE_TURNS_ENV = 'LABOPS_CODEX_ROTATE_TURNS'
+/** Ротация контекста: при каком размере журнала нити (байт) пересоздавать. 0 — по размеру выкл. */
+export const CONTEXT_ROTATE_BYTES_DEFAULT = 6_000_000
+/** Переменная окружения: порог ротации по размеру журнала нити в байтах (0 — выключить). */
+export const CONTEXT_ROTATE_BYTES_ENV = 'LABOPS_CODEX_ROTATE_BYTES'
 /** Реакция «агент прочитал сообщение» — как у Claude (ставится, когда ход взял сообщение). */
 export const READ_REACTION = '👀'
 /** Реакция «готово» на конец хода — как Stop-хук у Claude (заменяет 👀 на сообщениях хода). */
@@ -332,6 +343,10 @@ export interface CodexDriverDeps {
   limitRetryFallbackMs?: number
   /** Смещение пояса (минуты) для разбора «try again at H:MM» в тексте лимита (по умолчанию 0 = UTC). */
   limitTzOffsetMin?: number
+  /** Ротация нити: после скольких ходов пересоздавать (по умолчанию CONTEXT_ROTATE_TURNS_DEFAULT; 0 — выкл). */
+  rotateEveryTurns?: number
+  /** Ротация нити: при каком размере журнала нити в байтах пересоздавать (по умолчанию CONTEXT_ROTATE_BYTES_DEFAULT; 0 — выкл). */
+  rotateAtBytes?: number
 }
 
 interface QueuedInput {
@@ -378,6 +393,22 @@ interface PersistedInput {
  */
 export function isThreadMissingError(err: unknown): boolean {
   return err instanceof RpcError && /no rollout|not found/i.test(err.message)
+}
+
+/**
+ * Пора ли пересоздать нить (контекст раздулся). Срабатывает по числу ходов ИЛИ по размеру
+ * журнала нити — что наступит раньше. Нулевой порог отключает свой сигнал; оба нуля — ротация
+ * выключена. Чистая функция: решение здесь, а «в простое ли драйвер» проверяет вызывающий.
+ */
+export function rotationDue(params: {
+  turns: number
+  bytes: number
+  turnsBudget: number
+  bytesBudget: number
+}): boolean {
+  const byTurns = params.turnsBudget > 0 && params.turns >= params.turnsBudget
+  const byBytes = params.bytesBudget > 0 && params.bytes >= params.bytesBudget
+  return byTurns || byBytes
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -442,6 +473,8 @@ export class CodexDriver {
   private limitRetryTimer: ReturnType<typeof setTimeout> | undefined
   /** Клиент уже уведомлён о текущем эпизоде лимита (чтобы не слать повторные уведомления). */
   private limitNotified = false
+  /** Ходов с начала текущей нити — для ротации контекста (сбрасывается при создании нити). */
+  private turnsSinceThreadStart = 0
 
   private readonly queueFile: string
 
@@ -1013,6 +1046,8 @@ export class CodexDriver {
     if (id === '') throw new Error('app-server returned a thread without id')
     this.threadId = id
     this.transcriptPath = typeof thread.path === 'string' && thread.path !== '' ? thread.path : this.deps.stateFile
+    // Новая/переподключённая нить — счётчик ходов для ротации с нуля.
+    this.turnsSinceThreadStart = 0
   }
 
   private readState(): ThreadState {
@@ -1323,7 +1358,59 @@ export class CodexDriver {
       last_assistant_message: finalText,
       last_user_message: turn.inputs.map(q => q.text).join('\n'),
     })
+    // Ход завершён — учтём его для ротации. Контекст раздулся и очередь пуста → пересоздаём
+    // нить в этом затишье (не между вопросом и ответом); иначе продолжаем очередь.
+    this.turnsSinceThreadStart++
+    if (this.shouldRotateThread()) {
+      this.deps.log.info('codex rotating thread — context budget reached', {
+        thread_id: this.threadId,
+        turns: this.turnsSinceThreadStart,
+        bytes: this.rolloutBytes(),
+      })
+      await this.rotateThread()
+      return
+    }
     void this.pump()
+  }
+
+  /**
+   * Пора ли ротировать нить сейчас: контекст раздут И драйвер в простое. Очередь обязана быть
+   * пустой — не рвём живой диалог между вопросом и ответом; при лимите/остановке тоже не трогаем.
+   */
+  private shouldRotateThread(): boolean {
+    if (!this.ready || this.active !== undefined || this.stopping) return false
+    if (this.queue.length > 0 || this.now() < this.limitedUntil) return false
+    return rotationDue({
+      turns: this.turnsSinceThreadStart,
+      bytes: this.rolloutBytes(),
+      turnsBudget: this.deps.rotateEveryTurns ?? CONTEXT_ROTATE_TURNS_DEFAULT,
+      bytesBudget: this.deps.rotateAtBytes ?? CONTEXT_ROTATE_BYTES_DEFAULT,
+    })
+  }
+
+  /** Размер журнала текущей нити в байтах; 0 — путь не журнал, файла нет или не прочитать. */
+  private rolloutBytes(): number {
+    if (this.transcriptPath === '' || this.transcriptPath === this.deps.stateFile) return 0
+    try {
+      return statSync(this.transcriptPath).size
+    } catch {
+      return 0
+    }
+  }
+
+  /**
+   * Ротация: пересоздать нить ради свежего контекста. resetThread сбрасывает память в second-brain
+   * (session-end), пересобирает идентичность и стартует новую нить, а в finally возвращает ready и
+   * дёргает pump — поэтому после успеха ничего больше не делаем, а при сбое лишь логируем.
+   */
+  private async rotateThread(): Promise<void> {
+    try {
+      await this.resetThread()
+    } catch (err) {
+      this.deps.log.warn('codex thread rotation failed — staying on current thread', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
   }
 
   private async onServerRequest(method: string, params: unknown): Promise<unknown> {
