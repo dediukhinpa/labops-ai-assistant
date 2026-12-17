@@ -96,7 +96,7 @@ agent-template/
 |   `-- settings.json.template         hooks wiring
 |-- scripts/
 |   |-- active-writer.sh              episodic writer (Stop hook), salience-tagged, no model
-|   |-- reflect-nudge.sh              nudge the LIVE session to consolidate (agent_router.notify; no `claude -p`)
+|   |-- reflect-nudge.sh              drop a consolidation request; task-poller hands it to the LIVE session
 |   |-- decay-sweep.sh                housekeeping (Stop hook, <=1/day): decay passive/ (not preferences.md) -> archived/superseded/
 |   |-- archive-roll.sh               housekeeping (Stop hook, <=1/day): size-roll episodic.md -> archived/episodic/YYYY-MM.md
 |   |-- brain-flush.sh                safety-net dual-write before compaction / at session end

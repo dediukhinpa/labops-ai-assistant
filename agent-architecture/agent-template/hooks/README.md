@@ -43,7 +43,6 @@ Hooks read these env vars (all optional):
 |---|---|---|
 | `AGENT_WORKSPACE` | all | derived from script path (`hooks/..`) |
 | `AGENT_ID` | all | derived from workspace parent dir |
-| `AGENT_BEARER` | reflect-nudge | unset -> read from the agent's `.mcp.json`; no token anywhere -> falls back to a `consolidate.request` marker file |
 | `MEMORY_CHECKPOINT_EVERY_N_TURNS` | stop | 20 (turns between checkpoint reflect-nudges) |
 | `MEMORY_HOUSEKEEPING_INTERVAL_SEC` | stop | 86400 (how often decay-sweep + archive-roll run) |
 | `KEEP_SNAPSHOTS` | precompact | 10 |

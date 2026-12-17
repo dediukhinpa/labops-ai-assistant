@@ -407,6 +407,23 @@ else
 fi
 rm -f "$BRAIN_WS/agent.env"
 
+# ── Разбор памяти: судим по итогу, а не по отправленной побудке ────────────────
+mkdir -p "$BRAIN_WS/core/active" "$BRAIN_WS/core/passive" "$BRAIN_WS/scripts"
+cp "$(dirname "$DOCTOR")/../agent-template/scripts/reflect-nudge.sh" "$BRAIN_WS/scripts/"
+diary() { printf '### %s [stop-hook] {fact}\nзапись\n' "$(date -u -d "$1" '+%Y-%m-%d %H:%M')" > "$BRAIN_WS/core/active/episodic.md"; }
+STALE_MSG="разбор памяти не проходит"
+has_stale() { run env CLAUDE_CREDENTIALS_FILE="$CREDS_OK" MOCK_PANE="$IDLE" | grep -qF "$STALE_MSG"; }
+diary "5 days ago"
+if has_stale; then ok "разбора не было ни разу, запись старая — предупреждение"; else bad "нет предупреждения о застрявшем разборе"; fi
+if [ ! -e "$BRAIN_WS/core/active/consolidate.request" ]; then ok "проверка не шлёт побудку"; else bad "doctor послал побудку"; fi
+date -u -d "1 day ago" +%Y-%m-%dT%H:%M:%SZ > "$BRAIN_WS/core/passive/.consolidated-at"
+if has_stale; then bad "ворчит, хотя всё разобрано"; else ok "всё разобрано — молчим"; fi
+date -u -d "9 days ago" +%Y-%m-%dT%H:%M:%SZ > "$BRAIN_WS/core/passive/.consolidated-at"
+if has_stale; then ok "разборы прекратились — предупреждение"; else bad "не видит прекратившихся разборов"; fi
+diary "1 hour ago"
+if has_stale; then bad "ворчит на свежую запись"; else ok "свежая запись ждёт разбора — молчим"; fi
+rm -rf "${BRAIN_WS:?}/core" "${BRAIN_WS:?}/scripts"
+
 # ── Codex: размер AGENTS.md против project_doc_max_bytes ──────────────────────
 # Codex молча обрезает AGENTS.md сверх предела; сборка пишет state/agents-md-size.json,
 # doctor превращает его в вердикт: выше порога — предупреждение, выше предела — поломка.

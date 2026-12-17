@@ -457,6 +457,30 @@ PY
   return 0
 }
 
+# Разбор памяти: дневник агента должен регулярно превращаться в выводы. Судим по итогу --
+# есть ли в дневнике запись старше порога, до которой разбор так и не дошёл, -- а не по
+# тому, ушла ли побудка: прежняя доставка «успешно» теряла их неделями.
+DOCTOR_CONSOLIDATE_STALE_DAYS="${DOCTOR_CONSOLIDATE_STALE_DAYS:-3}"
+check_consolidation() {
+  local nudge="$AGENT_WS/scripts/reflect-nudge.sh" diary="$AGENT_WS/core/active/episodic.md"
+  local verdict oldest ts
+  [ -f "$nudge" ] && [ -f "$diary" ] || return 0
+  # Старая копия скрипта не знает режима проверки и послала бы настоящую побудку.
+  grep -q 'MEMORY_NUDGE_CHECK:-0' "$nudge" || return 0
+  verdict="$(AGENT_WORKSPACE="$AGENT_WS" MEMORY_NUDGE_CHECK=1 bash "$nudge" 2>/dev/null || true)"
+  case "$verdict" in
+    "send: new entry "*) oldest="${verdict#send: new entry }" ;;
+    "send: no watermark") oldest="$(sed -nE 's/^### ([0-9-]{10} [0-9:]{5}).*/\1/p' "$diary" | head -n1 || true)" ;;
+    *) return 0 ;;
+  esac
+  ts="$(date -u -d "$oldest" +%s 2>/dev/null || true)"
+  [ -n "$oldest" ] && [ -n "$ts" ] || return 0
+  if [ $(( $(date -u +%s) - ts )) -gt $(( DOCTOR_CONSOLIDATE_STALE_DAYS * 86400 )) ]; then
+    add_warn "разбор памяти не проходит: записи дневника ждут с $oldest UTC"
+  fi
+  return 0
+}
+
 if [ "$DOCTOR_HARNESS" = "codex" ]; then
   check_codex_login
   check_unit
@@ -465,6 +489,7 @@ if [ "$DOCTOR_HARNESS" = "codex" ]; then
   check_codex_agents_md_size
   check_plumbing
   check_second_brain
+  check_consolidation
   check_pii
 else
 check_credentials
@@ -473,6 +498,7 @@ check_session
 check_pane
 check_plumbing
 check_second_brain
+check_consolidation
 check_pii
 fi
 

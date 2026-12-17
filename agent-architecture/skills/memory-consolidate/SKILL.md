@@ -33,8 +33,9 @@ Consolidation is quiet housekeeping. The owner never needs to hear about it.
 - Nothing new left after skipping those? Just refresh the watermark (step 6), ack, stop.
 
 ## When this runs
-- A `Memory consolidation` notification arrives (reason: `checkpoint` or `idle`), or
-- `core/active/consolidate.request` is present (file-only fallback path), or
+- A `Memory consolidation` line arrives (the task-poller sends it when
+  `core/active/consolidate.request` appears), or
+- `core/active/consolidate.request` is present, or
 - The operator explicitly asks you to reflect.
 
 ## Procedure

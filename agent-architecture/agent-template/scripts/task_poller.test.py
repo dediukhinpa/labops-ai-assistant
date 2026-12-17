@@ -21,6 +21,9 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from task_poller import (  # noqa: E402
+    CODEX_SILENT_MARK,
+    CONSOLIDATE_LINE,
+    CONSOLIDATE_REQUEST,
     TASK_NEEDLE,
     TmuxPane,
     AgentEnvBearer,
@@ -69,6 +72,9 @@ class _FakePane:
     def clean_idle(self) -> bool:
         self.idle_calls += 1
         return self.idle
+
+    def send_silent(self, text: str) -> bool:
+        return self.send_line(text)
 
     def send_line(self, text: str) -> bool:
         if not self.send_ok:
@@ -580,6 +586,72 @@ class TmuxPaneTest(unittest.TestCase):
 
     def test_unreadable_cursor_is_not_idle(self) -> None:
         self.assertFalse(self._pane(self.TYPED, cursor="").clean_idle())
+
+class ConsolidationTest(unittest.TestCase):
+    """Заявка на разбор памяти доходит до агента без общей памяти и службы доставки."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.ws = Path(self._tmp.name)
+        self.request = self.ws / CONSOLIDATE_REQUEST
+        self.request.parent.mkdir(parents=True)
+        self.logs: list[str] = []
+
+    def _poller(self, pane: Any) -> TaskPoller:
+        return TaskPoller(
+            "nova", pane, _FakeClient([]),  # type: ignore[arg-type]
+            self.ws / ".task-seen", self.logs.append, workspace=self.ws,
+        )
+
+    def test_request_is_delivered_once(self) -> None:
+        self.request.write_text("x", encoding="utf-8")
+        pane = _FakePane()
+        self._poller(pane).poll_once()
+        # Новый поллер (перезапуск) ту же заявку не повторяет.
+        self._poller(pane).poll_once()
+        self.assertEqual(pane.sent, [CONSOLIDATE_LINE])
+
+    def test_refreshed_request_is_delivered_again(self) -> None:
+        self.request.write_text("x", encoding="utf-8")
+        pane = _FakePane()
+        poller = self._poller(pane)
+        poller.poll_once()
+        os.utime(self.request, ns=(1, 1))
+        poller.poll_once()
+        self.assertEqual(len(pane.sent), 2)
+
+    def test_no_request_or_busy_session_sends_nothing(self) -> None:
+        pane = _FakePane()
+        self._poller(pane).poll_once()
+        self.request.write_text("x", encoding="utf-8")
+        pane.idle = False
+        self._poller(pane).poll_once()
+        self.assertEqual(pane.sent, [])
+
+    def test_failed_send_is_retried_and_logged_once(self) -> None:
+        self.request.write_text("x", encoding="utf-8")
+        pane = _FakePane()
+        pane.send_ok = False
+        poller = self._poller(pane)
+        poller.poll_once()
+        poller.poll_once()
+        self.assertEqual(len(self.logs), 1)
+        pane.send_ok = True
+        poller.poll_once()
+        self.assertEqual(pane.sent, [CONSOLIDATE_LINE])
+
+    def test_codex_old_plugin_gets_nothing_new_one_gets_silent_item(self) -> None:
+        inbox_dir = self.ws / "state" / "codex-inbox"
+        inbox_dir.mkdir(parents=True)
+        inbox = CodexInbox(self.ws, _FakePane())  # type: ignore[arg-type]
+        self.assertFalse(inbox.send_silent("разбор"))
+        self.assertEqual(list(inbox_dir.glob("*.json")), [])
+        (inbox_dir / CODEX_SILENT_MARK).touch()
+        self.assertTrue(inbox.send_silent("разбор"))
+        item = json.loads(next(inbox_dir.glob("[0-9]*.json")).read_text(encoding="utf-8"))
+        self.assertIs(item["silent"], True)
+
 
 class CodexDeliveryTest(unittest.TestCase):
     """Агент на Codex: задача -- файл в папку-очередь драйвера, токен -- из agent.env."""

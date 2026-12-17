@@ -13,9 +13,11 @@ import {
   drainInbox,
   INBOX_DIR,
   INBOX_FAILED_DIR,
+  INBOX_SILENT_MARK,
   MAX_TASK_ATTEMPTS,
   serveResetRequest,
   RESET_MAX_WAIT_MS,
+  watchInbox,
 } from '../../src/harness/codex/inbox.js'
 
 const silent = createLogger('test', { stream: new Writable({ write: (_c, _e, cb) => cb() }) })
@@ -180,5 +182,23 @@ describe('заявка /reset', () => {
       log: silent,
     })
     expect(served).toBe(false)
+  })
+})
+
+describe('служебный вход', () => {
+  test('silent доходит до драйвера; у обычной задачи его нет', async () => {
+    const { ws, dir } = inbox()
+    writeFileSync(join(dir, '001.json'), JSON.stringify({ text: 'разбор', source: 'memory_consolidate', silent: true }))
+    writeFileSync(join(dir, '002.json'), JSON.stringify({ text: 'задача' }))
+    const got: ChannelEvent[] = []
+    await drainInbox({ workspace: ws, chatId: '7', log: silent, deliver: async e => (got.push(e), true) })
+    expect(got[0]!.meta.silent).toBe('true')
+    expect(got[1]!.meta.silent).toBeUndefined()
+  })
+
+  test('плагин объявляет, что умеет тихие ходы', () => {
+    const { ws, dir } = inbox()
+    watchInbox({ workspace: ws, chatId: '7', log: silent, deliver: async () => true })()
+    expect(existsSync(join(dir, INBOX_SILENT_MARK))).toBe(true)
   })
 })
