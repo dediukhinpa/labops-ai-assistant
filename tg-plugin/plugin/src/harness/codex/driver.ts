@@ -356,6 +356,8 @@ interface QueuedInput {
   messageId: number | undefined
   /** Подтверждение для входа с постоянной копией (задача из папки-очереди). */
   handle?: DeliveryHandle
+  /** Служебный вход (разбор памяти): его ход ничего не пишет в чат. */
+  silent?: boolean
 }
 
 interface ActiveTurn {
@@ -368,6 +370,8 @@ interface ActiveTurn {
   lastAgentText: string
   /** message_id сообщений Telegram, взятых ходом: на конце хода им ставится 👌. */
   messageIds: number[]
+  /** Служебный ход: без статуса, ответа и ошибок в чат; уступает сообщению человека. */
+  silent: boolean
 }
 
 /** Сохранённое состояние нити между перезапусками драйвера. */
@@ -670,8 +674,8 @@ export class CodexDriver {
     const minutes = Math.max(1, Math.round(silentMs / 60_000))
     this.deps.log.error('codex turn stalled — interrupting', { turn_id: turn.id, chat_id: turn.chatId, silent_ms: silentMs })
     try {
-      await this.safeDeliver(
-        turn.chatId,
+      await this.deliverFrom(
+        turn,
         `⚠️ Агент ${minutes} мин не подаёт признаков жизни — прерываю зависший ход. Если ответ ещё нужен, повторите запрос.`,
       )
       if (turn.id !== '' && this.conn !== undefined) {
@@ -692,7 +696,7 @@ export class CodexDriver {
         return
       }
       this.deps.log.error('codex stalled turn did not stop — driver exits for a clean restart', { turn_id: turn.id })
-      await this.safeDeliver(turn.chatId, '⚠️ Прервать ход не удалось — перезапускаю агента.')
+      await this.deliverFrom(turn, '⚠️ Прервать ход не удалось — перезапускаю агента.')
       // Драйвер больше не работает: новых ходов и повторного срабатывания сторожа не будет,
       // пока server.ts завершает процесс.
       this.ready = false
@@ -903,9 +907,10 @@ export class CodexDriver {
       chatId,
       messageId: Number.isFinite(rawId) ? rawId : undefined,
       ...(handle !== undefined ? { handle } : {}),
+      ...(event.meta.silent === 'true' ? { silent: true } : {}),
     }
     // Ждём ответ на синхронный вопрос этого чата: это сообщение — ответ, а не новый ход/вход.
-    if (this.pendingAsk !== undefined && this.pendingAsk.chatId === chatId) {
+    if (input.silent !== true && this.pendingAsk !== undefined && this.pendingAsk.chatId === chatId) {
       const resolve = this.pendingAsk.resolve
       this.pendingAsk = undefined
       this.markRead(input)
@@ -913,11 +918,13 @@ export class CodexDriver {
       resolve(event.content)
       return true
     }
-    if (this.ready && this.active !== undefined && this.active.id !== '' && this.active.chatId === chatId) {
+    const joinable = this.active?.silent === false && input.silent !== true
+    if (joinable && this.ready && this.active !== undefined && this.active.id !== '' && this.active.chatId === chatId) {
       if (await this.steer(this.active, input)) return true
     }
     this.queue.push(input)
     this.persistQueue()
+    await this.yieldSilentTurn()
     void this.pump()
     return true
   }
@@ -1153,9 +1160,11 @@ export class CodexDriver {
       void this.maybeSwitchMode()
       return
     }
-    const first = this.queue[0]!
+    // Служебный вход ждёт, пока в очереди есть сообщения людей и задачи, и идёт отдельным ходом.
+    const first = this.queue.find(q => q.silent !== true) ?? this.queue[0]!
+    const silent = first.silent === true
     // В один ход идут все ожидающие сообщения того же чата: человек дописал несколько подряд.
-    const batch = this.queue.filter(q => q.chatId === first.chatId)
+    const batch = this.queue.filter(q => q.chatId === first.chatId && (q.silent === true) === silent)
     for (const q of batch) this.queue.splice(this.queue.indexOf(q), 1)
     this.persistQueue()
     const turn: ActiveTurn = {
@@ -1165,11 +1174,12 @@ export class CodexDriver {
       inputs: [...batch],
       lastAgentText: '',
       messageIds: [
-        ...(this.replayMessageIds.get(first.chatId) ?? []),
+        ...(silent ? [] : (this.replayMessageIds.get(first.chatId) ?? [])),
         ...batch.flatMap(q => (q.messageId !== undefined ? [q.messageId] : [])),
       ],
+      silent,
     }
-    this.replayMessageIds.delete(first.chatId)
+    if (!silent) this.replayMessageIds.delete(first.chatId)
     this.active = turn
     this.openItems.clear()
     this.lastTurnActivity = this.now()
@@ -1179,7 +1189,7 @@ export class CodexDriver {
       this.sessionContext = ''
     }
     for (const q of batch) input.push(textInput(q.text))
-    void this.emitStatus(promptHook(this.hookContext(turn.chatId)))
+    if (!silent) void this.emitStatus(promptHook(this.hookContext(turn.chatId)))
     try {
       const res = record(await this.conn!.request('turn/start', { threadId: this.threadId, input }))
       const id = record(res.turn).id
@@ -1193,15 +1203,48 @@ export class CodexDriver {
       if (this.active === turn) this.active = undefined
       // Задачи отдаются папке-очереди обратно: повторит она (с пределом попыток).
       for (const q of turn.inputs) q.handle?.release()
-      await this.safeDeliver(turn.chatId, '⚠️ Не удалось передать сообщение агенту, повторите позже.')
+      await this.deliverFrom(turn, '⚠️ Не удалось передать сообщение агенту, повторите позже.')
       void this.pump()
     }
   }
 
+  /**
+   * Служебный ход прерывается, как только в очереди появился обычный вход: человек не должен
+   * ждать разбора памяти. Прерванный разбор не повторяется сразу — отметка о нём не сдвинулась,
+   * и следующая побудка запустит его снова.
+   */
+  private async yieldSilentTurn(): Promise<void> {
+    const turn = this.active
+    if (turn === undefined || !turn.silent || turn.id === '') return
+    if (!this.queue.some(q => q.silent !== true)) return
+    this.deps.log.info('codex silent turn yields to an inbound message', { turn_id: turn.id })
+    try {
+      await this.conn?.request('turn/interrupt', { threadId: this.threadId, turnId: turn.id })
+    } catch (err) {
+      // Ход успел закончиться сам — очередь разберёт pump после turn/completed.
+      this.deps.log.info('codex silent turn/interrupt refused', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  /** Текст хода в его чат; служебный ход молчит, текст остаётся в журнале. */
+  private async deliverFrom(turn: ActiveTurn, text: string): Promise<void> {
+    if (turn.silent) {
+      this.deps.log.info('codex silent turn text kept out of the chat', { turn_id: turn.id, chars: text.length })
+      return
+    }
+    await this.safeDeliver(turn.chatId, text)
+  }
+
   /** Сообщения того же чата, пришедшие пока turn/start был в пути, — вдогонку. */
   private async steerWaiting(turn: ActiveTurn): Promise<void> {
+    if (turn.silent) {
+      await this.yieldSilentTurn()
+      return
+    }
     while (this.active === turn && turn.id !== '') {
-      const idx = this.queue.findIndex(q => q.chatId === turn.chatId)
+      const idx = this.queue.findIndex(q => q.chatId === turn.chatId && q.silent !== true)
       if (idx < 0) return
       const next = this.queue[idx]!
       if (!(await this.steer(turn, next))) return
@@ -1252,11 +1295,11 @@ export class CodexDriver {
         }
         const phase = method === 'item/started' ? 'PreToolUse' : 'PostToolUse'
         const payload = toolHook(phase, item, this.hookContext(turn.chatId))
-        if (payload !== undefined) void this.emitStatus(payload)
+        if (payload !== undefined && !turn.silent) void this.emitStatus(payload)
         return
       }
       case 'turn/plan/updated': {
-        if (turn === undefined || !Array.isArray(p.plan)) return
+        if (turn === undefined || turn.silent || !Array.isArray(p.plan)) return
         const plan = (p.plan as unknown[]).map(s => {
           const step = record(s)
           return { step: String(step.step ?? ''), status: String(step.status ?? 'pending') } as PlanStep
@@ -1294,7 +1337,7 @@ export class CodexDriver {
     const out = questions.length > 0 ? questionsToText(text, questions) : text
     if (out.trim() !== '') {
       turn.replies.add(normalizeForDedup(out))
-      void this.safeDeliver(turn.chatId, out)
+      void this.deliverFrom(turn, out)
     }
   }
 
@@ -1328,7 +1371,9 @@ export class CodexDriver {
 
     // Лимит использования модели: ход не выполнен, но вход не теряем — уведомляем клиента и
     // повторяем автоматически после снятия лимита. Вход не подтверждаем (нужен для повтора).
-    if (status === 'failed' && isUsageLimitError(String(record(turnData.error).message ?? ''))) {
+    // Служебный ход паузу не включает: иначе следующее сообщение человека легло бы в очередь
+    // молча. Лимит обнаружит и объявит первый обычный ход, а разбор повторит новая побудка.
+    if (!turn.silent && status === 'failed' && isUsageLimitError(String(record(turnData.error).message ?? ''))) {
       this.handleUsageLimit(turn, String(record(turnData.error).message ?? ''))
       return
     }
@@ -1342,14 +1387,14 @@ export class CodexDriver {
     if (status === 'failed') {
       const message = String(record(turnData.error).message ?? 'неизвестная ошибка')
       this.deps.log.error('codex turn failed', { turn_id: id, error: message })
-      await this.safeDeliver(turn.chatId, `⚠️ Ход агента завершился ошибкой: ${message}`)
+      await this.deliverFrom(turn, `⚠️ Ход агента завершился ошибкой: ${message}`)
     } else if (finalText.trim() !== '' && !turn.replies.has(normalizeForDedup(finalText))) {
-      await this.safeDeliver(turn.chatId, finalText)
+      await this.deliverFrom(turn, finalText)
     }
     for (const messageId of turn.messageIds) this.markDone(turn.chatId, messageId)
 
     const ctx = this.hookContext(turn.chatId)
-    await this.emitStatus(stopHook(ctx))
+    if (!turn.silent) await this.emitStatus(stopHook(ctx))
     void this.safeMemory('stop', {
       hook_event_name: 'Stop',
       session_id: this.threadId,
@@ -1429,7 +1474,7 @@ export class CodexDriver {
       case 'item/tool/requestUserInput': {
         const chatId = this.active?.chatId ?? ''
         const questions = Array.isArray(p.questions) ? (p.questions as UserInputQuestion[]) : []
-        if (chatId === '' || questions.length === 0) return { answers: {} }
+        if (chatId === '' || questions.length === 0 || this.active?.silent === true) return { answers: {} }
         // Вопрос — обычным текстом, без кнопок; ответ оператора вернётся следующим сообщением.
         await this.safeDeliver(
           chatId,

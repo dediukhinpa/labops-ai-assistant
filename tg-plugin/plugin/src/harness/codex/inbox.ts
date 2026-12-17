@@ -28,6 +28,12 @@ export const INBOX_SUFFIX = '.json'
 export const INBOX_POLL_MS = 2000
 /** Сколько раз отдавать задачу драйверу, прежде чем признать её неисполнимой. */
 export const MAX_TASK_ATTEMPTS = 3
+/**
+ * Отметка «этот плагин умеет тихие ходы» (внутри INBOX_DIR). Скрипты агента и плагин
+ * обновляются порознь: без отметки поллер не отдаёт служебный вход, иначе старый плагин
+ * отправил бы итог разбора памяти клиенту в чат.
+ */
+export const INBOX_SILENT_MARK = '.silent-supported'
 
 /** Файл задачи от поллера. */
 export interface InboxItem {
@@ -36,6 +42,8 @@ export interface InboxItem {
   source?: string
   /** Сколько раз задача уже отдавалась драйверу (пишет сам плагин). */
   attempts?: number
+  /** Служебный вход: его ход ничего не пишет в чат. */
+  silent?: boolean
 }
 
 export interface InboxOptions {
@@ -61,6 +69,7 @@ function parseItem(raw: string): InboxItem | undefined {
     const item: InboxItem = { text: rec.text }
     if (typeof rec.source === 'string') item.source = rec.source
     if (typeof rec.attempts === 'number' && Number.isFinite(rec.attempts)) item.attempts = rec.attempts
+    if (rec.silent === true) item.silent = true
     return item
   } catch {
     return undefined
@@ -138,7 +147,12 @@ export async function drainInbox(opts: InboxOptions): Promise<number> {
       ok = await opts.deliver(
         {
           content: item.text,
-          meta: { source: item.source ?? 'agent_router', chat_id: opts.chatId, ts: new Date().toISOString() },
+          meta: {
+            source: item.source ?? 'agent_router',
+            chat_id: opts.chatId,
+            ts: new Date().toISOString(),
+            ...(item.silent === true ? { silent: 'true' } : {}),
+          },
         },
         handle,
       )
@@ -156,6 +170,7 @@ export async function drainInbox(opts: InboxOptions): Promise<number> {
  */
 export function watchInbox(opts: InboxOptions): () => void {
   mkdirSync(join(opts.workspace, INBOX_DIR), { recursive: true, mode: 0o700 })
+  writeFileSync(join(opts.workspace, INBOX_DIR, INBOX_SILENT_MARK), '', { mode: 0o600 })
   const claimed = opts.claimed ?? new Set<string>()
   let running = false
   const timer = setInterval(() => {

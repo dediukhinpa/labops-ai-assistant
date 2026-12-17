@@ -1515,3 +1515,86 @@ describe('ротация нити по контексту', () => {
     expect(server.requests('thread/start')).toHaveLength(1)
   })
 })
+
+describe('тихий ход (разбор памяти)', () => {
+  const nudge = () => msg('7', 'разбор', undefined, { source: 'memory_consolidate', silent: 'true' })
+  const done = (id: string, extra: Record<string, unknown> = {}) => ({
+    threadId: 'thr-new',
+    turn: { id, status: 'completed', items: [{ type: 'agentMessage', id: `m-${id}`, text: `итог ${id}` }], ...extra },
+  })
+  const calls = (server: FakeServer, method: string) => server.sent.filter(m => m.method === method)
+
+  test('итог, статус и ошибка в чат не уходят; память о ходе пишется, файл подтверждён', async () => {
+    const { driver, server, rec } = setup()
+    await driver.start()
+    let acks = 0
+    await driver.deliver(nudge(), { ack: () => void (acks += 1), release: () => {} })
+    await tick()
+    server.notify('turn/completed', done('turn-1'))
+    await tick()
+    expect(rec.finals).toEqual([])
+    expect(rec.status).toEqual([])
+    expect(acks).toBe(1)
+    expect(rec.memory.some(m => m.hook === 'stop')).toBe(true)
+  })
+
+  test('обычный ход после тихого отвечает как всегда', async () => {
+    const { driver, server, rec } = setup()
+    await driver.start()
+    await driver.deliver(nudge())
+    await tick()
+    server.notify('turn/completed', done('turn-1'))
+    await tick()
+    await driver.deliver(msg('7', 'привет', 5))
+    await tick()
+    server.notify('turn/completed', done('turn-2'))
+    await tick()
+    expect(rec.finals).toEqual([{ chatId: '7', text: 'итог turn-2' }])
+  })
+
+  test('сообщение человека прерывает разбор, а не дописывается в него', async () => {
+    const { driver, server, rec } = setup()
+    await driver.start()
+    await driver.deliver(nudge())
+    await tick()
+    await driver.deliver(msg('7', 'срочно', 5))
+    await tick()
+    expect(calls(server, 'turn/interrupt').length).toBe(1)
+    expect(calls(server, 'turn/steer').length).toBe(0)
+    server.notify('turn/completed', done('turn-1', { status: 'interrupted' }))
+    await tick()
+    expect(calls(server, 'turn/start').length).toBe(2)
+    server.notify('turn/completed', done('turn-2'))
+    await tick()
+    expect(rec.finals).toEqual([{ chatId: '7', text: 'итог turn-2' }])
+  })
+
+  test('разбор ждёт конца обычного хода и не дописывается в него', async () => {
+    const { driver, server, rec } = setup()
+    await driver.start()
+    await driver.deliver(msg('7', 'вопрос', 5))
+    await tick()
+    await driver.deliver(nudge())
+    await tick()
+    expect(calls(server, 'turn/steer').length).toBe(0)
+    server.notify('turn/completed', done('turn-1'))
+    await tick()
+    expect(calls(server, 'turn/start').length).toBe(2)
+    server.notify('turn/completed', done('turn-2'))
+    await tick()
+    expect(rec.finals).toEqual([{ chatId: '7', text: 'итог turn-1' }])
+  })
+
+  test('лимит модели на разборе: молчим и не задерживаем следующее сообщение', async () => {
+    const { driver, server, rec } = setup()
+    await driver.start()
+    await driver.deliver(nudge())
+    await tick()
+    server.notify('turn/completed', done('turn-1', { status: 'failed', error: { message: "You've hit your usage limit." } }))
+    await tick()
+    expect(rec.finals).toEqual([])
+    await driver.deliver(msg('7', 'привет', 5))
+    await tick()
+    expect(calls(server, 'turn/start').length).toBe(2)
+  })
+})
