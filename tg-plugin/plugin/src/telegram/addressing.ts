@@ -25,6 +25,8 @@
 // ("is this chat allowlisted at all?").
 import type { Context } from 'grammy'
 
+import { messageText } from './rich-message.js'
+
 /**
  * Check whether a sender id is in a group's mention allowlist.
  *
@@ -69,7 +71,7 @@ export function isAddressedToBot(
   const botUsername = ctx.me?.username?.toLowerCase()
   if (!botUsername) return false
 
-  const text = (ctx.message?.text ?? ctx.message?.caption ?? '').toLowerCase()
+  const text = (messageText(ctx.message) ?? ctx.message?.caption ?? '').toLowerCase()
   if (text.length > 0 && text.includes(`@${botUsername}`)) return true
 
   const replyTo = ctx.message?.reply_to_message

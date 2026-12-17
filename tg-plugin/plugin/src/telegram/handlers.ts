@@ -35,6 +35,7 @@ import { recordInboundDelivery } from '../channel/inbound-marker.js'
 import type { ClientRelay } from './client-relay.js'
 import { gateTelegramMessage, type GateInput } from './gate.js'
 import { isAddressedToBot } from './addressing.js'
+import { messageText } from './rich-message.js'
 import {
   buildChannelContent,
   type BotIdentity,
@@ -243,7 +244,8 @@ function adaptReply(
       ...(reply.from.username !== undefined ? { username: reply.from.username } : {}),
     }
   }
-  if (reply.text !== undefined) out.text = reply.text
+  const replyText = messageText(reply)
+  if (replyText !== undefined) out.text = replyText
   if (reply.caption !== undefined) out.caption = reply.caption
   return out
 }
@@ -1140,7 +1142,7 @@ export async function sendAlbumNotification(
 // ─────────────────────────────────────────────────────────────────────
 
 export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promise<void> {
-  const text = ctx.message?.text ?? ''
+  const text = messageText(ctx.message) ?? ''
 
   // Код подтверждения оригинала вложения: проверяется ПЕРВЫМ и по отправителю (from.id, в
   // группах тоже). Потреблённый код агенту не доставляется; чужой код не даёт разрешения.
