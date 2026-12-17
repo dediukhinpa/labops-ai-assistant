@@ -6,7 +6,8 @@ set -euo pipefail
 # Использование: transcribe.sh /path/to/file.ogg [язык|auto]
 
 DEFAULT_URL="http://127.0.0.1:8310"
-MAX_TIME_SEC=180
+# Ожидание очереди (90 с) + расшифровка самого длинного куска (180 с звука)
+MAX_TIME_SEC=240
 
 FILE_PATH="${1:-}"
 LANGUAGE="${2:-ru}"
@@ -49,10 +50,11 @@ fi
 RESPONSE_FILE="$(mktemp)"
 trap 'rm -f "$RESPONSE_FILE"' EXIT
 
+# priority=low: голосовые, которые клиент шлёт в чат прямо сейчас, идут раньше файлов
 # Заголовок с токеном передаётся через stdin, чтобы токен не светился в `ps`
 HTTP_CODE="$(printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -s -o "$RESPONSE_FILE" \
   -w '%{http_code}' --max-time "$MAX_TIME_SEC" \
-  -X POST "$URL/transcribe?language=$LANGUAGE" \
+  -X POST "$URL/transcribe?language=$LANGUAGE&priority=low" \
   -H @- -H 'Content-Type: application/octet-stream' \
   --data-binary "@$FILE_PATH")" || HTTP_CODE="000"
 

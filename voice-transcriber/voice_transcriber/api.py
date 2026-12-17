@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -19,11 +20,11 @@ from voice_transcriber import audio
 from voice_transcriber.body_guard import BodyGuardMiddleware
 from voice_transcriber.config import (
     LANGUAGE_AUTO,
-    MAX_CONCURRENT_TRANSCRIPTIONS,
     MAX_QUEUED_REQUESTS,
     Settings,
 )
 from voice_transcriber.engine import Engine, FasterWhisperEngine
+from voice_transcriber.gate import PriorityGate
 from voice_transcriber.jsonlog import (
     EVENT_MODEL_FAILED,
     EVENT_MODEL_READY,
@@ -84,7 +85,7 @@ def create_app(settings: Settings, engine_factory: EngineFactory = load_faster_w
     expected_token = settings.api_token.encode()
     state = {"value": STATE_LOADING}
     holder: dict[str, Engine] = {}
-    slots = asyncio.Semaphore(MAX_CONCURRENT_TRANSCRIPTIONS)
+    gate = PriorityGate()
     queue_lock = threading.Lock()
     waiting = {"count": 0}
 
@@ -156,7 +157,9 @@ def create_app(settings: Settings, engine_factory: EngineFactory = load_faster_w
 
     @app.post("/transcribe", response_model=TranscribeResponse)
     async def transcribe(
-        request: Request, language: str | None = Query(default=None)
+        request: Request,
+        language: str | None = Query(default=None),
+        priority: Literal["normal", "low"] = Query(default="normal"),
     ) -> TranscribeResponse | JSONResponse:
         if state["value"] != STATE_READY:
             return _busy("model is not ready")
@@ -170,7 +173,7 @@ def create_app(settings: Settings, engine_factory: EngineFactory = load_faster_w
             waiting["count"] += 1
         queued_at = time.perf_counter()
         try:
-            await asyncio.wait_for(slots.acquire(), timeout=settings.queue_timeout_sec)
+            await gate.acquire(low=priority == "low", timeout=settings.queue_timeout_sec)
         except asyncio.TimeoutError:
             return _busy("service is busy, retry later")
         finally:
@@ -180,7 +183,7 @@ def create_app(settings: Settings, engine_factory: EngineFactory = load_faster_w
         try:
             return await _process(data, lang, queue_wait_ms)
         finally:
-            slots.release()
+            gate.release()
 
     async def _process(
         data: bytes, lang: str | None, queue_wait_ms: float
