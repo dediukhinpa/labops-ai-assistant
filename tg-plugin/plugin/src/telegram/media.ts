@@ -216,8 +216,8 @@ const VOICE_MAX_BYTES = 20 * 1024 * 1024
 // Default address of the service (deploy/voice-transcriber.env.example).
 const DEFAULT_TRANSCRIBER_URL = 'http://127.0.0.1:8310'
 
-// Upper bound for one request: queue wait (20s) + a long voice message on CPU.
-const TRANSCRIBE_TIMEOUT_MS = 180_000
+// Upper bound for one request: queue wait (90s) + a long voice message on CPU.
+const TRANSCRIBE_TIMEOUT_MS = 240_000
 
 // Hosts the audio may be sent to. Anything else is treated as misconfiguration.
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]'])

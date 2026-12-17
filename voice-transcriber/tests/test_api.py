@@ -231,3 +231,9 @@ def test_only_one_transcription_at_a_time() -> None:
             thread.join(timeout=10)
         assert codes == [HTTP_OK] * 3
         assert active["max"] == 1
+
+
+def test_priority_accepts_only_known_values(client: TestClient) -> None:
+    ok = client.post("/transcribe?priority=low", content=make_wav(SHORT_SEC))
+    bad = client.post("/transcribe?priority=max", content=make_wav(SHORT_SEC))
+    assert (ok.status_code, bad.status_code) == (HTTP_OK, HTTP_UNPROCESSABLE)

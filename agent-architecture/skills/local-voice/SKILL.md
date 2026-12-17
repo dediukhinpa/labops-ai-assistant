@@ -32,7 +32,9 @@ bash "$AGENT_WORKSPACE/skills/local-voice/transcribe.sh" "/path/to/file.ogg"
 ## If it fails
 
 - `HTTP 503` — the service is loading the model or is busy; wait ~10 s and retry once.
-- `HTTP 413` — the audio is too long (limit is in the service config, 5 minutes by default).
+- `HTTP 413` — the audio is too long (3 minutes by default). Split it with
+  `ffmpeg -i in.ogg -f segment -segment_time 170 -c copy part%03d.ogg` and transcribe the parts
+  one after another, never in parallel.
 - `HTTP 401` / no token — the token `VOICE_TRANSCRIBER_TOKEN` is not set for this agent;
   tell the operator.
 - `000` — the service is not running.

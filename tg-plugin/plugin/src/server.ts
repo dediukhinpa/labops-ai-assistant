@@ -1041,6 +1041,8 @@ const handlerDeps: HandlerDeps = {
 if (codexMultichatRefused) bot.use(createCodexMultichatGuard(config, log))
 
 bot.on('message:text', ctx => handleInboundText(ctx, handlerDeps))
+// Сообщения с заголовками/списками/таблицами приходят без text — см. rich-message.ts.
+bot.on('message:rich_message', ctx => handleInboundText(ctx, handlerDeps))
 bot.on('message:photo', ctx => handleInboundPhoto(ctx, handlerDeps))
 bot.on('message:document', ctx => handleInboundDocument(ctx, handlerDeps))
 bot.on('message:voice', ctx => handleInboundVoice(ctx, handlerDeps))
@@ -1048,6 +1050,11 @@ bot.on('message:audio', ctx => handleInboundAudio(ctx, handlerDeps))
 bot.on('message:video', ctx => handleInboundVideo(ctx, handlerDeps))
 bot.on('message:video_note', ctx => handleInboundVideoNote(ctx, handlerDeps))
 bot.on('message:sticker', ctx => handleInboundSticker(ctx, handlerDeps))
+// Тип без обработчика: агент его не увидит. Пишем в лог только имена полей (без содержимого),
+// иначе новый тип сообщений Telegram снова пропадал бы бесследно.
+bot.on('message', ctx => {
+  log.warn('inbound message type has no handler, dropped', { fields: Object.keys(ctx.message) })
+})
 
 bot.catch(err => {
   log.error('grammy handler error (polling continues)', { error: String(err.error) })

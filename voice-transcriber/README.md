@@ -22,7 +22,7 @@
 | 422 | пустое тело, не аудио, неверный `language` |
 | 503 | модель ещё грузится, расшифровка уже идёт и очередь не освободилась за `VOICE_QUEUE_TIMEOUT_SEC`, или в очереди уже `MAX_QUEUED_REQUESTS` запросов; есть `Retry-After` |
 
-Расшифровка идёт по одной (`MAX_CONCURRENT_TRANSCRIPTIONS = 1`: на 4 vCPU вторая только
+Расшифровка идёт по одной (`PriorityGate`: на 4 vCPU вторая только
 растягивает обе). Декодирование -- PyAV (идёт вместе с faster-whisper), отдельный ffmpeg не
 нужен; ogg/opus Telegram разбирается напрямую. Свой декодер в `audio.py` вместо
 `faster_whisper.decode_audio`: тот не ограничивает длительность и несовместим с PyAV 19
@@ -92,7 +92,7 @@ PY
 | `VOICE_CPU_THREADS` | потоки CTranslate2 | `4` |
 | `VOICE_MAX_AUDIO_SEC` | предел длительности (413 выше) | `180` |
 | `VOICE_MAX_BODY_BYTES` | предел тела (413 выше); Bot API отдаёт до 20 МБ | `20971520` |
-| `VOICE_QUEUE_TIMEOUT_SEC` | сколько запрос ждёт очереди до 503 | `20` |
+| `VOICE_QUEUE_TIMEOUT_SEC` | сколько запрос ждёт очереди до 503; запросы с `priority=low` пропускают обычные вперёд | `90` |
 | `VOICE_TRANSCRIBER_HOST` / `VOICE_TRANSCRIBER_PORT` | адрес прослушивания | `127.0.0.1` / `8310` |
 
 ## Замеры
