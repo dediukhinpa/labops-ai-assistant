@@ -260,13 +260,11 @@ unit "brain-flush.sh: guard/dedup/fail-open — юнит-тест зелёный
 # Обращения к second_brain идут через рукопожатие MCP: одиночный tools/call
 # FastMCP отвергает, и записи в общий мозг молча не доходили (2026-09-01).
 unit "mcp-call.sh: рукопожатие MCP (initialize + session-id) — юнит-тест зелёный" "mcp-call.sh: юнит-тест провален (agent-template/scripts/mcp-call.test.sh)" bash agent-template/scripts/mcp-call.test.sh
-for hook_script in brain-flush.sh reflect-nudge.sh; do
-  if grep -q 'mcp_tools_call' "agent-template/scripts/$hook_script"; then
-    ok "$hook_script ходит в second_brain через рукопожатие"
-  else
-    bad "$hook_script шлёт одиночный POST — запись в общий мозг не дойдёт"
-  fi
-done
+if grep -q 'mcp_tools_call' agent-template/scripts/brain-flush.sh; then
+  ok "brain-flush.sh ходит в second_brain через рукопожатие"
+else
+  bad "brain-flush.sh шлёт одиночный POST — запись в общий мозг не дойдёт"
+fi
 
 echo "── 8a. Харнес роя (lib/harness.sh) ──"
 unit "harness.sh: харнес роя из swarm.env, умолчание claude, смена при агентах запрещена — юнит-тест зелёный" "harness.sh: юнит-тест провален (orchestration/lib/harness.test.sh)" bash orchestration/lib/harness.test.sh

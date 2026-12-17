@@ -239,6 +239,19 @@ class AgentEnvBearer:
         return self._token
 
 
+# Заявка на разбор памяти: её роняет reflect-nudge.sh, а снимает сам агент, закончив разбор.
+CONSOLIDATE_REQUEST = Path("core") / "active" / "consolidate.request"
+CONSOLIDATE_DELIVERED = Path("core") / "active" / ".consolidate-delivered"
+CONSOLIDATE_SOURCE = "memory_consolidate"
+# Отметку ставит плагин, умеющий тихие ходы (INBOX_SILENT_MARK в inbox.ts).
+CODEX_SILENT_MARK = ".silent-supported"
+CONSOLIDATE_LINE = (
+    "🧠 Memory consolidation (служебное). Выполни скилл memory-consolidate: разбери новые "
+    "записи core/active/episodic.md, обнови core/passive/.consolidated-at и удали "
+    "core/active/consolidate.request. Владельцу и в чат ничего не пиши."
+)
+
+
 class CodexInbox:
     """Доставка задач агенту на Codex: файл в папку-очередь, его подбирает плагин-драйвер.
 
@@ -266,12 +279,26 @@ class CodexInbox:
 
     def send_line(self, text: str) -> bool:
         """Положить задачу в папку-очередь драйвера."""
+        return self._put({"text": text, "source": "agent_router"})
+
+    def send_silent(self, text: str) -> bool:
+        """Положить служебный вход: его ход ничего не пишет в чат.
+
+        Returns:
+            False, если плагин агента старый и тихих ходов не умеет.
+        """
+        if not (self._dir / CODEX_SILENT_MARK).is_file():
+            return False
+        return self._put({"text": text, "source": CONSOLIDATE_SOURCE, "silent": True})
+
+    def _put(self, item: dict[str, Any]) -> bool:
+        """Записать файл входа атомарно."""
         self._seq += 1
         name = f"{time.time_ns():020d}-{os.getpid()}-{self._seq}.json"
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
             tmp = self._dir / f".{name}"
-            tmp.write_text(json.dumps({"text": text, "source": "agent_router"}, ensure_ascii=False), encoding="utf-8")
+            tmp.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self._dir / name)
         except OSError:
             return False
@@ -342,6 +369,10 @@ class TmuxPane:
         if rc != 0 or not cursor.strip().isdigit():
             return False
         return int(cursor.strip()) <= self._input_col0
+
+    def send_silent(self, text: str) -> bool:
+        """Служебная строка. У Claude ход без вызова reply в чат и так не пишет."""
+        return self.send_line(text)
 
     def send_line(self, text: str) -> bool:
         """Напечатать строку в сессию и отправить её."""
@@ -612,6 +643,7 @@ class TaskPoller:
         gone_limit: int = DEFAULT_GONE_LIMIT,
         sleep: Callable[[float], None] = time.sleep,
         board: RouterClient | None = None,
+        workspace: Path | None = None,
     ) -> None:
         """Args:
             agent: Имя агента-получателя.
@@ -623,9 +655,12 @@ class TaskPoller:
             gone_limit: Сколько промахов подряд по сессии tmux до выхода.
             sleep: Функция паузы; вынесена ради быстрых тестов.
             board: Клиент доски задач; None -- работаем только по заметкам.
+            workspace: Рабочая папка агента; None -- заявки на разбор памяти не смотрим.
         """
         self._agent = agent
         self._board = board
+        self._workspace = workspace
+        self._nudge_failed = ""
         self._pane = pane
         self._client = client
         self._seen_path = seen_path
@@ -707,6 +742,41 @@ class TaskPoller:
         else:
             self._log(f"deliver failed for {key} (tmux) — will retry")
 
+    def poll_consolidation(self) -> bool:
+        """Передать агенту заявку на разбор памяти.
+
+        Одна заявка (по времени изменения файла) отдаётся один раз. Если разбор не
+        состоялся, файл останется, а следующая побудка обновит его время -- это и есть
+        повтор, не чаще кулдауна reflect-nudge.sh. Общая память для этого не нужна.
+
+        Returns:
+            True, если заявка передана и сессия теперь занята ею.
+        """
+        if self._workspace is None:
+            return False
+        delivered = self._workspace / CONSOLIDATE_DELIVERED
+        try:
+            version = str((self._workspace / CONSOLIDATE_REQUEST).stat().st_mtime_ns)
+        except OSError:
+            return False
+        try:
+            if delivered.read_text(encoding="utf-8").strip() == version:
+                return False
+        except OSError:
+            pass
+        if not self._pane.send_silent(CONSOLIDATE_LINE):
+            # Раз на заявку, иначе строка шла бы в журнал каждые пять секунд.
+            if self._nudge_failed != version:
+                self._nudge_failed = version
+                self._log("разбор памяти не передан: сессия не приняла или плагин старый")
+            return False
+        try:
+            delivered.write_text(version, encoding="utf-8")
+        except OSError as exc:
+            self._log(f"не удалось записать {delivered.name}: {exc}")
+        self._log("разбор памяти передан агенту")
+        return True
+
     def poll_board(self, seen: set[str]) -> None:
         """Забрать задачи с доски. Сбой доски не должен ломать путь заметок."""
         if self._board is None:
@@ -738,6 +808,8 @@ class TaskPoller:
         # Проверка простоя -- первой: доставить в занятую сессию всё равно
         # нельзя, а опрос дороже проверки на порядок.
         if not self._pane.clean_idle():
+            return
+        if self.poll_consolidation():
             return
         seen = self._seen()
         self.poll_board(seen)
@@ -834,7 +906,15 @@ def build_poller() -> TaskPoller:
     tmux_pane = TmuxPane(f"labops-{agent}", input_col0)
     pane: TmuxPane | CodexInbox = CodexInbox(workspace, tmux_pane) if codex else tmux_pane
     return TaskPoller(
-        agent, pane, client, seen_path, log, interval, gone_limit, board=board
+        agent,
+        pane,
+        client,
+        seen_path,
+        log,
+        interval,
+        gone_limit,
+        board=board,
+        workspace=workspace,
     )
 
 
