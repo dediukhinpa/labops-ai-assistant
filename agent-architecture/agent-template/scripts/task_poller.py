@@ -68,6 +68,11 @@ SUPERSEDE_RE = re.compile(r"supersedes\s*\[\[([^\]]+)\]\]", re.IGNORECASE)
 HTTP_TIMEOUT_SEC = 10.0
 # Пауза после сбоя сети: не долбить сервер, который перезапускается.
 BACKOFF_SEC = 2.0
+# Общая память отвергла ключ агента. Сам он не починится (ключ выдаёт оператор),
+# а опрос каждые пять секунд давал ~35 тысяч трассировок в сутки в журналах
+# memory_router и task_mcp: журнал упирался в лимит и терял полезную историю.
+AUTH_BACKOFF_SEC = 600.0
+AUTH_REJECTED_MARKERS = ("bearer token", "unauthorized", "missing authorization")
 
 # Доска задач (task_mcp :5003) -- канал с НАСТОЯЩИМ состоянием: закрытие меняет
 # статус задачи, а не пишет ещё одну неизменяемую заметку. Поэтому очередь
@@ -387,6 +392,30 @@ class SessionLost(Exception):
     """MCP-сессия больше не действительна -- нужно рукопожатие заново."""
 
 
+class AuthRejected(Exception):
+    """Общая память не принимает ключ агента: повтор через несколько секунд не поможет."""
+
+
+def check_auth(status: int, resp: dict[str, Any]) -> None:
+    """Бросить AuthRejected, если сервер отказал из-за ключа.
+
+    FastMCP отдаёт отказ инструмента не кодом HTTP, а результатом с isError и
+    текстом исключения, поэтому смотрим и туда.
+    """
+    if status in (401, 403):
+        raise AuthRejected(f"HTTP {status}")
+    result = resp.get("result")
+    texts: list[str] = []
+    if isinstance(result, dict) and result.get("isError"):
+        texts = [str(c.get("text", "")) for c in result.get("content") or [] if isinstance(c, dict)]
+    error = resp.get("error")
+    if isinstance(error, dict):
+        texts.append(str(error.get("message", "")))
+    blob = " ".join(texts).lower()
+    if any(marker in blob for marker in AUTH_REJECTED_MARKERS):
+        raise AuthRejected(blob[:120])
+
+
 class RouterClient:
     """Одно HTTP-соединение и одна MCP-сессия на весь срок жизни процесса.
 
@@ -500,7 +529,9 @@ class RouterClient:
         )
         if status == 404:
             raise SessionLost(f"сервер не знает сессию: HTTP {status}")
-        return self._decode(body)
+        resp = self._decode(body)
+        check_auth(status, resp)
+        return resp
 
     def ensure_session(self) -> None:
         """Поднять MCP-сессию, если её ещё нет."""
@@ -519,6 +550,7 @@ class RouterClient:
         status, body, sid = self._request(
             "POST", json.dumps(init).encode("utf-8"), self._headers()
         )
+        check_auth(status, {})
         if status >= 400 or not sid:
             raise SessionLost(f"рукопожатие не удалось: HTTP {status}")
         self._session_id = sid
@@ -644,6 +676,7 @@ class TaskPoller:
         sleep: Callable[[float], None] = time.sleep,
         board: RouterClient | None = None,
         workspace: Path | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Args:
             agent: Имя агента-получателя.
@@ -656,11 +689,15 @@ class TaskPoller:
             sleep: Функция паузы; вынесена ради быстрых тестов.
             board: Клиент доски задач; None -- работаем только по заметкам.
             workspace: Рабочая папка агента; None -- заявки на разбор памяти не смотрим.
+            clock: Монотонные часы; вынесены ради тестов паузы после отказа в ключе.
         """
         self._agent = agent
         self._board = board
         self._workspace = workspace
         self._nudge_failed = ""
+        self._clock = clock
+        # Пока ключ отвергнут: момент следующей попытки опроса общей памяти.
+        self._auth_retry_at: float | None = None
         self._pane = pane
         self._client = client
         self._seen_path = seen_path
@@ -811,6 +848,24 @@ class TaskPoller:
             return
         if self.poll_consolidation():
             return
+        if self._auth_retry_at is not None and self._clock() < self._auth_retry_at:
+            return
+        try:
+            self._poll_brain()
+        except AuthRejected as exc:
+            if self._auth_retry_at is None:
+                self._log(
+                    f"общая память не принимает ключ агента ({exc}) -- задачи не приходят;"
+                    f" проверяю раз в {AUTH_BACKOFF_SEC / 60:g} мин, ключ выдаёт оператор"
+                )
+            self._auth_retry_at = self._clock() + AUTH_BACKOFF_SEC
+            return
+        if self._auth_retry_at is not None:
+            self._log("ключ агента принят -- опрос задач как обычно")
+            self._auth_retry_at = None
+
+    def _poll_brain(self) -> None:
+        """Опросить доску и заметки задач. AuthRejected уходит наверх."""
         seen = self._seen()
         self.poll_board(seen)
         try:
