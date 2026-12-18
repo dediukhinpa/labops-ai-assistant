@@ -21,6 +21,9 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from task_poller import (  # noqa: E402
+    AUTH_BACKOFF_SEC,
+    AuthRejected,
+    check_auth,
     CODEX_SILENT_MARK,
     CONSOLIDATE_LINE,
     CONSOLIDATE_REQUEST,
@@ -651,6 +654,69 @@ class ConsolidationTest(unittest.TestCase):
         self.assertTrue(inbox.send_silent("разбор"))
         item = json.loads(next(inbox_dir.glob("[0-9]*.json")).read_text(encoding="utf-8"))
         self.assertIs(item["silent"], True)
+
+
+class AuthBackoffTest(unittest.TestCase):
+    """Отвергнутый ключ: не долбить общую память каждые пять секунд."""
+
+    class _Client(_FakeClient):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.calls = 0
+            self.reject = True
+
+        def recent_items(self) -> list[dict[str, Any]]:
+            self.calls += 1
+            if self.reject:
+                raise AuthRejected("invalid or unknown bearer token")
+            return []
+
+    def test_rejected_key_pauses_polling_and_logs_once(self) -> None:
+        now = [0.0]
+        logs: list[str] = []
+        client = self._Client()
+        poller = TaskPoller(
+            "nova", _FakePane(), client, Path(tempfile.mkdtemp()) / "seen",  # type: ignore[arg-type]
+            logs.append, clock=lambda: now[0],
+        )
+        for _ in range(50):
+            poller.poll_once()
+            now[0] += 5
+        self.assertEqual(client.calls, 1)
+        self.assertEqual(len(logs), 1)
+        now[0] = AUTH_BACKOFF_SEC + 1
+        poller.poll_once()
+        self.assertEqual(client.calls, 2)
+        client.reject = False
+        now[0] += AUTH_BACKOFF_SEC + 1
+        poller.poll_once()
+        poller.poll_once()
+        self.assertEqual(client.calls, 4)
+        self.assertIn("принят", logs[-1])
+
+    def test_consolidation_still_delivered_while_key_rejected(self) -> None:
+        ws = Path(tempfile.mkdtemp())
+        (ws / "core" / "active").mkdir(parents=True)
+        client = self._Client()
+        pane = _FakePane()
+        now = [0.0]
+        poller = TaskPoller("nova", pane, client, ws / "seen", lambda _m: None,  # type: ignore[arg-type]
+                            workspace=ws, clock=lambda: now[0])
+        poller.poll_once()
+        (ws / CONSOLIDATE_REQUEST).write_text("x", encoding="utf-8")
+        now[0] += 5
+        poller.poll_once()
+        self.assertEqual(pane.sent, [CONSOLIDATE_LINE])
+
+    def test_check_auth_recognises_fastmcp_tool_error(self) -> None:
+        bad = {"result": {"isError": True, "content": [{"type": "text",
+               "text": "Error executing tool recent: Invalid or unknown bearer token"}]}}
+        with self.assertRaises(AuthRejected):
+            check_auth(200, bad)
+        with self.assertRaises(AuthRejected):
+            check_auth(401, {})
+        check_auth(200, {"result": {"isError": True, "content": [{"text": "scope not found"}]}})
+        check_auth(200, {"result": {"content": []}})
 
 
 class CodexDeliveryTest(unittest.TestCase):
