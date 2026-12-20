@@ -35,6 +35,7 @@ ACTIONS = ("accept", "decline")
 DECLINE = {"action": "decline", "content": None}
 # Как часто проверять, жив ли родитель (оболочка хука или сам claude).
 PARENT_POLL_S = 1.0
+PARENT_PID_ENV = "ELICITATION_HOOK_PARENT_PID"
 
 
 def message_text(content: object) -> str:
@@ -143,12 +144,29 @@ def render(decision: dict[str, object]) -> str:
     return json.dumps({"hookSpecificOutput": out}, ensure_ascii=False)
 
 
+def process_alive(pid: int) -> bool:
+    """Жив ли процесс (чужой пользователь - тоже жив)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def exit_with_parent() -> None:
-    """Выходит, как только родитель умер: хук не должен жить дольше своего хода."""
+    """Выходит, как только умер родитель или тот, кто запустил обёртку (PARENT_PID_ENV).
+
+    Хук не должен жить дольше своего хода: иначе вопрос остаётся открытым и забирает
+    сообщения человека.
+    """
     parent = os.getppid()
+    raw = os.environ.get(PARENT_PID_ENV, "")
+    launcher = int(raw) if raw.isdigit() and int(raw) > 1 else None
     while True:
         time.sleep(PARENT_POLL_S)
-        if os.getppid() != parent:
+        if os.getppid() != parent or (launcher is not None and not process_alive(launcher)):
             os._exit(0)
 
 

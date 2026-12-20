@@ -23,6 +23,7 @@ LOG="$WS/logs/hooks.log"
 { : >>"$LOG"; } 2>/dev/null || LOG=/dev/null
 # exec: родитель python -- сама обёртка. Когда хук убит (прерванный ход, перезапуск сессии),
 # python видит смену родителя и выходит, а не держит вопрос открытым до предела (310 с).
-OUT="$(exec python3 "$HOOK" 2>>"$LOG")" || OUT=""
+# Обёртку запускает промежуточный sh: убит может быть только он, поэтому его pid передаётся тоже.
+OUT="$(ELICITATION_HOOK_PARENT_PID="$PPID" exec python3 "$HOOK" 2>>"$LOG")" || OUT=""
 printf '%s\n' "${OUT:-$DECLINE}"
 exit 0

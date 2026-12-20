@@ -485,6 +485,26 @@ describe('замечания ревью: порядок ответа, секре
     expect(performance.now() - started).toBeLessThan(1_000)
   })
 
+  test('П2–П4: длинная ссылка отклоняется быстро, секреты видны в каждой части, длинный адрес обезврежен', async () => {
+    const { relay, sent } = setup()
+    const started = performance.now()
+    const res = await relay.request(
+      { server: 's', mode: 'url', message: '', url: `https://a.test/${'a'.repeat(64_000)}` },
+      CHAT,
+    )
+    expect(res.action).toBe('decline')
+    expect(performance.now() - started).toBeLessThan(1_000)
+    expect(looksSecret('PIN on your card')).toBe(true)
+    expect(looksSecret('enter pin to continue')).toBe(true)
+    const props = { f: { type: 'string', title: 'a '.repeat(4_000), description: 'Введите пароль' } }
+    expect((await relay.request(fields(props), CHAT)).action).toBe('decline')
+    const p = relay.request(confirm({ message: 'a.b.c.d.e.f.g.h.i.j.evil.test/x' }), CHAT)
+    await tick()
+    expect(sent.at(-1)!.text).not.toContain('evil.test')
+    await relay.tryHandleText({ chatId: CHAT, fromUserId: OWNER, text: 'нет' })
+    await p
+  })
+
   test('Н6, Н7: вариант с точкой выбирается по названию, «Pin to board» не секрет', async () => {
     const { relay, say } = setup()
     const p = relay.request(

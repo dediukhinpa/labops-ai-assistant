@@ -43,6 +43,8 @@ const MAX_OPTIONS_SHOWN = 20
 const CLEAN_INPUT_FACTOR = 4
 /** Сколько знаков имени и описания поля просматривать в поисках секрета. */
 const MAX_SECRET_SCAN_CHARS = 4000
+/** Предел длины ссылки: вместе с текстом должна войти в одно сообщение, иначе её обрежет. */
+const MAX_URL_CHARS = 2048
 /** Предел длины одного сообщения Telegram. */
 const MAX_TELEGRAM_CHARS = 4096
 const MS_PER_SEC = 1000
@@ -116,7 +118,7 @@ const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f]/g
 // Адреса в тексте сервера: Telegram сделал бы их нажимаемыми, а проверена только ссылка url.
 // Адрес остаётся читаемым, но ненажимаемым («evil[.]test»): подтверждая действие, человек должен
 // видеть, куда оно направлено. Адреса почты не меняются.
-const ADDRESS_RE = /[a-z][a-z0-9+.-]{0,20}:\/\/\S+|(?<![@\p{L}\p{N}._%+-])(?:[\p{L}\p{N}-]{1,63}\.){1,8}\p{L}{2,63}(?![\p{L}\p{N}@])(?:[/:?#]\S*)?/giu
+const ADDRESS_RE = /[a-z][a-z0-9+.-]{0,20}:\/\/\S+|(?<![@\p{L}\p{N}._%+-])(?:[\p{L}\p{N}-]{1,63}\.){1,30}\p{L}{2,63}(?![\p{L}\p{N}@])(?:[/:?#]\S*)?/giu
 
 /** Сделать адрес ненажимаемым: «[:]//» и «[.]» вместо «://» и точек. */
 function defang(address: string): string {
@@ -157,7 +159,7 @@ function showDetails(details: unknown): string {
  * @returns Домен или `null`, если ссылка не годится.
  */
 export function safeLinkHost(url: string): string | null {
-  if (url === '' || url !== url.trim() || /[\s\u0000-\u001f\u007f]/.test(url)) return null
+  if (url === '' || url.length > MAX_URL_CHARS || url !== url.trim() || /[\s\u0000-\u001f\u007f]/.test(url)) return null
   try {
     const u = new URL(url)
     if (u.protocol !== 'https:' || u.username !== '' || u.password !== '' || u.hostname === '') {
@@ -174,7 +176,7 @@ export function safeLinkHost(url: string): string | null {
 const SECRET_WORDS = [
   'password', 'passwords', 'passcode', 'passwd', 'pass phrase', 'passphrase',
   'secret', 'secrets', 'token', 'tokens', 'api key', 'apikey', 'private key', 'secret key',
-  'access key', 'cvv', 'cvc', 'cvv2', 'cvc2', 'otp', 'totp', 'pin(?! (?:to|on|it|this|the|post|message|board)\\b)', 'pin code', 'card number',
+  'access key', 'cvv', 'cvc', 'cvv2', 'cvc2', 'otp', 'totp', 'pin(?! (?:it|this|post|message)\\b| to (?:the |a |my )?(?:board|top|profile|list)\\b)', 'pin code', 'card number',
   'credit card', 'sms code', 'verification code', 'confirmation code', 'one time code',
   'security code', 'authentication code', 'authorization code', 'auth code', 'access code',
   'recovery code', 'backup code', '2 ?fa', 'mfa code', 'seed phrase', 'credentials?',
@@ -287,7 +289,7 @@ export function parseFormSchema(message: string, schema: unknown): SchemaParse {
     const p = rec(props[name])
     const title = typeof p.title === 'string' ? p.title : ''
     const description = typeof p.description === 'string' ? p.description : ''
-    if (p.format === 'password' || looksSecret(`${name} ${title} ${description}`)) secret = true
+    if (p.format === 'password' || [name, title, description].some(looksSecret)) secret = true
     const type = p.type
     let kind: FieldKind
     let choices: Choice[] = []
@@ -555,7 +557,7 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
     const url = req.url ?? ''
     const host = safeLinkHost(url)
     if (host === null) {
-      p.settle(DECLINE, `Сервис «${server}» прислал небезопасную ссылку (нужна https без логина и пароля). Не открываю.`)
+      p.settle(DECLINE, `Сервис «${server}» прислал небезопасную ссылку (нужна https без логина и пароля, до ${MAX_URL_CHARS} знаков). Не открываю.`)
       return
     }
     // Отправка маскирует секреты (?token=…): человек получил бы нерабочую ссылку. Честнее отказать.

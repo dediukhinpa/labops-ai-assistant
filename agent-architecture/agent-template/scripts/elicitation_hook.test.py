@@ -173,14 +173,16 @@ class HookTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(out["hookSpecificOutput"]["content"], {"a": 1})
 
-    def start_wrapper(self, plugin: Plugin) -> subprocess.Popen[str]:
+    def start_wrapper(self, plugin: Plugin, via_sh: bool = False) -> subprocess.Popen[str]:
         ws = self.dir / "ws2"
         (ws / "scripts").mkdir(parents=True)
         (ws / "scripts" / "elicitation_hook.py").write_text(SCRIPT.read_text())
         (ws / "scripts" / "reply_guard.py").write_text((HERE / "reply_guard.py").read_text())
         env = dict(os.environ, AGENT_WORKSPACE=str(ws), TELEGRAM_WEBHOOK_PORT=str(plugin.port),
                    TELEGRAM_WEBHOOK_TOKEN=TOKEN)
-        proc = subprocess.Popen(["bash", str(WRAPPER)], stdin=subprocess.PIPE,
+        # «; :» не даёт sh заменить себя на bash: так между ними остаётся отдельный процесс.
+        cmd = ["sh", "-c", f'bash "{WRAPPER}"; :'] if via_sh else ["bash", str(WRAPPER)]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                                 env=env)
         assert proc.stdin is not None
@@ -201,6 +203,21 @@ class HookTests(unittest.TestCase):
         pid = plugin.requests[0][0]["client_pid"]
         self.assertIn(b"elicitation_hook.py", Path(f"/proc/{pid}/cmdline").read_bytes())
         proc.kill()
+        proc.wait(timeout=5)
+        deadline = time.time() + 6
+        while time.time() < deadline and Path(f"/proc/{pid}").exists():
+            time.sleep(0.1)
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    def test_killing_only_outer_shell_kills_python(self) -> None:
+        self.write([user(channel())])
+        plugin = Plugin({"action": "accept", "content": None}, delay=30)
+        self.addCleanup(plugin.close)
+        proc = self.start_wrapper(plugin, via_sh=True)
+        pid = plugin.requests[0][0]["client_pid"]
+        time.sleep(2)
+        self.assertTrue(Path(f"/proc/{pid}").exists(), "хук вышел при живом запустившем sh")
+        proc.terminate()
         proc.wait(timeout=5)
         deadline = time.time() + 6
         while time.time() < deadline and Path(f"/proc/{pid}").exists():
