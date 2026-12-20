@@ -165,7 +165,7 @@ function setup(
     laterHookTrust?: string
     /** Релей elicitation (effects.elicit); не задан — запросы отклоняются. */
     elicit?: DriverEffects['elicit']
-    /** Режим elicitation; не задан — on (умолчание драйвера). */
+    /** Режим elicitation; не задан — off (умолчание драйвера). */
     elicitationMode?: ElicitationMode
   } = {},
 ) {
@@ -264,10 +264,7 @@ describe('старт нити', () => {
     const methods = server.sent.map(m => m.method).filter(Boolean)
     expect(methods.slice(0, 3)).toEqual(['initialize', 'initialized', 'thread/start'])
     expect(rec.rebuilds).toBe(1)
-    expect(server.requests('thread/start')[0]!.params).toMatchObject({
-      approvalPolicy: ELICITATION_APPROVAL_POLICY,
-      sandbox: 'danger-full-access',
-    })
+    expect(server.requests('thread/start')[0]!.params).toMatchObject({ approvalPolicy: 'never', sandbox: 'danger-full-access' })
     expect(JSON.parse(readFileSync(stateFile, 'utf8')).threadId).toBe('thr-new')
     expect(rec.memory.some(m => m.hook === 'session-start')).toBe(true)
   })
@@ -1622,7 +1619,7 @@ function elicitSetup(extra: Parameters<typeof setup>[0] = {}) {
       calls.push({ req, chatId, signal, resolve })
       signal.addEventListener('abort', () => resolve({ action: 'decline', content: null }))
     })
-  return { calls, ...setup({ ...extra, elicit }) }
+  return { calls, ...setup({ elicitationMode: 'on', ...extra, elicit }) }
 }
 
 const formParams = (extra: Record<string, unknown> = {}) => ({
@@ -1664,6 +1661,16 @@ describe('режим elicitation: подключённые сервисы раб
         approvalPolicy: policy,
       })
     }
+  })
+
+  test('без настройки — прежняя политика never и для новой, и для продолженной нити', async () => {
+    const a = setup()
+    await a.driver.start()
+    expect(a.server.requests('initialize')[0]!.params!.capabilities).toBeNull()
+    expect(a.server.requests('thread/start')[0]!.params!.approvalPolicy).toBe('never')
+    const b = setup({ saved: 'thr-old' })
+    await b.driver.start()
+    expect(b.server.requests('thread/resume')[0]!.params!.approvalPolicy).toBe('never')
   })
 
   test('разрешение codex на вызов инструмента принимается всегда: без хода, в фоне, у субагента, в strict', async () => {

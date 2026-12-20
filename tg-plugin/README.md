@@ -220,12 +220,12 @@ When an MCP server (calendar, mail, cloud) needs the person mid-call, the plugin
 
 `TELEGRAM_ELICITATION_TIMEOUT_SEC` — how long to wait for the person (default 300).
 
-**Codex: `LABOPS_CODEX_ELICITATION` mode** (agent environment). With `approval_policy = never`, codex 0.171.0 itself accepts confirmations without fields and declines forms and links, and nothing reaches the plugin. So by default (`on`) threads run with the `granular` policy (`mcp_elicitations` only):
+**Codex: `LABOPS_CODEX_ELICITATION` mode** (agent environment). With `approval_policy = never`, codex 0.171.0 itself accepts confirmations without fields and declines forms and links, and nothing reaches the plugin. That stays the default (`off`): updating the plugin does not change the permission policy of running agents, and relaying requests to the person as described above is **disabled** on Codex. Only an explicit `on` or `strict` enables it; threads then run with the `granular` policy (`mcp_elicitations` only):
 - codex's own permission to call a tool (`codex_approval_kind: mcp_tool_call`) is always accepted without a question — shared memory and connected services behave as before;
 - confirmations, forms and links from the service itself reach the person during their turn;
 - in background and silent turns a confirmation without fields is accepted, as before, and forms and links are declined. `strict` declines background confirmations too.
 
-`off` restores `never`. The thread remembers the policy, and older plugin versions decline every request, so **before rolling the plugin back** start the agent once with `LABOPS_CODEX_ELICITATION=off`, otherwise every writing MCP call stops working in the old version.
+`off` restores `never` for the thread. The thread remembers the policy, and older plugin versions decline every request, so if the mode was `on` or `strict`, **before rolling the plugin back** start the agent once with `LABOPS_CODEX_ELICITATION=off`, otherwise every writing MCP call stops working in the old version.
 
 **Tool refresh (Codex).** A file in `state/codex-inbox/` may carry `chat_id`, `refresh_tools: true` and `ts` (ms). Before that input's turn the driver restarts `codex app-server` between turns and continues the **same thread** (`thread/resume`, never `thread/start`); it does not restart if the current app-server started after `ts`. Such an input is never steered into a running turn.
 

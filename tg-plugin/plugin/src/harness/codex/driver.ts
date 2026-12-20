@@ -231,11 +231,12 @@ export interface DeliveryHandle {
  * codex спрашивает и собственное разрешение на каждый вызов инструмента без readOnlyHint
  * (_meta.codex_approval_kind) — его драйвер принимает всегда, иначе встали бы запись в общую
  * память и действия подключённых сервисов.
- *  - on (умолчание): ссылки, формы и подтверждения сервиса показываются человеку в его ходе; в
+ *  - off (умолчание): политика never, запросы решает сам codex. Смена политики разрешений —
+ *    только явной настройкой: обновление плагина не должно менять её у работающих агентов;
+ *  - on: ссылки, формы и подтверждения сервиса показываются человеку в его ходе; в
  *    фоновом и тихом ходе подтверждение без полей принимается, как при never (задания по
  *    расписанию не ломаются), ссылки и формы отклоняются;
- *  - strict: то же, но в фоновом и тихом ходе отклоняется и подтверждение без полей;
- *  - off: политика never, запросы решает сам codex.
+ *  - strict: то же, но в фоновом и тихом ходе отклоняется и подтверждение без полей.
  * Политику нить запоминает. Плагин старой версии отклоняет все запросы, поэтому перед откатом на
  * него нужен запуск в режиме off: он возвращает нити never.
  */
@@ -342,7 +343,7 @@ export interface DriverEffects {
 }
 
 export interface CodexDriverDeps {
-  /** Режим запросов MCP elicitation; не задан — on. */
+  /** Режим запросов MCP elicitation; не задан — off. */
   elicitationMode?: ElicitationMode
   /** Запуск процесса app-server в заданном режиме pii-proxy. */
   connect: (mode: PiiMode) => LineTransport
@@ -1124,7 +1125,7 @@ export class CodexDriver {
   }
 
   private get elicitationMode(): ElicitationMode {
-    return this.deps.elicitationMode ?? 'on'
+    return this.deps.elicitationMode ?? 'off'
   }
 
   private approvalPolicy(): 'never' | typeof ELICITATION_APPROVAL_POLICY {

@@ -135,13 +135,13 @@ export function rotateBytesFromEnv(env: NodeJS.ProcessEnv): number | undefined {
   return nonNegIntFromEnv(env, CONTEXT_ROTATE_BYTES_ENV)
 }
 
-/** Переменная окружения: режим запросов MCP elicitation (on | strict | off). */
+/** Переменная окружения: режим запросов MCP elicitation (off | on | strict). */
 export const ELICITATION_MODE_ENV = 'LABOPS_CODEX_ELICITATION'
 
-/** Режим запросов MCP elicitation из окружения; пусто или неизвестное значение — on. */
+/** Режим запросов MCP elicitation из окружения; пусто или неизвестное значение — off. */
 export function elicitationModeFromEnv(env: NodeJS.ProcessEnv): ElicitationMode {
   const raw = env[ELICITATION_MODE_ENV]?.trim()
-  return raw === 'off' || raw === 'strict' ? raw : 'on'
+  return raw === 'on' || raw === 'strict' ? raw : 'off'
 }
 
 /** Рой работает на Codex. */
