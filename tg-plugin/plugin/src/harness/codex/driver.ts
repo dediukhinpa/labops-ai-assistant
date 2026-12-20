@@ -12,7 +12,8 @@
 // вызывает сам драйвер — у Claude их вызывает харнес.
 //
 // Подтверждения не ожидаются (approval_policy = never), но если придут — отклоняются и
-// пишутся в журнал. Вопрос пользователю (request_user_input) уходит обычным текстом в чат
+// пишутся в журнал. Запросы MCP elicitation при never app-server решает сам и сюда не передаёт
+// (см. ElicitationMode); человеку они показываются, только когда режим включён. Вопрос пользователю (request_user_input) уходит обычным текстом в чат
 // хода — без кнопок; ответ оператора (следующее сообщение в том же чате) драйвер возвращает
 // как результат синхронного вызова. Асинхронный вопрос (request_user_input_async) ход не
 // останавливает: драйвер шлёт его тем же обычным текстом, а ответ человека приходит обычным
@@ -223,6 +224,34 @@ export interface DeliveryHandle {
   release(): void
 }
 
+/**
+ * Что делать с запросами MCP elicitation. Проверено на codex 0.171.0: при approval_policy = never
+ * app-server сам принимает подтверждения без полей, сам отклоняет формы и ссылки и клиенту
+ * ничего не шлёт. Чтобы запросы доходили, нужна политика granular с mcp_elicitations; но с ней
+ * codex спрашивает и собственное разрешение на каждый вызов инструмента без readOnlyHint
+ * (_meta.codex_approval_kind) — его драйвер принимает всегда, иначе встали бы запись в общую
+ * память и действия подключённых сервисов.
+ *  - on (умолчание): ссылки, формы и подтверждения сервиса показываются человеку в его ходе; в
+ *    фоновом и тихом ходе подтверждение без полей принимается, как при never (задания по
+ *    расписанию не ломаются), ссылки и формы отклоняются;
+ *  - strict: то же, но в фоновом и тихом ходе отклоняется и подтверждение без полей;
+ *  - off: политика never, запросы решает сам codex.
+ * Политику нить запоминает. Плагин старой версии отклоняет все запросы, поэтому перед откатом на
+ * него нужен запуск в режиме off: он возвращает нити never.
+ */
+export type ElicitationMode = 'off' | 'on' | 'strict'
+
+/** Политика для режимов on и strict: всё, кроме elicitation, отклоняется без вопроса, как при never. */
+export const ELICITATION_APPROVAL_POLICY = {
+  granular: {
+    sandbox_approval: false,
+    rules: false,
+    skill_approval: false,
+    request_permissions: false,
+    mcp_elicitations: true,
+  },
+} as const
+
 /** Вопрос request_user_input от Codex. */
 export interface UserInputQuestion {
   id: string
@@ -313,6 +342,8 @@ export interface DriverEffects {
 }
 
 export interface CodexDriverDeps {
+  /** Режим запросов MCP elicitation; не задан — on. */
+  elicitationMode?: ElicitationMode
   /** Запуск процесса app-server в заданном режиме pii-proxy. */
   connect: (mode: PiiMode) => LineTransport
   /** Рабочая папка агента (cwd нити). */
@@ -380,6 +411,9 @@ const HUMAN_SOURCES: ReadonlySet<string> = new Set(['telegram', 'connect_service
 
 /** Ответ на отклонённый запрос elicitation. */
 const ELICITATION_DECLINED = { action: 'decline', content: null, _meta: null } as const
+const ELICITATION_ACCEPTED = { action: 'accept', content: {}, _meta: null } as const
+/** _meta.codex_approval_kind: codex спрашивает разрешение на вызов инструмента MCP. */
+const MCP_TOOL_APPROVAL = 'mcp_tool_call'
 
 interface ActiveTurn {
   /** Id хода; пусто, пока turn/start не ответил и turn/started не пришло. */
@@ -562,7 +596,7 @@ export class CodexDriver {
     if (saved.threadId !== '') {
       try {
         const res = record(
-          await conn.request('thread/resume', { threadId: saved.threadId, excludeTurns: true }, THREAD_START_TIMEOUT_MS),
+          await conn.request('thread/resume', this.resumeParams(saved.threadId), THREAD_START_TIMEOUT_MS),
         )
         this.adoptThread(record(res.thread))
         resumed = true
@@ -774,7 +808,9 @@ export class CodexDriver {
       if (!this.stopping) this.deps.log.error('codex app-server exited', { code })
       this.exit(code)
     })
-    await conn.request('initialize', { clientInfo: CLIENT_INFO, capabilities: null })
+    // granular — экспериментальное поле протокола; в режиме off оно не нужно.
+    const capabilities = this.elicitationMode === 'off' ? null : { experimentalApi: true, requestAttestation: false }
+    await conn.request('initialize', { clientInfo: CLIENT_INFO, capabilities })
     conn.notify('initialized')
     return conn
   }
@@ -845,8 +881,9 @@ export class CodexDriver {
     this.conn = undefined
     old?.close()
     const conn = await this.openConnection()
-    const params = { threadId: this.threadId, excludeTurns: true }
-    const res = record(await conn.request('thread/resume', params, THREAD_START_TIMEOUT_MS))
+    const res = record(
+      await conn.request('thread/resume', this.resumeParams(this.threadId), THREAD_START_TIMEOUT_MS),
+    )
     this.adoptThread(record(res.thread))
     await this.checkRequiredHook()
   }
@@ -1086,11 +1123,24 @@ export class CodexDriver {
     return this.deps.requiredHook === undefined || this.hookCheckedThread === this.threadId
   }
 
+  private get elicitationMode(): ElicitationMode {
+    return this.deps.elicitationMode ?? 'on'
+  }
+
+  private approvalPolicy(): 'never' | typeof ELICITATION_APPROVAL_POLICY {
+    return this.elicitationMode === 'off' ? 'never' : ELICITATION_APPROVAL_POLICY
+  }
+
+  /** Параметры thread/resume: политика передаётся всегда, потому что нить помнит прежнюю. */
+  private resumeParams(threadId: string): Record<string, unknown> {
+    return { threadId, excludeTurns: true, approvalPolicy: this.approvalPolicy() }
+  }
+
   private async startNewThread(source: 'startup' | 'clear'): Promise<void> {
     const res = record(
       await this.conn!.request(
         'thread/start',
-        { cwd: this.deps.workspace, approvalPolicy: 'never', sandbox: 'danger-full-access' },
+        { cwd: this.deps.workspace, approvalPolicy: this.approvalPolicy(), sandbox: 'danger-full-access' },
         THREAD_START_TIMEOUT_MS,
       ),
     )
@@ -1605,6 +1655,10 @@ export class CodexDriver {
    * хода, в чужой нити, в тихом или фоновом ходе — decline без сообщения человеку.
    */
   private async onElicitation(p: Record<string, unknown>): Promise<unknown> {
+    const isForm = p.mode === 'form' || p.mode === 'openai/form' || p.mode === 'openaiForm'
+    const emptyForm = isForm && Object.keys(record(record(p.requestedSchema).properties)).length === 0
+    // Собственное разрешение codex на вызов инструмента: при never он его не спрашивал вовсе.
+    if (emptyForm && record(p._meta).codex_approval_kind === MCP_TOOL_APPROVAL) return ELICITATION_ACCEPTED
     const elicit = this.deps.effects.elicit
     const turn = this.active
     if (
@@ -1614,6 +1668,8 @@ export class CodexDriver {
       !turn.inputs.some(q => q.human) ||
       p.threadId !== this.threadId
     ) {
+      // Спросить некого. Подтверждение без полей codex принимал сам — так и остаётся.
+      if (emptyForm && this.elicitationMode !== 'strict') return ELICITATION_ACCEPTED
       this.deps.log.info('codex elicitation declined without asking', {
         server: String(p.serverName ?? ''),
         mode: String(p.mode ?? ''),

@@ -11,12 +11,14 @@ import { createLogger } from '../../src/log.js'
 import {
   asyncQuestionsOf,
   CodexDriver,
+  ELICITATION_APPROVAL_POLICY,
   isUsageLimitError,
   rotationDue,
   usageLimitNotice,
   usageLimitRetryDelayMs,
   type DeliveryHandle,
   type DriverEffects,
+  type ElicitationMode,
   type MemoryHook,
   type PiiMode,
 } from '../../src/harness/codex/driver.js'
@@ -163,6 +165,8 @@ function setup(
     laterHookTrust?: string
     /** Релей elicitation (effects.elicit); не задан — запросы отклоняются. */
     elicit?: DriverEffects['elicit']
+    /** Режим elicitation; не задан — on (умолчание драйвера). */
+    elicitationMode?: ElicitationMode
   } = {},
 ) {
   const dir = opts.dir ?? mkdtempSync(join(tmpdir(), 'codex-driver-'))
@@ -222,6 +226,7 @@ function setup(
     effects,
     log: silent,
     ...(opts.piiMode !== undefined ? { piiMode: opts.piiMode, piiModePollMs: 5 } : {}),
+    ...(opts.elicitationMode !== undefined ? { elicitationMode: opts.elicitationMode } : {}),
     ...(opts.identityHash !== undefined ? { identityHash: opts.identityHash } : {}),
     ...(opts.now !== undefined ? { now: opts.now } : {}),
     ...(opts.turnStallMs !== undefined ? { turnStallMs: opts.turnStallMs } : {}),
@@ -259,7 +264,10 @@ describe('старт нити', () => {
     const methods = server.sent.map(m => m.method).filter(Boolean)
     expect(methods.slice(0, 3)).toEqual(['initialize', 'initialized', 'thread/start'])
     expect(rec.rebuilds).toBe(1)
-    expect(server.requests('thread/start')[0]!.params).toMatchObject({ approvalPolicy: 'never' })
+    expect(server.requests('thread/start')[0]!.params).toMatchObject({
+      approvalPolicy: ELICITATION_APPROVAL_POLICY,
+      sandbox: 'danger-full-access',
+    })
     expect(JSON.parse(readFileSync(stateFile, 'utf8')).threadId).toBe('thr-new')
     expect(rec.memory.some(m => m.hook === 'session-start')).toBe(true)
   })
@@ -1629,6 +1637,75 @@ const formParams = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 })
 
+describe('режим elicitation: подключённые сервисы работают как раньше', () => {
+  const answerOf = (server: FakeServer, id: string) => server.sent.find(m => m.id === id)?.result
+  const event = (source: string) => ({ content: 'x', meta: { source, chat_id: '100000001' } })
+  const accepted = { action: 'accept', content: {}, _meta: null }
+  const declined = { action: 'decline', content: null, _meta: null }
+  const ask = async (server: FakeServer, id: string, extra: Record<string, unknown> = {}) => {
+    server.emit({ id, method: 'mcpServer/elicitation/request', params: formParams(extra) })
+    await tick()
+  }
+  const toolApproval = { _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'write' } }
+
+  test('политика: on и strict — granular, off — never; при продолжении нити передаётся всегда', async () => {
+    for (const mode of ['off', 'on', 'strict'] as const) {
+      const policy = mode === 'off' ? 'never' : ELICITATION_APPROVAL_POLICY
+      const a = setup({ elicitationMode: mode })
+      await a.driver.start()
+      expect(a.server.requests('thread/start')[0]!.params!.approvalPolicy).toEqual(policy)
+      const caps = a.server.requests('initialize')[0]!.params!.capabilities
+      expect(caps).toEqual(mode === 'off' ? null : { experimentalApi: true, requestAttestation: false })
+      const b = setup({ elicitationMode: mode, saved: 'thr-old' })
+      await b.driver.start()
+      expect(b.server.requests('thread/resume')[0]!.params).toEqual({
+        threadId: 'thr-old',
+        excludeTurns: true,
+        approvalPolicy: policy,
+      })
+    }
+  })
+
+  test('разрешение codex на вызов инструмента принимается всегда: без хода, в фоне, у субагента, в strict', async () => {
+    for (const mode of ['on', 'strict', 'off'] as const) {
+      const { driver, server, calls } = elicitSetup({ elicitationMode: mode })
+      await driver.start()
+      await ask(server, 'e0', toolApproval)
+      await driver.deliver(event('agent_router'))
+      await tick()
+      await ask(server, 'e1', toolApproval)
+      await ask(server, 'e2', { ...toolApproval, threadId: 'thr-sub' })
+      for (const id of ['e0', 'e1', 'e2']) expect(answerOf(server, id)).toEqual(accepted)
+      expect(calls).toHaveLength(0)
+    }
+    // Ход человека: тоже без вопроса, иначе каждая запись в память требовала бы «да».
+    const h = elicitSetup()
+    await h.driver.start()
+    await h.driver.deliver(event('telegram'))
+    await tick()
+    await ask(h.server, 'e1', toolApproval)
+    expect(answerOf(h.server, 'e1')).toEqual(accepted)
+    expect(h.calls).toHaveLength(0)
+  })
+
+  test('фоновый ход: подтверждение сервиса в on принимается, в strict — decline; форма и ссылка — decline', async () => {
+    const schema = { type: 'object', properties: { title: { type: 'string' } } }
+    for (const mode of ['on', 'strict'] as const) {
+      const { driver, server, calls } = elicitSetup({ elicitationMode: mode })
+      await driver.start()
+      await driver.deliver(event('agent_router'))
+      await tick()
+      await ask(server, 'e1')
+      await ask(server, 'e2', { requestedSchema: schema })
+      await ask(server, 'e3', { mode: 'url', url: 'https://example.com/a' })
+      expect(answerOf(server, 'e1')).toEqual(mode === 'on' ? accepted : declined)
+      expect(answerOf(server, 'e2')).toEqual(declined)
+      expect(answerOf(server, 'e3')).toEqual(declined)
+      expect(calls).toHaveLength(0)
+    }
+  })
+})
+
 describe('elicitation в драйвере', () => {
   test('форма: запрос уходит релею с чатом хода, ответ человека возвращается серверу; _meta null', async () => {
     const { driver, server, calls } = elicitSetup()
@@ -1684,24 +1761,28 @@ describe('elicitation в драйвере', () => {
     expect(rec.finals).toHaveLength(before)
   })
 
-  test('без effects.elicit, без хода, чужая нить, тихий и фоновый ход — decline без релея', async () => {
+  test('без effects.elicit, без хода, чужая нить, тихий и фоновый ход в strict — decline без релея', async () => {
     const declined = { action: 'decline', content: null, _meta: null }
     // Нет effects.elicit.
-    const a = setup()
+    const a = setup({ elicitationMode: 'strict' })
     await a.driver.start()
     await a.driver.deliver(msg('42', 'x', 1))
     await tick()
-    a.server.emit({ id: 'e', method: 'mcpServer/elicitation/request', params: formParams() })
+    a.server.emit({
+      id: 'e',
+      method: 'mcpServer/elicitation/request',
+      params: formParams({ requestedSchema: { type: 'object', properties: { t: { type: 'string' } } } }),
+    })
     await tick()
     expect(a.server.responseTo('e')!.result).toEqual(declined)
     // Нет активного хода.
-    const b = elicitSetup()
+    const b = elicitSetup({ elicitationMode: 'strict' })
     await b.driver.start()
     b.server.emit({ id: 'e', method: 'mcpServer/elicitation/request', params: formParams() })
     await tick()
     expect(b.server.responseTo('e')!.result).toEqual(declined)
     // Чужая нить.
-    const c = elicitSetup()
+    const c = elicitSetup({ elicitationMode: 'strict' })
     await c.driver.start()
     await c.driver.deliver(msg('42', 'x', 1))
     await tick()
@@ -1709,7 +1790,7 @@ describe('elicitation в драйвере', () => {
     await tick()
     expect(c.server.responseTo('e')!.result).toEqual(declined)
     // Тихий ход.
-    const d = elicitSetup()
+    const d = elicitSetup({ elicitationMode: 'strict' })
     await d.driver.start()
     await d.driver.deliver(msg('7', 'разбор', undefined, { source: 'memory_consolidate', silent: 'true' }))
     await tick()
@@ -1717,7 +1798,7 @@ describe('elicitation в драйвере', () => {
     await tick()
     expect(d.server.responseTo('e')!.result).toEqual(declined)
     // Фоновый ход (задача agent router): человека не будим.
-    const f = elicitSetup()
+    const f = elicitSetup({ elicitationMode: 'strict' })
     await f.driver.start()
     await f.driver.deliver(msg('7', 'ночная задача', undefined, { source: 'task_board' }))
     await tick()

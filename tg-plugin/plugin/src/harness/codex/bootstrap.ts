@@ -19,6 +19,7 @@ import {
   USAGE_LIMIT_BUFFER_ENV,
   USAGE_LIMIT_FALLBACK_ENV,
   USAGE_LIMIT_TZ_OFFSET_ENV,
+  type ElicitationMode,
   type PiiMode,
 } from './driver.js'
 import { CHANNEL_SERVER_NAME } from './events.js'
@@ -134,6 +135,15 @@ export function rotateBytesFromEnv(env: NodeJS.ProcessEnv): number | undefined {
   return nonNegIntFromEnv(env, CONTEXT_ROTATE_BYTES_ENV)
 }
 
+/** Переменная окружения: режим запросов MCP elicitation (on | strict | off). */
+export const ELICITATION_MODE_ENV = 'LABOPS_CODEX_ELICITATION'
+
+/** Режим запросов MCP elicitation из окружения; пусто или неизвестное значение — on. */
+export function elicitationModeFromEnv(env: NodeJS.ProcessEnv): ElicitationMode {
+  const raw = env[ELICITATION_MODE_ENV]?.trim()
+  return raw === 'off' || raw === 'strict' ? raw : 'on'
+}
+
 /** Рой работает на Codex. */
 export function codexHarnessEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[HARNESS_ENV] === 'codex'
@@ -241,6 +251,7 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
     queueFile: join(deps.stateRoot, 'codex-queue.json'),
     log: deps.log,
     identityHash: () => instructionsHash(deps.workspace, codexHome),
+    elicitationMode: elicitationModeFromEnv(env),
     ...(hookCommand !== ''
       ? {
           requiredHook: {
