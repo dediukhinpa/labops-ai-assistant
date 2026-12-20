@@ -39,6 +39,10 @@ const MAX_SERVER_CHARS = 80
 const MAX_LABEL_CHARS = 200
 const MAX_OPTION_CHARS = 80
 const MAX_OPTIONS_SHOWN = 20
+/** Во сколько раз больше предела брать текста сервера до чистки. */
+const CLEAN_INPUT_FACTOR = 4
+/** Сколько знаков имени и описания поля просматривать в поисках секрета. */
+const MAX_SECRET_SCAN_CHARS = 4000
 /** Предел длины одного сообщения Telegram. */
 const MAX_TELEGRAM_CHARS = 4096
 const MS_PER_SEC = 1000
@@ -112,7 +116,7 @@ const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f]/g
 // Адреса в тексте сервера: Telegram сделал бы их нажимаемыми, а проверена только ссылка url.
 // Адрес остаётся читаемым, но ненажимаемым («evil[.]test»): подтверждая действие, человек должен
 // видеть, куда оно направлено. Адреса почты не меняются.
-const ADDRESS_RE = /[a-z][a-z0-9+.-]*:\/\/\S+|(?<![@\p{L}\p{N}._%+-])(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}(?![\p{L}\p{N}@])(?:[/:?#]\S*)?/giu
+const ADDRESS_RE = /[a-z][a-z0-9+.-]{0,20}:\/\/\S+|(?<![@\p{L}\p{N}._%+-])(?:[\p{L}\p{N}-]{1,63}\.){1,8}\p{L}{2,63}(?![\p{L}\p{N}@])(?:[/:?#]\S*)?/giu
 
 /** Сделать адрес ненажимаемым: «[:]//» и «[.]» вместо «://» и точек. */
 function defang(address: string): string {
@@ -121,7 +125,9 @@ function defang(address: string): string {
 
 /** Текст от сервера: без управляющих знаков, переносов строк и нажимаемых адресов, с пределом длины. */
 function clean(text: unknown, max: number): string {
-  const s = typeof text === 'string' ? text : ''
+  // Обрезка до чистки: выражения не должны проходить длинный чужой текст целиком, плагин
+  // однопоточный. Запас — на переносы и пробелы, которые чистка уберёт.
+  const s = typeof text === 'string' ? text.slice(0, max * CLEAN_INPUT_FACTOR) : ''
   const stripped = s
     .replace(CONTROL_RE, ' ')
     .replace(/[\n\r\u2028\u2029]+/g, ' ')
@@ -168,7 +174,7 @@ export function safeLinkHost(url: string): string | null {
 const SECRET_WORDS = [
   'password', 'passwords', 'passcode', 'passwd', 'pass phrase', 'passphrase',
   'secret', 'secrets', 'token', 'tokens', 'api key', 'apikey', 'private key', 'secret key',
-  'access key', 'cvv', 'cvc', 'cvv2', 'cvc2', 'otp', 'totp', 'pin', 'pin code', 'card number',
+  'access key', 'cvv', 'cvc', 'cvv2', 'cvc2', 'otp', 'totp', 'pin(?! (?:to|on|it|this|the|post|message|board)\\b)', 'pin code', 'card number',
   'credit card', 'sms code', 'verification code', 'confirmation code', 'one time code',
   'security code', 'authentication code', 'authorization code', 'auth code', 'access code',
   'recovery code', 'backup code', '2 ?fa', 'mfa code', 'seed phrase', 'credentials?',
@@ -187,6 +193,7 @@ const SECRET_RE = new RegExp(
 /** Имя поля и текст формы приводятся к словам: snake_case, camelCase и дефис → пробелы. */
 function normalizeForSecretScan(text: string): string {
   return text
+    .slice(0, MAX_SECRET_SCAN_CHARS)
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/[_.-]+/g, ' ')
     .toLowerCase()
@@ -357,7 +364,9 @@ function matchChoice(text: string, choices: readonly Choice[]): Choice | undefin
     const byIndex = choices[Number(t) - 1]
     if (byIndex !== undefined) return byIndex
   }
-  return choices.find(c => c.value.toLowerCase() === t || c.title.toLowerCase() === t)
+  // Название показано ненажимаемым («monday[.]com»), а человек напишет обычное.
+  const plain = (s: string): string => s.toLowerCase().replaceAll('[.]', '.').replaceAll('[:]', ':')
+  return choices.find(c => c.value.toLowerCase() === t || plain(c.title) === plain(t))
 }
 
 type ParsedValue = { ok: true; value: unknown } | { ok: false; hint: string }
@@ -467,12 +476,13 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
   // Уже показанные ссылки: ключ → до какого времени помнить (защита от цикла).
   const shownLinks = new Map<string, number>()
 
-  const say = async (chatId: string, text: string): Promise<boolean> => {
+  /** Отправить текст; результат — дата сообщения по Telegram (если известна) или false. */
+  const say = async (chatId: string, text: string): Promise<{ dateSec: number | undefined } | false> => {
     try {
       // Без parse_mode и без reply_markup: текст недоверенный, кнопок нет.
       const safe = text.length <= MAX_TELEGRAM_CHARS ? text : `${text.slice(0, MAX_TELEGRAM_CHARS - 1)}…`
-      await deps.telegramApi.sendMessage(chatId, safe, {})
-      return true
+      const sent = await deps.telegramApi.sendMessage(chatId, safe, {})
+      return { dateSec: sent.date }
     } catch (err) {
       log.warn('elicitation: send failed', {
         chat_id: chatId,
@@ -488,10 +498,11 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
    */
   const ask = async (session: Session, text: string): Promise<boolean> => {
     session.openedAtSec = undefined
-    const sentAtSec = Math.floor(now() / MS_PER_SEC)
-    if (!(await say(session.rec.chatId, text))) return false
+    const sent = await say(session.rec.chatId, text)
+    if (sent === false) return false
     session.rec.asked = true
-    session.openedAtSec = sentAtSec
+    // Обе даты — часы Telegram: часы хоста могут спешить. Даты нет — сравнивать не с чем.
+    session.openedAtSec = sent.dateSec ?? 0
     return true
   }
 

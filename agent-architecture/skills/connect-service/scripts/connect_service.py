@@ -488,6 +488,11 @@ class CodexBackend:
         return [a for a in apps if isinstance(a, dict)] if isinstance(apps, list) else []
 
     @staticmethod
+    def _all_ids(apps: list[dict[str, Any]]) -> list[str]:
+        """Все id приложений плагина."""
+        return [str(app["id"]) for app in apps if app.get("id")]
+
+    @staticmethod
     def _required(apps: list[dict[str, Any]]) -> list[tuple[str, str]]:
         """Приложения плагина с годной ссылкой подключения: (id, ссылка)."""
         result = []
@@ -504,8 +509,11 @@ class CodexBackend:
         которое дана ссылка (``wait_app``).
         """
         with self._factory() as client:
-            required = self._required(self._read_apps(client, service))
+            apps = self._read_apps(client, service)
+            required = self._required(apps)
             if not required:
+                if installed_ok(self._all_ids(apps), self._installed(client)):
+                    return LinkResult("connected")
                 return LinkResult("unavailable", note="У сервиса нет ссылки для подключения.")
             service.ref["app_ids"] = [app_id for app_id, _ in required]
             live = self._installed(client)
@@ -520,7 +528,9 @@ class CodexBackend:
         with self._factory() as client:
             ids = [str(i) for i in service.ref.get("app_ids") or []]
             if not ids:
-                ids = [app_id for app_id, _ in self._required(self._read_apps(client, service))]
+                apps = self._read_apps(client, service)
+                # Ни у одного приложения нет ссылки: требовать нечего, смотрим все.
+                ids = [app_id for app_id, _ in self._required(apps)] or self._all_ids(apps)
                 service.ref["app_ids"] = ids
             if service.ref.get("wait_app"):
                 ids = [str(service.ref["wait_app"])]
@@ -1262,6 +1272,11 @@ def cmd_link(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
     watching = False
     started = time.time()
     if not args.no_watch and paths is not None:
+        # Сторож мог закончить, пока мы получали ссылку: без нового итог не придёт.
+        running = running and watcher_running(paths.lock)
+        if running and read_state(paths.state).get("closed"):
+            wait_for_finish(paths.lock)
+            running = False
         with state_guard(paths):
             old = read_state(paths.state) if running else {}
             chats = [str(c) for c in old.get("chats") or []]

@@ -22,7 +22,7 @@ const OWNER = 100000001
 const STRANGER = 555
 const tick = (): Promise<void> => new Promise(r => setTimeout(r, 5))
 
-function setup(opts: { timeoutMs?: number; failSend?: boolean; sendDelayMs?: number; failAfter?: number } = {}) {
+function setup(opts: { timeoutMs?: number; failSend?: boolean; sendDelayMs?: number; failAfter?: number; dateSec?: number } = {}) {
   const sent: Array<{ chatId: string; text: string; opts: SendMessageOpts }> = []
   const relay = createElicitationRelay({
     telegramApi: {
@@ -32,7 +32,7 @@ function setup(opts: { timeoutMs?: number; failSend?: boolean; sendDelayMs?: num
         }
         if (opts.sendDelayMs !== undefined) await new Promise(r => setTimeout(r, opts.sendDelayMs))
         sent.push({ chatId, text, opts: o })
-        return { message_id: sent.length }
+        return { message_id: sent.length, ...(opts.dateSec !== undefined ? { date: opts.dateSec } : {}) }
       },
     },
     log: silent,
@@ -391,7 +391,6 @@ describe('недоверенные тексты и настройка', () => {
 })
 
 describe('замечания ревью: порядок ответа, секреты, чужой текст, отмена', () => {
-  const nowSec = (): number => Math.floor(Date.now() / 1000)
 
   test('4: «да» во время отправки вопроса не считается ответом (идёт агенту)', async () => {
     const { relay, say } = setup({ sendDelayMs: 60 })
@@ -404,10 +403,11 @@ describe('замечания ревью: порядок ответа, секре
   })
 
   test('4: сообщение с датой раньше вопроса пропускается, в ту же секунду — принимается', async () => {
-    const { relay } = setup()
+    // Сравниваются две даты Telegram: часы хоста (здесь отстают на час) не влияют.
+    const t = Math.floor(Date.now() / 1000) + 3600
+    const { relay } = setup({ dateSec: t })
     const p = relay.request(confirm(), CHAT)
     await tick()
-    const t = nowSec()
     const ask = (dateSec: number) => relay.tryHandleText({ chatId: CHAT, fromUserId: OWNER, text: 'да', dateSec })
     expect(await ask(t - 5)).toBe(false)
     expect(await ask(t)).toBe(true)
@@ -462,6 +462,43 @@ describe('замечания ревью: порядок ответа, секре
     expect(line).toContain('https[:]//evil[.]test/login')
     expect(text).toContain('https://good.test/a')
   })
+  test('Н1: длинный текст сервиса не останавливает плагин', async () => {
+    const { relay, say } = setup()
+    const long = 'a'.repeat(60_000)
+    const started = performance.now()
+    const p = relay.request(
+      {
+        server: long,
+        mode: 'form',
+        message: long,
+        schema: { type: 'object', properties: { title: { type: 'string', title: long, description: `${long}.` } } },
+      },
+      CHAT,
+    )
+    await tick()
+    const q = relay.request(confirm({ message: 'a-'.repeat(30_000), details: { x: 'a.'.repeat(30_000) } }), CHAT)
+    await say('отмена')
+    await p
+    await tick()
+    await say('нет')
+    await q
+    expect(performance.now() - started).toBeLessThan(1_000)
+  })
+
+  test('Н6, Н7: вариант с точкой выбирается по названию, «Pin to board» не секрет', async () => {
+    const { relay, say } = setup()
+    const p = relay.request(
+      fields({ site: { type: 'string', oneOf: [{ const: 'm1', title: 'monday.com' }, { const: 'm2', title: 'x' }] } }, ['site']),
+      CHAT,
+    )
+    await tick()
+    await say('monday.com')
+    expect(await p).toEqual({ action: 'accept', content: { site: 'm1' } })
+    expect(looksSecret('Pin to board')).toBe(false)
+    expect(looksSecret('pin')).toBe(true)
+    expect(looksSecret('Enter your PIN')).toBe(true)
+  })
+
   test('7: в подтверждении видно, кому уходит письмо: адрес почты не меняется', async () => {
     const { relay, sent } = setup()
     const p = relay.request(

@@ -13,12 +13,16 @@ if [ ! -f "$HOOK" ]; then
     echo "$DECLINE"
     exit 0
 fi
-mkdir -p "$WS/logs"
+mkdir -p "$WS/logs" 2>/dev/null || true
 if ! command -v python3 >/dev/null 2>&1; then
     echo "$DECLINE"
     exit 0
 fi
-# exec: python занимает место оболочки, поэтому сигнал, убивающий хук (прерванный ход,
-# перезапуск сессии), убивает и python. Иначе он дожил бы до предела ответа (310 с) и
-# держал бы вопрос открытым. Любой сбой внутри python сам превращается в decline.
-exec python3 "$HOOK" 2>>"$WS/logs/hooks.log"
+# Журнал недоступен -- не повод оставить сессию без ответа.
+LOG="$WS/logs/hooks.log"
+{ : >>"$LOG"; } 2>/dev/null || LOG=/dev/null
+# exec: родитель python -- сама обёртка. Когда хук убит (прерванный ход, перезапуск сессии),
+# python видит смену родителя и выходит, а не держит вопрос открытым до предела (310 с).
+OUT="$(exec python3 "$HOOK" 2>>"$LOG")" || OUT=""
+printf '%s\n' "${OUT:-$DECLINE}"
+exit 0

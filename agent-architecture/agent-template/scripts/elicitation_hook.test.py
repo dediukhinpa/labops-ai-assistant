@@ -197,13 +197,24 @@ class HookTests(unittest.TestCase):
         plugin = Plugin({"action": "accept", "content": None}, delay=30)
         self.addCleanup(plugin.close)
         proc = self.start_wrapper(plugin)
-        # Оболочка заменена python (exec), и pid в запросе - pid самого процесса хука.
-        self.assertEqual(plugin.requests[0][0]["client_pid"], proc.pid)
-        cmdline = Path(f"/proc/{proc.pid}/cmdline").read_bytes()
-        self.assertIn(b"elicitation_hook.py", cmdline)
+        # pid в запросе - pid python, дочернего процесса обёртки.
+        pid = plugin.requests[0][0]["client_pid"]
+        self.assertIn(b"elicitation_hook.py", Path(f"/proc/{pid}/cmdline").read_bytes())
         proc.kill()
         proc.wait(timeout=5)
-        self.assertFalse(Path(f"/proc/{proc.pid}").exists())
+        deadline = time.time() + 6
+        while time.time() < deadline and Path(f"/proc/{pid}").exists():
+            time.sleep(0.1)
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    def test_wrapper_declines_when_python_or_log_is_broken(self) -> None:
+        ws = self.dir / "ws3"
+        (ws / "scripts").mkdir(parents=True)
+        (ws / "logs").write_text("не папка")
+        (ws / "scripts" / "elicitation_hook.py").write_text("это не python(")
+        rc, out, _ = self.run_hook(self.payload(), None, wrapper=True,
+                                   env_extra={"AGENT_WORKSPACE": str(ws)})
+        self.assertEqual((rc, out), (0, DECLINE))
 
     def test_python_exits_when_parent_dies(self) -> None:
         self.write([user(channel())])

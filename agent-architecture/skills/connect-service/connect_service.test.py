@@ -247,6 +247,14 @@ class CodexTests(CodexEnv):
         self.assertIn("1 more", text)
         self.assertIn("link command", text)
 
+    def test_connected_app_without_install_url(self) -> None:
+        live = [{"id": "a1", "enabled": True, "callable": True}]
+        self.set_scenario({"search": [hit("Calendar")], "apps": [{"id": "a1"}], "installed": live})
+        backend = cs.CodexBackend()
+        service = backend.resolve("Calendar", None).service
+        self.assertTrue(backend.is_connected(service))
+        self.assertEqual(backend.start_link(service, None).status, "connected")
+
     def test_link_without_apps_unavailable_and_foreign_domain(self) -> None:
         self.assertEqual(self.link_for([], []).status, "unavailable")
         res = self.link_for([], [{"id": "a1", "installUrl": "https://chatgpt.com.evil.test/x"}])
@@ -738,6 +746,19 @@ class WatchRobustnessTests(SingleWatcherTests):
             spawn.assert_not_called()
         self.assertEqual((out["status"], out["url"], out["watching"]),
                          ("pending", INSTALL_URL, True))
+
+    def test_watcher_finished_while_link_was_fetched(self) -> None:
+        backend = mock.Mock(spec=cs.CodexBackend)
+        backend.name = "codex"
+        backend.resolve.return_value = cs.Resolution("found", SERVICE)
+        backend.start_link.return_value = cs.LinkResult("pending", INSTALL_URL)
+        backend.other_agents.return_value = []
+        args = argparse.Namespace(name="Calendar", url=None, chat_id="7", no_watch=False)
+        with mock.patch.object(cs, "spawn_watcher") as spawn, \
+                mock.patch.object(cs, "watcher_running", side_effect=[True, False]):
+            out = cs.cmd_link(args, backend)
+        spawn.assert_called_once()
+        self.assertTrue(out["watching"])
 
     def test_connected_reports_shared_login(self) -> None:
         backend = mock.Mock(spec=cs.CodexBackend)
