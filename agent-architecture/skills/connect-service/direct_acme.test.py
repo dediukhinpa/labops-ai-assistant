@@ -26,6 +26,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).with_name("scripts")))  # соседние модули (direct_page...)
 SCRIPT = Path(__file__).with_name("scripts") / "direct_acme.py"
 spec = importlib.util.spec_from_file_location("direct_acme", SCRIPT)
 da = importlib.util.module_from_spec(spec)
@@ -206,6 +207,15 @@ class FilesTest(unittest.TestCase):
         target.chmod(0o755)
         da.prepare_dir(target)
         self.assertEqual(self.mode(target), 0o700)
+
+    def test_prepare_dir_parents_are_0700_with_open_umask(self) -> None:
+        """Недостающие родители получают 0700, а не права по umask (С4)."""
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        target = self.dir / "shared" / "secrets" / "connect-direct" / "tls"
+        da.prepare_dir(target)
+        for part in (target, target.parent, target.parent.parent, target.parent.parent.parent):
+            self.assertEqual(self.mode(part), 0o700, str(part))
 
     def test_prepare_dir_refuses_symlink(self) -> None:
         real = self.dir / "real"
@@ -400,6 +410,49 @@ class ChallengeTest(unittest.TestCase):
         listener.settimeout(2)
         conn, _ = listener.accept()
         conn.close()
+
+    def test_challenge_server_limits_connections_per_address(self) -> None:
+        """Висящие соединения одного адреса не плодят потоки; другой адрес проходит (С3)."""
+        ident = {"type": "ip", "value": PUBLIC_IP}
+        cert = da.make_challenge_cert(self.key, ident, "t.k", self.dir)
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(128)
+        port = listener.getsockname()[1]
+        with da._ChallengeServer(listener, cert, self.key):
+            base = threading.active_count()
+            hanging = [socket.create_connection(("127.0.0.1", port), timeout=2)
+                       for _ in range(60)]
+            self.addCleanup(lambda: [s.close() for s in hanging])
+            time.sleep(1.0)
+            self.assertLessEqual(threading.active_count() - base, 4)  # MAX_PER_ADDRESS
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            ctx.set_alpn_protocols([da.ALPN_PROTOCOL])
+            with socket.create_connection(("127.0.0.1", port), timeout=5,
+                                          source_address=("127.0.0.2", 0)) as raw:
+                with ctx.wrap_socket(raw, server_hostname="x") as tls:
+                    self.assertEqual(tls.selected_alpn_protocol(), da.ALPN_PROTOCOL)
+
+    def test_challenge_server_total_limit(self) -> None:
+        """Всего не больше 16 рукопожатий, даже с многих адресов (С3)."""
+        ident = {"type": "ip", "value": PUBLIC_IP}
+        cert = da.make_challenge_cert(self.key, ident, "t.k", self.dir)
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(128)
+        port = listener.getsockname()[1]
+        with da._ChallengeServer(listener, cert, self.key):
+            base = threading.active_count()
+            hanging = [socket.create_connection(("127.0.0.1", port), timeout=2,
+                                                source_address=(f"127.0.1.{n // 4}", 0))
+                       for n in range(40)]  # десять адресов по четыре
+            self.addCleanup(lambda: [s.close() for s in hanging])
+            time.sleep(1.0)
+            self.assertLessEqual(threading.active_count() - base, 16)  # MAX_CONNECTIONS
 
 
 class FlowTest(unittest.TestCase):

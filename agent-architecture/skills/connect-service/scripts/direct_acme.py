@@ -42,6 +42,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from direct_page import MAX_CONNECTIONS, MAX_PER_ADDRESS, address_key
+from direct_store import ensure_dir
+
 log = logging.getLogger("direct_acme")
 
 # Боевой каталог Let's Encrypt — константа; staging и Pebble передаются параметром функции.
@@ -406,7 +409,8 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 def prepare_dir(tls_dir: Path) -> None:
     """Каталог 0700, наш и не симлинк; остатки прежних прерванных запусков убираются."""
-    tls_dir.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
+    # Недостающие родители тоже 0700 (mkdir(parents=True) дал бы им права по umask).
+    ensure_dir(tls_dir)
     info = tls_dir.lstat()
     if not tls_dir.is_dir() or tls_dir.is_symlink() or info.st_uid != os.geteuid():
         raise AcmeError("каталог сертификатов не наш или это ссылка")
@@ -621,6 +625,10 @@ class _ChallengeServer:
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.previous_timeout: float | None = None
+        # Открытые рукопожатия по адресам: те же пределы, что у страницы возврата.
+        self.lock = threading.Lock()
+        self.per_address: dict[str, int] = {}
+        self.total = 0
 
     def __enter__(self) -> "_ChallengeServer":
         self.previous_timeout = self.listener.gettimeout()
@@ -639,12 +647,22 @@ class _ChallengeServer:
                 ready, _w, _x = select.select([self.listener], [], [], CHALLENGE_TICK)
                 if not ready:
                     continue
-                conn, _addr = self.listener.accept()
+                conn, addr = self.listener.accept()
             except (OSError, ValueError):
                 continue
-            threading.Thread(target=self._handshake, args=(conn,), daemon=True).start()
+            key = address_key(str(addr[0])) if addr else ""
+            with self.lock:
+                if self.total >= MAX_CONNECTIONS or self.per_address.get(key, 0) >= MAX_PER_ADDRESS:
+                    key = ""  # сверх предела: закрываем сразу, потока не заводим
+                else:
+                    self.per_address[key] = self.per_address.get(key, 0) + 1
+                    self.total += 1
+            if not key:
+                conn.close()
+                continue
+            threading.Thread(target=self._handshake, args=(conn, key), daemon=True).start()
 
-    def _handshake(self, conn: socket.socket) -> None:
+    def _handshake(self, conn: socket.socket, key: str) -> None:
         try:
             conn.settimeout(CHALLENGE_HANDSHAKE_TIMEOUT)
             tls = self.ctx.wrap_socket(conn, server_side=True)
@@ -654,6 +672,10 @@ class _ChallengeServer:
                 conn.close()
             except OSError:
                 pass
+        finally:
+            with self.lock:
+                self.per_address[key] -= 1
+                self.total -= 1
 
 
 # ── Выпуск ───────────────────────────────────────────────────────────────────

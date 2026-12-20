@@ -16,6 +16,7 @@ SIGKILL его закрывает ядро (дескриптор был толь
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import signal
@@ -44,6 +45,10 @@ RECV_MAX_FDS = 1
 
 # Ограничения сервера (R4).
 MAX_CONNECTIONS = 16
+# Не больше стольких одновременных соединений с одного адреса (IPv4 целиком, IPv6 по /64):
+# поток пустых соединений одного адреса не вытесняет медленного человека с другого.
+MAX_PER_ADDRESS = 4
+IPV6_PREFIX_BITS = 64
 CONNECTION_TIMEOUT = 10.0
 MAX_REQUEST_LINE = 8 * 1024
 MAX_HEAD = 16 * 1024
@@ -56,6 +61,8 @@ SWEEP_TICK = 0.2
 # Сколько ждём обработчик, уже работающий с верным возвратом, когда срок вышел или порт
 # закрывается (обмен кода и tools/list укладываются в минуту).
 HANDLER_WAIT = 60.0
+# Сколько после итога дожидаемся уже принятых соединений (повтор той же ссылки).
+RESULT_GRACE = 3.0
 # Аварийный предел SIGALRM: код выхода процесса по его истечении.
 DEADLINE_EXIT_CODE = 124
 
@@ -162,6 +169,23 @@ def open_port(helper: str = HELPER_PATH,
         ours.close()
 
 
+def address_key(host: str) -> str:
+    """Ключ адреса для предела соединений: IPv4 как есть, IPv6 по сети /64.
+
+    IPv4-mapped (``::ffff:a.b.c.d``) приводится к обычному IPv4, чтобы двойной стек не
+    давал одному адресу двойной предел. Непонятный адрес считается ключом сам по себе.
+    """
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return host
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/{IPV6_PREFIX_BITS}", strict=False))
+    return str(ip)
+
+
 class _Server:
     """Состояние одного прогона serve_once: счётчики, реестр соединений, итог."""
 
@@ -179,23 +203,37 @@ class _Server:
         self.handler_idle.set()
         self.done = threading.Event()
         self.failure: BaseException | None = None
+        # Итог для повторов: состояние (state) верного возврата и страница, что ему дали.
+        self.final_state = ""
+        self.final_page: bytes | None = None
 
-    def register(self, sock: socket.socket) -> int | None:
-        """Заносит соединение в реестр; None — лимит исчерпан и вытеснить некого."""
+    def register(self, sock: socket.socket, addr: str = "") -> int | None:
+        """Заносит соединение в реестр; None — лимит исчерпан и вытеснить некого.
+
+        Сверх предела адреса новое соединение отвергается, принятые раньше не трогаются.
+        При полном реестре вытесняется самое старое из не занятых соединений того адреса,
+        у которого их больше всего.
+        """
         victim: socket.socket | None = None
         now = time.monotonic()
         with self.lock:
+            counts: dict[str, int] = {}
+            for conn in self.active.values():
+                counts[conn.addr] = counts.get(conn.addr, 0) + 1
+            if counts.get(addr, 0) >= MAX_PER_ADDRESS:
+                return None
             if len(self.active) >= MAX_CONNECTIONS:
-                # Вытесняем самое старое из не занятых обработчиком или отправкой ответа.
+                # Не занятые обработчиком или отправкой; первым идёт самый «толстый» адрес.
                 idle = [key for key, conn in self.active.items() if not conn.busy]
                 if not idle:
                     return None
-                oldest = min(idle, key=lambda key: self.active[key].started)
+                oldest = min(idle, key=lambda key: (-counts[self.active[key].addr],
+                                                    self.active[key].started))
                 if now - self.active[oldest].started <= EVICT_AGE:
                     return None
                 victim = self.active.pop(oldest).sock
             self.next_id += 1
-            self.active[self.next_id] = _Conn(sock, now)
+            self.active[self.next_id] = _Conn(sock, now, addr)
             conn_id = self.next_id
         if victim is not None:
             _kill(victim)
@@ -209,6 +247,12 @@ class _Server:
         with self.lock:
             if conn_id in self.active:
                 self.active[conn_id].sock = sock
+
+    def set_busy_locked(self, conn_id: int, busy: bool) -> None:
+        """set_busy для вызова под self.lock (замок не повторный)."""
+        conn = self.active.get(conn_id)
+        if conn is not None:
+            conn.busy = busy
 
     def set_busy(self, conn_id: int, busy: bool, *, sending: bool = False) -> None:
         """Отмечает соединение занятым (handler/отправка): sweep и вытеснение его не трогают.
@@ -239,11 +283,12 @@ class _Server:
 
 
 class _Conn:
-    """Запись реестра: сокет, начало, занятость обработчиком/отправкой."""
+    """Запись реестра: сокет, адрес, начало, занятость обработчиком/отправкой."""
 
-    def __init__(self, sock: socket.socket, started: float) -> None:
+    def __init__(self, sock: socket.socket, started: float, addr: str = "") -> None:
         self.sock = sock
         self.started = started
+        self.addr = addr
         self.busy = False
         self.sending_since: float | None = None
 
@@ -307,18 +352,35 @@ def _parse(head: bytes) -> tuple[str, dict[str, list[str]]] | None:
     return path, params
 
 
+def _state_of(params: dict[str, list[str]]) -> str:
+    """Значение state из параметров возврата (пусто, если его нет или он не один)."""
+    values = params.get("state", [])
+    return values[0] if len(values) == 1 else ""
+
+
 def _decide(srv: _Server, conn_id: int, params: dict[str, list[str]]) -> bytes | None:
     """Зовёт handler под замком. Возвращает страницу итога или None (обычный 404).
 
-    Пока handler работает, соединение помечено занятым: его не рвёт ни sweep, ни вытеснение.
-    После срока (srv.closed) и после завершения новых вызовов нет.
+    Пока handler работает (и пока соединение ждёт его итога), соединение помечено занятым:
+    его не рвёт ни sweep, ни вытеснение. После срока (srv.closed) новых вызовов handler нет.
+    Повтор с тем же state после итога (человек обновил страницу) получает ту же страницу,
+    второго обмена кода нет; повтор во время обмена ждёт его итога.
     """
-    with srv.handler_lock:
+    state = _state_of(params)
+    srv.set_busy(conn_id, True)
+    if not srv.handler_lock.acquire(timeout=HANDLER_WAIT):
+        srv.set_busy(conn_id, False)
+        return None
+    try:
         with srv.lock:
-            if srv.finished or srv.closed:
+            if srv.finished:
+                same = bool(state) and state == srv.final_state
+                srv.set_busy_locked(conn_id, False)
+                return srv.final_page if same else None
+            if srv.closed:
+                srv.set_busy_locked(conn_id, False)
                 return None
             srv.handler_idle.clear()
-        srv.set_busy(conn_id, True)
         try:
             try:
                 outcome = srv.handler(params)
@@ -327,15 +389,19 @@ def _decide(srv: _Server, conn_id: int, params: dict[str, list[str]]) -> bytes |
                 log.error("обработчик возврата упал: %s", type(exc).__name__)
                 srv.failure = exc
                 finish, success = True, False
+            page = (PAGE_OK if success else PAGE_FAIL) if finish else None
             with srv.lock:
                 if finish:
                     srv.finished = True
+                    srv.final_state = state
+                    srv.final_page = page
         finally:
             srv.handler_idle.set()
         if not finish:
             srv.set_busy(conn_id, False)
-            return None
-        return PAGE_OK if success else PAGE_FAIL
+        return page
+    finally:
+        srv.handler_lock.release()
 
 
 def _serve_connection(srv: _Server, conn: socket.socket, conn_id: int) -> None:
@@ -402,7 +468,7 @@ def serve_once(listener: socket.socket, cert: Any, path: str, handler: Handler,
         listener.settimeout(ACCEPT_TICK)
         while not srv.done.is_set() and time.monotonic() < deadline:
             try:
-                conn, _addr = listener.accept()
+                conn, addr = listener.accept()
             except (socket.timeout, BlockingIOError):
                 srv.sweep()
                 continue
@@ -410,7 +476,7 @@ def serve_once(listener: socket.socket, cert: Any, path: str, handler: Handler,
                 time.sleep(ACCEPT_TICK)  # например, не хватило дескрипторов
                 srv.sweep()
                 continue
-            conn_id = srv.register(conn)
+            conn_id = srv.register(conn, address_key(str(addr[0])) if addr else "")
             if conn_id is None:
                 _kill(conn)  # лимит соединений
                 continue
@@ -422,6 +488,7 @@ def serve_once(listener: socket.socket, cert: Any, path: str, handler: Handler,
             srv.closed = True
         listener.close()
         _wait_running_handler(srv)
+        _drain_accepted(srv)
         result = RESULT_DONE if srv.done.is_set() else RESULT_TIMEOUT
     finally:
         try:
@@ -454,6 +521,20 @@ def _wait_running_handler(srv: _Server) -> None:
             srv.sweep()
             if time.monotonic() > send_end:
                 break
+
+
+def _drain_accepted(srv: _Server) -> None:
+    """После итога коротко ждёт соединения, занятые ответом (в том числе ждавшие итога обмена)."""
+    with srv.lock:
+        decided = srv.finished
+    if not decided:
+        return
+    end = time.monotonic() + RESULT_GRACE
+    while time.monotonic() < end:
+        with srv.lock:
+            if not any(conn.busy for conn in srv.active.values()):
+                return
+        time.sleep(SWEEP_TICK / 4)
 
 
 # ── Аварийный предел (SIGALRM) ───────────────────────────────────────────────

@@ -76,6 +76,27 @@ def raw_get(port: int, request: bytes, timeout: float = TIMEOUT) -> bytes:
             return data
 
 
+OTHER_ADDR = "127.0.0.2"  # другой «адрес человека» на той же машине
+
+
+def get_from(port: int, target: str, source: str) -> bytes:
+    """Запрос с заданного исходного адреса (loopback принимает любой 127.x)."""
+    with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT,
+                                  source_address=(source, 0)) as raw:
+        with client_ctx().wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+            tls.sendall(f"GET {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            data = b""
+            try:
+                while True:
+                    chunk = tls.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+            except (ssl.SSLError, OSError):
+                pass
+            return data
+
+
 def get(port: int, target: str, method: str = "GET") -> bytes:
     """Обычный запрос."""
     return raw_get(port, f"{method} {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
@@ -273,7 +294,7 @@ class ServeTest(unittest.TestCase):
         end = time.monotonic() + 6
         while not reply and time.monotonic() < end:  # человек обновил бы страницу
             try:
-                reply = get(run.port, PATH + "?state=good")
+                reply = get_from(run.port, PATH + "?state=good", OTHER_ADDR)
             except OSError:
                 time.sleep(0.3)
         run.join()
@@ -283,8 +304,10 @@ class ServeTest(unittest.TestCase):
     def test_connection_limit_is_16(self) -> None:
         with mock.patch.object(dp, "EVICT_AGE", 1000.0):
             run = Run(self, good_handler([]), seconds=6)
-            hanging = [socket.create_connection(("127.0.0.1", run.port), timeout=2)
-                       for _ in range(20)]
+            # 24 соединения с шести адресов по четыре: предел адреса не мешает, общий - 16
+            hanging = [socket.create_connection(("127.0.0.1", run.port), timeout=2,
+                                                source_address=(f"127.0.1.{n // 4}", 0))
+                       for n in range(24)]
             self.addCleanup(lambda: [s.close() for s in hanging])
             time.sleep(1.0)
             closed = 0
@@ -364,7 +387,148 @@ class ServeTest(unittest.TestCase):
         run.join()
         self.assertEqual(state["calls"], 1)
         self.assertEqual(state["max_running"], 1)
-        self.assertEqual(sum(b"200 OK" in r for r in replies), 1)
+        # повтор с тем же state получает ту же страницу, второго обмена нет (М1)
+        self.assertGreaterEqual(sum(b"200 OK" in r for r in replies), 2)
+        self.assertFalse(any(b"404" in r for r in replies))
+
+    def test_address_key(self) -> None:
+        """IPv4 как есть, IPv6 по /64, IPv4-mapped приводится к IPv4 (И2)."""
+        self.assertEqual(dp.address_key("203.0.113.5"), "203.0.113.5")
+        self.assertEqual(dp.address_key("::ffff:203.0.113.5"), "203.0.113.5")
+        self.assertEqual(dp.address_key("2001:db8:0:1::1"), dp.address_key("2001:db8:0:1::ffff"))
+        self.assertNotEqual(dp.address_key("2001:db8:0:1::1"), dp.address_key("2001:db8:0:2::1"))
+        self.assertNotEqual(dp.address_key("203.0.113.5"), dp.address_key("203.0.113.6"))
+
+    def test_per_address_limit_closes_extra_and_keeps_earlier(self) -> None:
+        """Сверх MAX_PER_ADDRESS соединения одного адреса закрываются, ранние живут (И2)."""
+        with mock.patch.object(dp, "EVICT_AGE", 0.0):  # вытеснение не должно подменять предел
+            run = Run(self, good_handler([]), seconds=6)
+            hanging = []
+            for _ in range(dp.MAX_PER_ADDRESS + 3):
+                hanging.append(socket.create_connection(("127.0.0.1", run.port), timeout=2))
+                time.sleep(0.05)
+            self.addCleanup(lambda: [s.close() for s in hanging])
+            time.sleep(0.5)
+            states = []
+            for sock in hanging:
+                sock.settimeout(0.2)
+                try:
+                    states.append("closed" if sock.recv(1) == b"" else "open")
+                except socket.timeout:
+                    states.append("open")
+                except OSError:
+                    states.append("closed")
+            self.assertEqual(states[:dp.MAX_PER_ADDRESS], ["open"] * dp.MAX_PER_ADDRESS)
+            self.assertEqual(states[dp.MAX_PER_ADDRESS:], ["closed"] * 3)
+            run.join(10)
+
+    def test_full_table_evicts_from_busiest_address_not_oldest_overall(self) -> None:
+        """Место освобождает адрес с наибольшим числом соединений, а не самое старое вообще (И2)."""
+        with mock.patch.object(dp, "EVICT_AGE", 0.0):
+            run = Run(self, good_handler([]), seconds=8)
+            socks: dict[str, list[socket.socket]] = {}
+
+            def open_from(source: str) -> None:
+                socks.setdefault(source, []).append(socket.create_connection(
+                    ("127.0.0.1", run.port), timeout=2, source_address=(source, 0)))
+                time.sleep(0.05)
+
+            open_from("127.0.2.1")  # человек: одно соединение, самое старое из всех
+            for source, count in (("127.0.1.1", 4), ("127.0.1.2", 4), ("127.0.1.3", 4),
+                                  ("127.0.1.4", 3)):
+                for _ in range(count):
+                    open_from(source)
+            self.addCleanup(lambda: [s.close() for v in socks.values() for s in v])
+            open_from("127.0.3.1")  # реестр полон (16): кто-то должен уступить место
+
+            def closed(sock: socket.socket) -> bool:
+                sock.settimeout(0.2)
+                try:
+                    return sock.recv(1) == b""
+                except socket.timeout:
+                    return False
+                except OSError:
+                    return True
+
+            self.assertFalse(closed(socks["127.0.2.1"][0]), "самое старое чужое вытеснено")
+            self.assertFalse(closed(socks["127.0.3.1"][0]))
+            evicted = sum(closed(s) for k in ("127.0.1.1", "127.0.1.2", "127.0.1.3")
+                          for s in socks[k])
+            self.assertEqual(evicted, 1)
+            run.join(10)
+
+    def test_slow_client_passes_during_flood_from_one_address(self) -> None:
+        """Поток пустых соединений с одного адреса не мешает медленному человеку (И2)."""
+        run = Run(self, good_handler([]), seconds=15)
+        stop = threading.Event()
+        kept: list[socket.socket] = []
+
+        def flood() -> None:
+            while not stop.is_set():
+                try:
+                    kept.append(socket.create_connection(("127.0.0.1", run.port), timeout=1))
+                except OSError:
+                    pass
+                if len(kept) > 40:
+                    for old in kept[:20]:
+                        old.close()
+                    del kept[:20]
+                time.sleep(0.005)
+
+        thread = threading.Thread(target=flood, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: [s.close() for s in kept])
+        self.addCleanup(stop.set)
+        time.sleep(0.5)
+        reply = b""
+        try:
+            with socket.create_connection(("127.0.0.1", run.port), timeout=5,
+                                          source_address=(OTHER_ADDR, 0)) as raw:
+                time.sleep(0.6)
+                tls = client_ctx().wrap_socket(raw, server_hostname="127.0.0.1")
+                time.sleep(0.6)
+                tls.sendall(f"GET {PATH}?state=good HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+                reply = tls.recv(65536)
+                tls.close()
+        finally:
+            stop.set()
+        run.join(10)
+        self.assertIn(b"200 OK", reply)
+
+    def test_reload_with_same_state_during_exchange_gets_same_page(self) -> None:
+        """Повтор с тем же state во время обмена ждёт итога и не запускает второй обмен (М1)."""
+        started, release = threading.Event(), threading.Event()
+        calls: list = []
+
+        def handler(params):
+            calls.append(params)
+            started.set()
+            release.wait(10)
+            return True, True
+
+        run = Run(self, handler)
+        replies: dict[str, bytes] = {}
+
+        def hit(name: str, target: str) -> None:
+            replies[name] = get(run.port, target)
+
+        first = threading.Thread(target=hit, args=("first", PATH + "?state=good&code=a"))
+        first.start()
+        self.assertTrue(started.wait(5))
+        second = threading.Thread(target=hit, args=("second", PATH + "?state=good&code=a"))
+        other = threading.Thread(target=hit, args=("other", PATH + "?state=zzz&code=a"))
+        second.start()
+        other.start()
+        time.sleep(0.5)
+        release.set()
+        for item in (first, second, other):
+            item.join(TIMEOUT)
+        run.join()
+        self.assertEqual(len(calls), 1)
+        self.assertIn(b"200 OK", replies["first"])
+        self.assertIn(b"200 OK", replies["second"])
+        self.assertIn("Готово, вернитесь в Telegram".encode(), replies["second"])
+        self.assertIn(b"404", replies.get("other", b"404"))  # чужой state страницы не получает
 
     def test_long_handler_is_not_cut_by_sweep_or_eviction(self) -> None:
         """Handler работает дольше предела соединения, вокруг 30 чужих — ответ всё равно придёт."""

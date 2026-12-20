@@ -1390,7 +1390,10 @@ def build_parser() -> argparse.ArgumentParser:
             cmd.add_argument("--no-watch", action="store_true")
             cmd.add_argument("--account", action="store_true")
     for name in ("disconnect", "share"):
-        sub.add_parser(name).add_argument("name")
+        cmd = sub.add_parser(name)
+        cmd.add_argument("name")
+        if name == "share":
+            cmd.add_argument("--replace", action="store_true")
     sub.add_parser("direct-status")
     direct = sub.add_parser("watch-direct")
     direct.add_argument("--key", required=True)

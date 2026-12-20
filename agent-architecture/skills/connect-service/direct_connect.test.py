@@ -93,10 +93,12 @@ class FakePage:
         self.abort = threading.Event()
         self.timeout = threading.Event()
         self.results: list[tuple[bool, bool]] = []
+        self.deadlines: list[float] = []  # сколько секунд ожидания передали странице
 
     def serve_once(self, listener: Any, cert: Any, path: str, handler: Any,
                    deadline: float) -> str:
         """Как direct_page.serve_once: ждёт верного возврата, abort - как SIGTERM."""
+        self.deadlines.append(deadline - time.monotonic())
         while True:
             try:
                 params = self.requests.get(timeout=0.02)
@@ -223,6 +225,7 @@ class Env(unittest.TestCase):
         self.threads: list[threading.Thread] = []
         self.thread_errors: list[BaseException] = []
         self.cert_calls: list[bool] = []
+        self.alarms: list[str | float] = []  # arm_deadline(секунды) и "disarm" по порядку
         self.deliveries: list[tuple[str, str, bool | None]] = []
         self.delivery_override: Any = None
         env = {"AGENT_WORKSPACE": str(self.ws), "AGENT_ID": "agent",
@@ -260,7 +263,7 @@ class Env(unittest.TestCase):
             self.cert_calls.append(require_hostname)
             return SimpleNamespace(host="agent.test", cert="c", key="k")
         return dc.Deps(self.port.open_port, cert, self.page.serve_once,
-                       lambda seconds: None, lambda: None, self.harness,
+                       self.alarms.append, lambda: self.alarms.append("disarm"), self.harness,
                        self.delivery_override)
 
     def thread_spawner(self, ctx: dc.Ctx, key: str, chat: str, write_fd: int,
@@ -782,6 +785,36 @@ class FullPassTests(Env):
         self.assertIn("ChatGPT", text)
         self.assertIn("Do NOT send a second link", text)
 
+    def test_deadlines_are_passed_as_documented(self) -> None:
+        """Предел ожидания 30 минут, аварийный SIGALRM - на 120 с позже; подготовка - 60 с (Т2, Т6)."""
+        self.assertEqual(dc.READY_WAIT_S, 60.0)
+        self.assertEqual(dc.Ctx.from_env().ready_wait_s, 60.0)
+        out = self.link()
+        self.human_returns(out["url"])
+        self.assert_closed()
+        self.assertEqual(len(self.page.deadlines), 1)
+        self.assertAlmostEqual(self.page.deadlines[0], 30 * 60, delta=5)
+        # подготовка (ready_wait_s=20 в тесте) + 120; снять; ожидание 1800 + 120; снять
+        self.assertEqual(self.alarms, [20.0 + 120.0, "disarm", 1800.0 + 120.0, "disarm"])
+
+    def test_timeout_forgets_registration_so_next_link_registers_again(self) -> None:
+        """После тишины регистрация клиента забывается: следующая ссылка зарегистрирует заново (И3)."""
+        store = Store(self.ws, self.lab)
+        out = self.link()
+        redirect = "https://agent.test" + dc.CALLBACK_PATH
+        self.assertIsNotNone(store.load_client(KEY, redirect))
+        self.page.timeout.set()
+        self.assert_closed()
+        self.assertIsNone(store.load_client(KEY, redirect))
+        self.assertIsNotNone(out)
+
+    def test_done_keeps_registration(self) -> None:
+        store = Store(self.ws, self.lab)
+        out = self.link()
+        self.human_returns(out["url"])
+        self.assert_closed()
+        self.assertIsNotNone(store.load_client(KEY, "https://agent.test" + dc.CALLBACK_PATH))
+
     def test_second_link_same_service_same_url_both_chats_notified(self) -> None:
         first = self.link()
         second = self.link(chat_id="777")
@@ -1047,8 +1080,21 @@ class CommandTests(Env):
             return SimpleNamespace(returncode=0)
 
         self.run_cmd("direct-status", ctx=self.make_ctx(right_runner=runner))
-        self.assertEqual(seen[0][0], ["sudo", "-n", str(self.helper), "check"])
+        # -k: пароль, введённый минуту назад, не должен давать ложное «право есть» (М5)
+        self.assertEqual(seen[0][0], ["sudo", "-k", "-n", str(self.helper), "check"])
         self.assertLessEqual(seen[0][1]["timeout"], 5)
+
+    def test_direct_status_as_root_is_unknown_not_ok(self) -> None:
+        """От root sudo проходит всегда: «ok» было бы ложью, запуск помощника не делаем (М5)."""
+        called: list[Any] = []
+
+        def runner(*a: Any, **k: Any) -> Any:
+            called.append(a)
+            return SimpleNamespace(returncode=0)
+
+        ctx = self.make_ctx(right_runner=runner, euid=lambda: 0)
+        self.assertEqual(self.run_cmd("direct-status", ctx=ctx)["right"], "unknown")
+        self.assertEqual(called, [])
 
     def test_direct_status_no_network_and_lists(self) -> None:
         self.connect()
@@ -1140,11 +1186,57 @@ class CommandTests(Env):
     def test_share_without_direct_connection(self) -> None:
         self.assertEqual(self.run_cmd("share")["status"], "not_direct")
 
-    def test_commands_respect_off_switch(self) -> None:
-        self.connect()
-        off = self.make_ctx(env={dc.ENV_SWITCH: "off"})
-        self.assertEqual(self.run_cmd("disconnect", ctx=off)["status"], "not_direct")
+    def test_off_switch_blocks_share_but_not_disconnect_or_status(self) -> None:
+        """Выключатель не оставляет выданный ключ жить: отключить и посмотреть можно (И5)."""
+        store = self.connect()
+        off = self.make_ctx(env={dc.ENV_SWITCH: "off"}, right_runner=lambda *a, **k:
+                            SimpleNamespace(returncode=0))
         self.assertEqual(self.run_cmd("share", ctx=off)["status"], "not_direct")
+        self.assertFalse(store.get(KEY).shared)
+        status = self.run_cmd("direct-status", ctx=off)
+        self.assertEqual([c["key"] for c in status["connections"]], [KEY])
+        out = self.run_cmd("disconnect", ctx=off)
+        self.assertEqual((out["status"], out["revoked"]), ("disconnected", True))
+        self.assertIsNone(store.get(KEY))
+        self.assertGreaterEqual(len(self.svc.revoked), 1)
+
+    def other_agent_shares(self) -> Store:
+        """Общее подключение другого агента (свой токен), плюс своё у этого агента."""
+        store = self.connect(shared=True)
+        self.shared_token = store.get(KEY).refresh_token
+        self.svc.revoked.clear()
+        kit.make_connection(self.svc, store, KEY, shared=False)
+        return store
+
+    def test_share_over_existing_shared_asks_first(self) -> None:
+        """Чужое общее подключение молча не заменяется, ключ не отзывается (И4)."""
+        store = self.other_agent_shares()
+        out = self.run_cmd("share")
+        self.assertEqual(out["status"], "shared_exists")
+        self.assertIn("--replace", out["note"])
+        self.assertNotIn("revoked_previous", out)
+        self.assertEqual(self.svc.revoked, [])
+        self.assertEqual(store.get(KEY).shared, False)  # своё осталось своим
+        self.assertEqual(store._load(KEY, True).refresh_token, self.shared_token)
+
+    def test_share_replace_revokes_previous_shared_key(self) -> None:
+        """С --replace общее заменено, прежний ключ отозван у сервиса (И4)."""
+        store = self.other_agent_shares()
+        args = argparse.Namespace(command="share", name=NAME, replace=True)
+        with mock.patch.object(dc.direct_oauth, "revoke", wraps=dc.direct_oauth.revoke) as spy:
+            out = dc.run_command(args, self.ctx)
+        self.assertEqual((out["status"], out["revoked_previous"]), ("shared", True))
+        self.assertEqual([c.args[0].refresh_token for c in spy.call_args_list],
+                         [self.shared_token])
+        self.assertTrue(store.get(KEY).shared)
+        self.assertNotEqual(store.get(KEY).refresh_token, self.shared_token)
+
+    def test_share_replace_without_existing_shared_has_no_revoked_field(self) -> None:
+        self.connect()
+        args = argparse.Namespace(command="share", name=NAME, replace=True)
+        out = dc.run_command(args, self.ctx)
+        self.assertEqual(out["status"], "shared")
+        self.assertNotIn("revoked_previous", out)
 
 
 # --- безопасность вывода ------------------------------------------------------------------
@@ -1199,6 +1291,10 @@ class SubprocessSmokeTests(unittest.TestCase):
         self.assertTrue(parser.parse_args(["link", "X", "--chat-id", "1", "--account"]).account)
         self.assertEqual(parser.parse_args(["disconnect", "X"]).command, "disconnect")
         self.assertEqual(parser.parse_args(["share", "X"]).command, "share")
+        self.assertFalse(parser.parse_args(["share", "X"]).replace)
+        self.assertTrue(parser.parse_args(["share", "X", "--replace"]).replace)
+        with self.assertRaises(SystemExit):  # --replace есть только у share (И4)
+            parser.parse_args(["disconnect", "X", "--replace"])
         self.assertEqual(parser.parse_args(["direct-status"]).command, "direct-status")
         ns = parser.parse_args(["watch-direct", "--key", "k", "--chat-id", "1", "--ready-fd", "5"])
         self.assertEqual(ns.ready_fd, 5)

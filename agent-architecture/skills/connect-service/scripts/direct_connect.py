@@ -41,7 +41,7 @@ import connect_service as cs
 import direct_bridge
 import direct_oauth
 from direct_http import NetError, Transport
-from direct_store import Connection, Expired, Store
+from direct_store import Connection, Expired, SharedExists, Store
 
 LOG = logging.getLogger("direct_connect")
 
@@ -51,7 +51,8 @@ ENV_BRIDGE, ENV_SWITCH = "LABOPS_DIRECT_BRIDGE", "LABOPS_DIRECT_CONNECT"
 CALLBACK_PATH = "/connect/callback"
 SLUG_PREFIX = "direct-"
 TLS_SUBDIR = Path("shared") / "secrets" / "connect-direct" / "tls"
-# Вместе с запасным путём обязано уложиться в обычный предел команды агента (120 с).
+# Подготовка ссылки (прямой путь) - до 60 с; вместе с запасным путём (30 с у claude) и проверкой
+# права (до 30 с) команда укладывается в 180 с, как сказано в SKILL.md.
 READY_WAIT_S = 60.0
 RIGHT_CHECK_S = 5.0
 WAIT_LIMIT_S = float(cs.WAIT_LIMIT_S)
@@ -80,6 +81,9 @@ NOT_DIRECT_NOTE = ("Это подключение не прямое: оно от
                    "ChatGPT или claude.ai.")
 UNREVOKED_NOTE = ("Ключ у нас удалён, но сервис не подтвердил отзыв: доступ можно отозвать "
                   "в настройках самого сервиса.")
+SHARED_EXISTS_NOTE = ("Общее подключение к этому сервису уже есть: замена переключит всех агентов "
+                      "на другой аккаунт. Спроси человека; по его согласию повтори share с "
+                      "--replace (прежний ключ будет отозван).")
 SHARE_CODEX_NOTE = "Остальные агенты увидят новые инструменты после своего перезапуска."
 
 
@@ -150,6 +154,7 @@ class Ctx:
     tools_budget_s: float = TOOLS_BUDGET_S
     claude_pause_s: float = CLAUDE_PAUSE_S
     right_runner: Callable[..., Any] = subprocess.run
+    euid: Callable[[], int] = os.geteuid
     terminate: Callable[[int], None] = lambda pid: os.kill(pid, signal.SIGTERM)
 
     @classmethod
@@ -570,6 +575,18 @@ def fetch_tools(store: Any, key: str, transport: Transport | None, budget_s: flo
     return box[0]
 
 
+def forget_registration_quietly(svc: direct_oauth.DirectService, meta: direct_oauth.Meta,
+                                reg: direct_oauth.Registration, store: Store) -> None:
+    """После тишины в 30 минут регистрация клиента могла стать негодной: забываем её.
+
+    Следующая ссылка зарегистрирует клиента заново, а не повторит прежнюю ошибку сервиса.
+    """
+    try:
+        direct_oauth.forget_registration(svc, meta, reg.redirect_uri, store)
+    except Exception as error:  # noqa: BLE001 - итог важнее уборки
+        LOG.warning("регистрация не забыта: %s", type(error).__name__)
+
+
 def revoke_quietly(conn: Connection, transport: Transport | None) -> None:
     """Отзыв только что полученного ключа; сбой не страшен (ключ нигде не сохранён)."""
     try:
@@ -746,6 +763,8 @@ def run_child(ctx: Ctx, deps: Deps, key: str, chat_id: str, ready_fd: int) -> in
                                  time.monotonic() + WAIT_LIMIT_S)
         if not outcome.value:
             outcome.value = cs.OUTCOME_TIMEOUT if status == "timeout" else cs.OUTCOME_ERROR
+        if outcome.value == cs.OUTCOME_TIMEOUT:
+            forget_registration_quietly(svc, meta, reg, store)
         close_quietly(holder.get("listener"))  # порт закрыт ДО доставки итога
         deps.disarm()
         LOG.info("итог ожидания: %s", outcome.value)
@@ -791,11 +810,17 @@ def run_child_process(args: Any) -> int:
 
 # --- direct-status, disconnect, share ------------------------------------------------------
 def check_right(ctx: Ctx) -> str:
-    """ok | missing | unknown: ``sudo -n <помощник> check`` не дольше RIGHT_CHECK_S."""
+    """ok | missing | unknown: ``sudo -k -n <помощник> check`` не дольше RIGHT_CHECK_S.
+
+    -k: пароль, введённый минуту назад, не считается правом. Под root sudo проходит всегда,
+    поэтому проверка там ничего не говорит о пользователе агентов: ``unknown``.
+    """
     if not ctx.helper.exists():
         return "missing"
+    if ctx.euid() == 0:
+        return "unknown"
     try:
-        proc = ctx.right_runner(["sudo", "-n", str(ctx.helper), "check"],
+        proc = ctx.right_runner(["sudo", "-k", "-n", str(ctx.helper), "check"],
                                 stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=RIGHT_CHECK_S, check=False)
     except subprocess.TimeoutExpired:
@@ -825,16 +850,23 @@ def harness_or_empty() -> str:
         return ""
 
 
-def own_conn_plan(args: Any, ctx: Ctx) -> tuple[Plan, Store | None]:
-    """План для disconnect/share: сервис из каталога прямых, не выключено, есть папка."""
+def own_conn_plan(args: Any, ctx: Ctx, *,
+                  honor_switch: bool = True) -> tuple[Plan, Store | None]:
+    """План для disconnect/share: сервис из каталога прямых, есть папка.
+
+    Выключатель мешает только новым действиям (share). Отключить уже выданный ключ можно
+    всегда: ``honor_switch=False`` у disconnect.
+    """
     plan = make_plan(args.name, None, False, False, ctx)
-    ok = plan.svc is not None and ctx.workspace is not None and not switched_off(ctx)
+    ok = plan.svc is not None and ctx.workspace is not None
+    if honor_switch and switched_off(ctx):
+        ok = False
     return plan, (ctx.store() if ok else None)
 
 
 def disconnect(args: Any, ctx: Ctx) -> dict[str, Any]:
     """Отключает только прямое подключение: отзыв, затем удаление (и при сбое отзыва)."""
-    plan, store = own_conn_plan(args, ctx)
+    plan, store = own_conn_plan(args, ctx, honor_switch=False)
     found = store.get(plan.key) if store is not None else None
     if store is None or found is None:
         return {"status": "not_direct", "note": NOT_DIRECT_NOTE}
@@ -852,6 +884,15 @@ def disconnect(args: Any, ctx: Ctx) -> dict[str, Any]:
     return out
 
 
+def revoke_previous(previous: Connection, ctx: Ctx) -> bool:
+    """Отзыв ключа замещённого общего подключения; сбой - False (файл уже заменён)."""
+    try:
+        return bool(direct_oauth.revoke(previous, ctx.transport))
+    except Exception as error:  # noqa: BLE001
+        LOG.warning("отзыв прежнего общего ключа не удался: %s", type(error).__name__)
+        return False
+
+
 def share(args: Any, ctx: Ctx) -> dict[str, Any]:
     """Переносит своё прямое подключение в общую папку (только по просьбе человека)."""
     plan, store = own_conn_plan(args, ctx)
@@ -862,9 +903,17 @@ def share(args: Any, ctx: Ctx) -> dict[str, Any]:
     if conn.shared:
         return {"status": "already_shared", "service": service_of(plan).public(),
                 "other_agents": others}
-    store.share(plan.key)
+    replace = bool(getattr(args, "replace", False))
+    try:
+        previous = store.share(plan.key, replace=replace)
+    except SharedExists:
+        return {"status": "shared_exists", "service": service_of(plan).public(),
+                "other_agents": others, "note": SHARED_EXISTS_NOTE}
     out: dict[str, Any] = {"status": "shared", "service": service_of(plan).public(),
                            "other_agents": others}
+    if previous is not None:
+        # Прежний общий ключ больше никому не нужен: отзываем его у сервиса.
+        out["revoked_previous"] = revoke_previous(previous, ctx)
     if harness_or_empty() == "codex":
         out["note"] = SHARE_CODEX_NOTE
     return out
