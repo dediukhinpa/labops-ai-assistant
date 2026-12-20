@@ -26,17 +26,29 @@ Run it from the skill directory (`python3 scripts/connect_service.py ...`).
    - `not_found` -> say plainly that this service cannot be connected this way. Do not suggest
      registering a developer app, API keys or passwords. For Claude the output contains a hint:
      if you can find the official MCP address on the service's own site, repeat with `--url`.
-3. **Send the link.** `link` returns `pending` with `url`. Write ONE short message in the
-   person's language: what is being connected and the link. The link is plain text, the whole
-   address on its own line, no formatting, never shortened. Do not ask them to write "done".
+3. **Handle the `link` status.**
+   - `pending` -> send the link (below). If `watching` is false, no result will arrive by
+     itself (waiting could not be started): tell the person to write when they have clicked,
+     then check with `status`.
+   - `connected` -> already connected: no link, make the read-only call (see above).
+   - `similar` / `not_found` -> as in step 2.
+   - `unavailable` -> say plainly that this service cannot be connected right now; no link.
+   - `error` (or a failed command) -> one short honest message, offer to try again later; no
+     technical details.
+   Send the link as ONE short message in the person's language: what is being connected and
+   the link. The link is plain text, the whole address on its own line, no formatting, never
+   shortened. Do not ask them to write "done".
    - If `shared_login` is true, say in the same message that the other agents will get access
-     to this service too.
+     to this service too, and that they will see the new tools after their own restart.
    - Claude: send it with one `reply` call. Codex: the message IS the final message of the
      turn; do not call `reply` (it would be delivered twice).
 4. **End the turn.** Do not wait and do not poll yourself; the watcher does it. The result
-   arrives in this chat as a new message from the connect service:
+   arrives in this chat as a new message from the connect service (also when the link was
+   asked for from two chats: each chat gets it):
    - connected: make ONE safe read-only call, check that it answers, write one short message
-     "connected" with what you see (no excess content); if it failed, say so honestly;
+     "connected" with what you see (no excess content); if it failed, say so honestly. If the
+     message says only part of the service is connected and another link is needed, say that
+     and offer to send the next link (run `link` again);
    - timeout / error: one short honest message, offer to send the link again; do not poll.
 
 A second `link` for the same service while the watcher runs returns the same link with

@@ -43,7 +43,8 @@ import threading
 import time
 import unicodedata
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -55,15 +56,21 @@ LOG = logging.getLogger("connect_service")
 MAX_ALTERNATIVES = 5
 WAIT_LIMIT_S = 30 * 60
 SEC_PER_MIN = 60
-MAX_CONSECUTIVE_FAILURES = 5
+# Ожидание заканчивается ошибкой, только если проверки непрерывно не удаются столько секунд.
+FAILURE_LIMIT_S = 5 * 60
 # Паузы между проверками: (первые FAST_WINDOW_S секунд, потом).
 CODEX_FAST_S, CODEX_SLOW_S, CODEX_FAST_WINDOW_S = 15.0, 30.0, 300.0
 CLAUDE_FAST_S, CLAUDE_SLOW_S, CLAUDE_FAST_WINDOW_S = 20.0, 60.0, 300.0
 IDLE_WAIT_S = 10 * 60
 IDLE_POLL_S = 5.0
 AFTER_COMMAND_PAUSE_S = 3.0
-POST_ATTEMPTS = 3
-POST_RETRY_PAUSE_S = 5.0
+POST_RETRY_WINDOW_S = 5 * 60
+POST_RETRY_PAUSE_S = 10.0
+DELIVERY_ATTEMPTS = 3
+LOCK_TRIES = 10
+LOCK_RETRY_PAUSE_S = 0.2
+MAX_NAME_LEN = 80
+MAX_DESC_LEN = 200
 HTTP_TIMEOUT_S = 10.0
 CODEX_REQUEST_TIMEOUT_S = 15.0
 CODEX_STOP_GRACE_S = 3.0
@@ -105,6 +112,12 @@ class ForbiddenMethod(BackendError):
 
 
 # --- модель -------------------------------------------------------------------------------
+def clean_text(text: object, limit: int) -> str:
+    """Текст из каталога без управляющих символов и переносов, не длиннее ``limit``."""
+    chars = (" " if unicodedata.category(c).startswith("C") else c for c in str(text))
+    return " ".join("".join(chars).split())[:limit]
+
+
 @dataclass
 class Service:
     """Сервис в каталоге. ``ref`` - служебные данные бэкенда, наружу не выдаются."""
@@ -114,6 +127,12 @@ class Service:
     developer: str = ""
     description: str = ""
     ref: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Имя и описание приходят извне (каталог): чистим их один раз здесь."""
+        self.name = clean_text(self.name, MAX_NAME_LEN)
+        self.developer = clean_text(self.developer, MAX_NAME_LEN)
+        self.description = clean_text(self.description, MAX_DESC_LEN)
 
     def public(self) -> dict[str, str]:
         """Поля, которые попадают в JSON ответа."""
@@ -468,29 +487,51 @@ class CodexBackend:
         apps = detail.get("apps") if isinstance(detail, dict) else None
         return [a for a in apps if isinstance(a, dict)] if isinstance(apps, list) else []
 
+    @staticmethod
+    def _required(apps: list[dict[str, Any]]) -> list[tuple[str, str]]:
+        """Приложения плагина с годной ссылкой подключения: (id, ссылка)."""
+        result = []
+        for app in apps:
+            link = safe_url(str(app.get("installUrl") or ""), CODEX_URL_HOST)
+            if link and app.get("id"):
+                result.append((str(app["id"]), link))
+        return result
+
     def start_link(self, service: Service, url: str | None) -> LinkResult:  # noqa: ARG002
-        """Читает apps плагина; подключено - без ссылки; иначе ссылка из apps[0]."""
+        """Ссылка на первое НЕподключённое приложение плагина (с годной ссылкой).
+
+        Приложения без ссылки не требуются. Сторож потом ждёт именно то приложение, на
+        которое дана ссылка (``wait_app``).
+        """
         with self._factory() as client:
-            apps = self._read_apps(client, service)
-            if not apps:
-                return LinkResult("unavailable", note="У сервиса нет приложения для подключения.")
-            ids = [str(a.get("id")) for a in apps]
-            service.ref["app_ids"] = ids
-            if installed_ok(ids, self._installed(client)):
-                return LinkResult("connected")
-        link = safe_url(str(apps[0].get("installUrl") or ""), CODEX_URL_HOST)
-        if not link:
-            return LinkResult("unavailable", note="Ссылка подключения недоступна.")
-        return LinkResult("pending", link)
+            required = self._required(self._read_apps(client, service))
+            if not required:
+                return LinkResult("unavailable", note="У сервиса нет ссылки для подключения.")
+            service.ref["app_ids"] = [app_id for app_id, _ in required]
+            live = self._installed(client)
+        for app_id, link in required:
+            if not installed_ok([app_id], live):
+                service.ref["wait_app"] = app_id
+                return LinkResult("pending", link)
+        return LinkResult("connected")
 
     def is_connected(self, service: Service) -> bool:
-        """Подключён ли сервис (app_ids берутся из ref или читаются из каталога)."""
+        """Подключён ли сервис: ожидаемое приложение, а без него (status) все требуемые."""
         with self._factory() as client:
             ids = [str(i) for i in service.ref.get("app_ids") or []]
             if not ids:
-                ids = [str(a.get("id")) for a in self._read_apps(client, service)]
+                ids = [app_id for app_id, _ in self._required(self._read_apps(client, service))]
                 service.ref["app_ids"] = ids
+            if service.ref.get("wait_app"):
+                ids = [str(service.ref["wait_app"])]
             return installed_ok(ids, self._installed(client))
+
+    def remaining(self, service: Service) -> int:
+        """Сколько требуемых приложений плагина ещё не подключено."""
+        with self._factory() as client:
+            live = self._installed(client)
+        ids = [str(i) for i in service.ref.get("app_ids") or []]
+        return sum(1 for app_id in ids if not installed_ok([app_id], live))
 
     def other_agents(self, own_id: str) -> list[str]:
         """Агенты с тем же realpath auth.json."""
@@ -548,8 +589,9 @@ def parse_list(output: str) -> list[Listed]:
         match = LIST_LINE_RE.match(line)
         if not match:
             continue
-        status = match.group(3).lower()
-        ok = ("connected" in status and "needs" not in status and "fail" not in status)
+        # Подключено только «Connected» в начале статуса (после значка): не «Disconnected»,
+        # не «Not connected», не «Needs authentication».
+        ok = re.match(r"^[^\w]*connected\b", match.group(3).strip(), re.I) is not None
         items.append(Listed(match.group(1), match.group(2), ok))
     return items
 
@@ -635,9 +677,13 @@ class ClaudeBackend:
             return Resolution("not_found", note=(
                 "Этого адреса нет в каталоге коннекторов claude.ai; ссылку не выдаю."))
         match = re.search(r'belongs to "([^"]+)"', text)
-        svc = Service(normalize(match.group(1) if match else query),
-                      match.group(1) if match else query.strip(), "", url,
+        if not match:
+            raise BackendError("claude вернул непонятный ответ на проверку адреса")
+        svc = Service(normalize(match.group(1)), match.group(1), "", url,
                       ref={"address": url, "known": False})
+        want, got = normalize(query), normalize(svc.name)
+        if not want or not got or not (want in got or got in want):
+            return Resolution("similar", None, [svc])
         if re.search(r"already connected", text, re.I):
             return Resolution("connected", svc)
         return Resolution("found", svc)
@@ -712,16 +758,26 @@ def timing_for(harness: str) -> Timing:
     return Timing(WAIT_LIMIT_S, CLAUDE_FAST_S, CLAUDE_SLOW_S, CLAUDE_FAST_WINDOW_S)
 
 
-def agent_text(outcome: str, service: Service, refreshed: bool) -> str:
+def agent_text(outcome: str, service: Service, refreshed: bool, remaining: int = 0) -> str:
     """Текст итога для агента (человеку агент напишет сам, на его языке)."""
-    name = service.name
+    name = f'"{service.name}"'
     if outcome == OUTCOME_CONNECTED:
-        text = (
-            f"Connection finished: {name} is now connected. Make ONE safe read-only call to "
-            f"{name} (nothing that changes data) and check that it answers. Then send the "
-            "person ONE short message in their language: it is connected, plus what you can "
-            "see in a few words, no excess content. If the call fails, say so honestly."
-        )
+        if remaining > 0:
+            text = (
+                f"Connection progress: one part of {name} is now connected, but {remaining} "
+                "more part(s) still need their own link. Make ONE safe read-only call with "
+                "what works. Then send the person ONE short message in their language: "
+                "part is connected, one more link is needed, and offer to send it (run the "
+                "connect-service link command for the same service again)."
+            )
+        else:
+            text = (
+                f"Connection finished: {name} is now connected. Make ONE safe read-only call "
+                f"to {name} (nothing that changes data) and check that it answers. Then send "
+                "the person ONE short message in their language: it is connected, plus what "
+                "you can see in a few words, no excess content. If the call fails, say so "
+                "honestly."
+            )
         if not refreshed:
             text += (" The tool list of this session was NOT refreshed: if the tools are "
                      "missing, say honestly that they will appear after a new session starts.")
@@ -748,13 +804,19 @@ class CodexDelivery:
         """
         self._dir = workspace / INBOX_SUBDIR
 
-    def send(self, outcome: str, service: Service, chat_id: str) -> None:
-        """Кладёт файл; refresh_tools только при connected."""
+    def send(self, outcome: str, service: Service, chat_id: str, refresh: bool = True,
+             refreshed_before: bool | None = None, remaining: int = 0) -> bool:
+        """Кладёт файл; refresh_tools только при connected и только в первом файле.
+
+        Returns:
+            True, если инструменты агента обновляются (этим или первым файлом).
+        """
         self._dir.mkdir(parents=True, exist_ok=True)
+        connected = outcome == OUTCOME_CONNECTED
         item = {
-            "text": agent_text(outcome, service, outcome == OUTCOME_CONNECTED),
+            "text": agent_text(outcome, service, connected, remaining),
             "source": "connect_service", "chat_id": chat_id,
-            "refresh_tools": outcome == OUTCOME_CONNECTED,
+            "refresh_tools": connected and refresh and refreshed_before is None,
             "ts": int(time.time() * MS_PER_SEC),
         }
         stem = f"{time.time_ns():020d}-{os.getpid()}-connect"
@@ -762,6 +824,7 @@ class CodexDelivery:
         tmp.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
         tmp.chmod(FILE_MODE)
         tmp.replace(self._dir / f"{stem}.json")
+        return connected
 
 
 class PaneLike(Protocol):
@@ -818,10 +881,10 @@ def post_agent_message(message: str, chat_id: str) -> bool:
 class ClaudeDelivery:
     """Итог агенту на claude: обновить список инструментов в простое, затем сообщение."""
 
-    def __init__(self, pane: PaneLike, clock: Clock | None = None,
+    def __init__(self, pane: PaneLike | None, clock: Clock | None = None,
                  poster: Callable[[str, str], bool] = post_agent_message) -> None:
         """Args:
-            pane: Панель tmux агента.
+            pane: Панель tmux агента; None - панели нет, сообщение уходит без обновления.
             clock: Часы (подмена в тестах).
             poster: Отправка сообщения через плагин.
         """
@@ -830,6 +893,7 @@ class ClaudeDelivery:
         self._post = poster
 
     def _wait_idle(self, limit_s: float) -> bool:
+        assert self._pane is not None
         start = self._clock.now()
         while True:
             if self._pane.clean_idle():
@@ -838,25 +902,44 @@ class ClaudeDelivery:
                 return False
             self._clock.sleep(IDLE_POLL_S)
 
-    def send(self, outcome: str, service: Service, chat_id: str) -> None:
-        """При connected сначала /reload-plugins или /mcp reconnect, потом сообщение."""
-        refreshed = False
-        if outcome == OUTCOME_CONNECTED and self._wait_idle(IDLE_WAIT_S):
+    def _refresh(self, service: Service) -> bool:
+        """/reload-plugins или /mcp reconnect в чистом простое; False - не вышло."""
+        if self._pane is None:
+            return False
+        try:
+            if not self._wait_idle(IDLE_WAIT_S):
+                return False
             if service.ref.get("known"):
                 command = f"/mcp reconnect {CLAUDE_PREFIX}{service.name}"
             else:
                 command = "/reload-plugins"
-            refreshed = self._pane.send_line(command)
-            if refreshed:
+            done = self._pane.send_line(command)
+            if done:
                 self._clock.sleep(AFTER_COMMAND_PAUSE_S)
                 self._wait_idle(IDLE_WAIT_S)
-        text = agent_text(outcome, service, refreshed)
-        for attempt in range(POST_ATTEMPTS):
-            if self._post(text, chat_id):
-                return
-            if attempt + 1 < POST_ATTEMPTS:
-                self._clock.sleep(POST_RETRY_PAUSE_S)
-        LOG.error("итог не доставлен агенту")
+            return done
+        except Exception as error:  # noqa: BLE001 - сообщение важнее обновления
+            LOG.warning("обновление инструментов не удалось: %s", type(error).__name__)
+            return False
+
+    def send(self, outcome: str, service: Service, chat_id: str, refresh: bool = True,
+             refreshed_before: bool | None = None, remaining: int = 0) -> bool:
+        """При connected сначала обновление (один раз), потом сообщение с повторами.
+
+        Returns:
+            True, если список инструментов сессии обновлён.
+        """
+        refreshed = bool(refreshed_before)
+        if refreshed_before is None and refresh and outcome == OUTCOME_CONNECTED:
+            refreshed = self._refresh(service)
+        text = agent_text(outcome, service, refreshed, remaining)
+        start = self._clock.now()
+        while not self._post(text, chat_id):
+            if self._clock.now() - start >= POST_RETRY_WINDOW_S:
+                LOG.error("итог не доставлен агенту")
+                break
+            self._clock.sleep(POST_RETRY_PAUSE_S)
+        return refreshed
 
 
 class Watcher:
@@ -878,16 +961,17 @@ class Watcher:
     def run(self) -> str:
         """Крутит проверки до итога и возвращает его."""
         start = self._clock.now()
-        failures = 0
+        failing_since: float | None = None
         while True:
             try:
                 if self._backend.is_connected(self._service):
                     return OUTCOME_CONNECTED
-                failures = 0
-            except BackendError as error:
-                failures += 1
-                LOG.warning("проверка не удалась (%d): %s", failures, scrub(str(error)))
-                if failures >= MAX_CONSECUTIVE_FAILURES:
+                failing_since = None
+            except Exception as error:  # noqa: BLE001 - любой сбой проверки - лишь попытка
+                now = self._clock.now()
+                failing_since = now if failing_since is None else failing_since
+                LOG.warning("проверка не удалась: %s", scrub(str(error) or type(error).__name__))
+                if now - failing_since >= FAILURE_LIMIT_S:
                     return OUTCOME_ERROR
             elapsed = self._clock.now() - start
             if elapsed >= self._timing.limit_s:
@@ -910,6 +994,23 @@ def state_slug(backend: str, service: Service) -> str:
     return f"{backend}-{base}-{digest}"
 
 
+@dataclass(frozen=True)
+class StatePaths:
+    """Файлы состояния ожидания одного сервиса."""
+
+    lock: Path    # flock держит сам сторож
+    state: Path   # ссылка, чаты, время начала
+    guard: Path   # короткая блокировка на чтение-запись state
+    log: Path
+
+    @classmethod
+    def of(cls, workspace: Path, slug: str) -> StatePaths:
+        """Пути для сервиса ``slug``."""
+        base = workspace / STATE_SUBDIR / slug
+        return cls(base.with_suffix(".lock"), base.with_suffix(".json"),
+                   base.with_suffix(".guard"), base.with_suffix(".log"))
+
+
 def watcher_running(lock_path: Path) -> bool:
     """True, если сторож держит блокировку файла (проверка неблокирующая)."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -922,8 +1023,29 @@ def watcher_running(lock_path: Path) -> bool:
     return False
 
 
+@contextmanager
+def state_guard(paths: StatePaths) -> Iterator[None]:
+    """Короткая взаимная блокировка чтения-записи файла состояния."""
+    paths.guard.parent.mkdir(parents=True, exist_ok=True)
+    with open(paths.guard, "a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def read_state(path: Path) -> dict[str, Any]:
+    """Состояние ожидания или пустой словарь."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def write_state(path: Path, data: dict[str, Any]) -> None:
-    """Пишет состояние (ссылка и чат) с правами 600."""
+    """Пишет состояние (ссылка и чаты) с правами 600, атомарно."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.touch(mode=FILE_MODE)
@@ -931,10 +1053,16 @@ def write_state(path: Path, data: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def minutes_left(started: float) -> int:
+    """Сколько минут ожидания осталось (не меньше одной)."""
+    left = started + WAIT_LIMIT_S - time.time()
+    return max(1, -(-int(max(0.0, left)) // SEC_PER_MIN))
+
+
 def spawn_watcher(backend: str, service: Service, chat_id: str, log_path: Path) -> None:
     """Запускает отдельный процесс-сторож в новой сессии процессов."""
-    ref = {k: v for k, v in service.ref.items() if k in ("app_ids", "plugin", "marketplace",
-                                                         "address", "known")}
+    keep = ("app_ids", "wait_app", "plugin", "marketplace", "address", "known")
+    ref = {k: v for k, v in service.ref.items() if k in keep}
     payload = json.dumps({**service.public(), "ref": ref}, ensure_ascii=False)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "ab") as log:
@@ -953,6 +1081,66 @@ def service_from_json(raw: str) -> Service:
                    str(data.get("description", "")), dict(data.get("ref") or {}))
 
 
+def build_delivery(backend_name: str, workspace: Path, clock: Clock | None) -> Any:
+    """Доставка по харнесу; нет панели tmux - сообщение всё равно уйдёт (без обновления)."""
+    if backend_name == "codex":
+        return CodexDelivery(workspace)
+    try:
+        pane: PaneLike | None = load_tmux_pane(workspace, os.environ.get("AGENT_ID", ""))
+    except Exception as error:  # noqa: BLE001
+        LOG.warning("нет панели tmux: %s", scrub(str(error) or type(error).__name__))
+        pane = None
+    return ClaudeDelivery(pane, clock)
+
+
+def deliver_everywhere(delivery: Any, paths: StatePaths, outcome: str, service: Service,
+                       first_chat: str, remaining: int, clock: Clock) -> None:
+    """Итог - во все чаты, что просили ссылку; инструменты обновляются один раз.
+
+    Чаты читаются под блокировкой до тех пор, пока не появятся новых; в конце состояние
+    закрывается, и поздний ``link`` начнёт новое ожидание.
+    """
+    done: set[str] = set()
+    refreshed: bool | None = None
+    while True:
+        with state_guard(paths):
+            state = read_state(paths.state)
+            chats = [str(c) for c in state.get("chats") or []]
+            if first_chat not in chats:
+                chats.insert(0, first_chat)
+            todo = [c for c in chats if c not in done]
+            if not todo:
+                write_state(paths.state, {**state, "closed": True})
+                return
+        for chat in todo:
+            done.add(chat)
+            for attempt in range(DELIVERY_ATTEMPTS):
+                try:
+                    result = delivery.send(outcome, service, chat, refreshed_before=refreshed,
+                                           remaining=remaining)
+                    refreshed = result if refreshed is None else refreshed
+                    break
+                except Exception as error:  # noqa: BLE001 - итог нельзя терять молча
+                    LOG.error("доставка итога не удалась: %s", type(error).__name__)
+                    if attempt + 1 < DELIVERY_ATTEMPTS:
+                        clock.sleep(POST_RETRY_PAUSE_S)
+
+
+def acquire_lock(path: Path, clock: Clock) -> Any:
+    """Берёт блокировку сторожа (несколько попыток за ~2 с); None - её держит другой."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+")
+    for attempt in range(LOCK_TRIES):
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except BlockingIOError:
+            if attempt + 1 < LOCK_TRIES:
+                clock.sleep(LOCK_RETRY_PAUSE_S)
+    handle.close()
+    return None
+
+
 def cmd_watch(args: argparse.Namespace, clock: Clock | None = None,
               backend: Backend | None = None,
               delivery: Any = None) -> int:
@@ -961,30 +1149,34 @@ def cmd_watch(args: argparse.Namespace, clock: Clock | None = None,
     if workspace is None:
         LOG.error("AGENT_WORKSPACE не задан")
         return 1
+    clock = clock or Clock()
     service = service_from_json(args.service)
-    slug = state_slug(args.backend, service)
-    lock_path = workspace / STATE_SUBDIR / f"{slug}.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(lock_path, "a+")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    paths = StatePaths.of(workspace, state_slug(args.backend, service))
+    handle = acquire_lock(paths.lock, clock)
+    if handle is None:
         LOG.info("сторож для сервиса уже работает")
-        handle.close()
         return 0
     try:
-        backend = backend or make_backend(args.backend)
-        outcome = Watcher(backend, service, timing_for(args.backend), clock).run()
+        remaining = 0
+        try:
+            backend = backend or make_backend(args.backend)
+            outcome = Watcher(backend, service, timing_for(args.backend), clock).run()
+        except Exception as error:  # noqa: BLE001 - итог error лучше молчания
+            LOG.error("сторож не смог проверить: %s", type(error).__name__)
+            outcome = OUTCOME_ERROR
         LOG.info("итог ожидания: %s", outcome)
-        if delivery is None:
-            if args.backend == "codex":
-                delivery = CodexDelivery(workspace)
-            else:
-                delivery = ClaudeDelivery(
-                    load_tmux_pane(workspace, os.environ.get("AGENT_ID", "")), clock)
-        delivery.send(outcome, service, args.chat_id)
+        if outcome == OUTCOME_CONNECTED and hasattr(backend, "remaining"):
+            try:
+                remaining = int(backend.remaining(service))  # type: ignore[union-attr]
+            except Exception as error:  # noqa: BLE001
+                LOG.warning("остаток не определён: %s", type(error).__name__)
+        try:
+            delivery = delivery or build_delivery(args.backend, workspace, clock)
+            deliver_everywhere(delivery, paths, outcome, service, args.chat_id, remaining, clock)
+        except Exception as error:  # noqa: BLE001
+            LOG.error("итог не доставлен: %s", type(error).__name__)
     finally:
-        (workspace / STATE_SUBDIR / f"{slug}.json").unlink(missing_ok=True)
+        paths.state.unlink(missing_ok=True)
         fcntl.flock(handle, fcntl.LOCK_UN)
         handle.close()
     return 0
@@ -1009,7 +1201,7 @@ def cmd_find(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
 
 
 def cmd_status(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
-    """status: подключено или нет."""
+    """status: подключено или нет (codex: подключены ВСЕ приложения плагина)."""
     res = backend.resolve(args.name, args.url)
     out = resolution_json(res)
     if res.status == "found" and res.service is not None:
@@ -1017,30 +1209,49 @@ def cmd_status(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
     return out
 
 
+def wait_for_finish(lock: Path) -> None:
+    """Сторож уже закрыл состояние и вот-вот выйдет: ждём его конца (до ~10 с)."""
+    for _ in range(LOCK_TRIES * 5):
+        if not watcher_running(lock):
+            return
+        time.sleep(LOCK_RETRY_PAUSE_S)
+
+
 def cmd_link(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
     """link: ссылка подключения и (если не --no-watch) отдельный сторож."""
     own = os.environ.get("AGENT_ID", "")
     workspace = workspace_dir()
     res = backend.resolve(args.name, args.url)
+    if res.status == "connected" and res.service is not None:
+        others = backend.other_agents(own)
+        return {"status": "connected", "url": None, "service": res.service.public(),
+                "shared_login": bool(others), "other_agents": others, "watching": False,
+                "wait_minutes": 0}
     if res.status != "found" or res.service is None:
-        out = resolution_json(res)
-        if res.status == "connected":
-            out.update(url=None, shared_login=False, other_agents=[], watching=False,
-                       wait_minutes=0)
-        return out
+        return resolution_json(res)
     service = res.service
     others = backend.other_agents(own)
     base = {"service": service.public(), "shared_login": bool(others), "other_agents": others}
-    slug = state_slug(backend.name, service)
-    lock = workspace / STATE_SUBDIR / f"{slug}.lock" if workspace else None
-    state_path = workspace / STATE_SUBDIR / f"{slug}.json" if workspace else None
-    if lock and state_path and watcher_running(lock):
-        try:
-            saved = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            saved = {}
-        return {"status": "pending", "url": saved.get("url"), **base, "watching": True,
-                "wait_minutes": WAIT_LIMIT_S // SEC_PER_MIN}
+    paths = StatePaths.of(workspace, state_slug(backend.name, service)) if workspace else None
+    running = bool(paths and watcher_running(paths.lock))
+    if paths and running:
+        with state_guard(paths):
+            saved = read_state(paths.state)
+            if saved.get("closed"):
+                saved = {}
+                closed = True
+            else:
+                closed = False
+            if saved.get("url") and not closed:
+                chats = [str(c) for c in saved.get("chats") or []]
+                if args.chat_id not in chats:
+                    chats.append(args.chat_id)
+                write_state(paths.state, {**saved, "chats": chats})
+                return {"status": "pending", "url": saved["url"], **base, "watching": True,
+                        "wait_minutes": minutes_left(float(saved.get("started") or 0))}
+        if closed:
+            wait_for_finish(paths.lock)
+            running = False
     link = backend.start_link(service, args.url)
     if link.status != "pending":
         out = {"status": link.status, "url": None, **base, "watching": False,
@@ -1049,14 +1260,20 @@ def cmd_link(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
             out["note"] = link.note
         return out
     watching = False
-    if not args.no_watch and workspace is not None and state_path and lock:
-        write_state(state_path, {"url": link.url, "chat_id": args.chat_id,
-                                 "started": int(time.time())})
-        spawn_watcher(backend.name, service, args.chat_id,
-                      workspace / STATE_SUBDIR / f"{slug}.log")
+    started = time.time()
+    if not args.no_watch and paths is not None:
+        with state_guard(paths):
+            old = read_state(paths.state) if running else {}
+            chats = [str(c) for c in old.get("chats") or []]
+            if args.chat_id not in chats:
+                chats.append(args.chat_id)
+            started = float(old.get("started") or started)
+            write_state(paths.state, {"url": link.url, "chats": chats, "started": started})
+        if not running:
+            spawn_watcher(backend.name, service, args.chat_id, paths.log)
         watching = True
     return {"status": "pending", "url": link.url, **base, "watching": watching,
-            "wait_minutes": WAIT_LIMIT_S // SEC_PER_MIN}
+            "wait_minutes": minutes_left(started) if watching else WAIT_LIMIT_S // SEC_PER_MIN}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1109,11 +1326,12 @@ def main(argv: list[str] | None = None) -> int:
         handler = {"find": cmd_find, "link": cmd_link, "status": cmd_status}[args.command]
         emit(handler(args, backend))
         return 0
-    except BackendError as error:
+    except Exception as error:  # noqa: BLE001 - любой сбой - JSON-ошибка, не трассировка
+        text = str(error) if isinstance(error, BackendError) else type(error).__name__
         if args.command == "watch":
-            LOG.error("сбой сторожа: %s", scrub(str(error)))
+            LOG.error("сбой сторожа: %s", scrub(text))
         else:
-            emit({"status": "error", "error": scrub(str(error))})
+            emit({"status": "error", "error": scrub(text)})
         return 1
 
 

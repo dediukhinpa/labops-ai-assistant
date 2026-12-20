@@ -20,6 +20,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -31,6 +33,8 @@ CHANNEL_MARK = "<channel"
 META_PREFIXES = ("<system-reminder", "<command-", "<local-command")
 ACTIONS = ("accept", "decline")
 DECLINE = {"action": "decline", "content": None}
+# Как часто проверять, жив ли родитель (оболочка хука или сам claude).
+PARENT_POLL_S = 1.0
 
 
 def message_text(content: object) -> str:
@@ -114,6 +118,8 @@ def decide(payload: dict[str, object]) -> dict[str, object]:
     body: dict[str, object] = {
         "chat_id": chat, "server": str(payload.get("mcp_server_name") or ""),
         "mode": mode, "message": str(payload.get("message") or ""),
+        # По pid плагин видит, что хук убит (ход прерван), и снимает вопрос.
+        "client_pid": os.getpid(),
     }
     if mode == "url" and payload.get("url"):
         body["url"] = str(payload["url"])
@@ -137,8 +143,18 @@ def render(decision: dict[str, object]) -> str:
     return json.dumps({"hookSpecificOutput": out}, ensure_ascii=False)
 
 
+def exit_with_parent() -> None:
+    """Выходит, как только родитель умер: хук не должен жить дольше своего хода."""
+    parent = os.getppid()
+    while True:
+        time.sleep(PARENT_POLL_S)
+        if os.getppid() != parent:
+            os._exit(0)
+
+
 def main() -> int:
     """Точка входа: всегда код 0, любая ошибка -> decline."""
+    threading.Thread(target=exit_with_parent, daemon=True).start()
     try:
         payload = json.load(sys.stdin)
         decision = decide(payload) if isinstance(payload, dict) else dict(DECLINE)

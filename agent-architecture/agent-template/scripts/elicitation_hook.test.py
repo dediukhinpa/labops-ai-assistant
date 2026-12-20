@@ -10,7 +10,8 @@ import sys
 import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -40,7 +41,7 @@ def queued(text: str) -> dict[str, object]:
 class Plugin:
     """Поддельный плагин: запоминает запросы, отвечает заданным JSON."""
 
-    def __init__(self, answer: dict[str, object], status: int = 200) -> None:
+    def __init__(self, answer: dict[str, object], status: int = 200, delay: float = 0) -> None:
         outer = self
         self.requests: list[tuple[dict[str, object], str | None]] = []
 
@@ -49,6 +50,7 @@ class Plugin:
                 size = int(self.headers.get("Content-Length", 0))
                 outer.requests.append((json.loads(self.rfile.read(size)),
                                        self.headers.get("Authorization")))
+                time.sleep(delay)
                 self.send_response(status)
                 self.end_headers()
                 self.wfile.write(json.dumps(answer).encode())
@@ -56,7 +58,7 @@ class Plugin:
             def log_message(self, *args: object) -> None:
                 pass
 
-        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -99,6 +101,7 @@ class HookTests(unittest.TestCase):
         body, auth = plugin.requests[0]
         self.assertEqual(rc, 0)
         self.assertEqual(auth, f"Bearer {TOKEN}")
+        self.assertIsInstance(body.pop("client_pid"), int)
         self.assertEqual(body, {"chat_id": CHAT, "server": "svc", "mode": "url",
                                 "message": "Подтвердить?", "url": "https://x.test/a"})
         self.assertEqual(out["hookSpecificOutput"]["action"], "accept")
@@ -169,6 +172,78 @@ class HookTests(unittest.TestCase):
                                    env_extra={"AGENT_WORKSPACE": str(ws)})
         self.assertEqual(rc, 0)
         self.assertEqual(out["hookSpecificOutput"]["content"], {"a": 1})
+
+    def start_wrapper(self, plugin: Plugin) -> subprocess.Popen[str]:
+        ws = self.dir / "ws2"
+        (ws / "scripts").mkdir(parents=True)
+        (ws / "scripts" / "elicitation_hook.py").write_text(SCRIPT.read_text())
+        (ws / "scripts" / "reply_guard.py").write_text((HERE / "reply_guard.py").read_text())
+        env = dict(os.environ, AGENT_WORKSPACE=str(ws), TELEGRAM_WEBHOOK_PORT=str(plugin.port),
+                   TELEGRAM_WEBHOOK_TOKEN=TOKEN)
+        proc = subprocess.Popen(["bash", str(WRAPPER)], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                env=env)
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(self.payload()))
+        proc.stdin.close()
+        deadline = time.time() + 15
+        while time.time() < deadline and not plugin.requests:
+            time.sleep(0.05)
+        self.assertTrue(plugin.requests, "хук не дошёл до плагина")
+        return proc
+
+    def test_killing_wrapper_kills_python_with_it(self) -> None:
+        self.write([user(channel())])
+        plugin = Plugin({"action": "accept", "content": None}, delay=30)
+        self.addCleanup(plugin.close)
+        proc = self.start_wrapper(plugin)
+        # Оболочка заменена python (exec), и pid в запросе - pid самого процесса хука.
+        self.assertEqual(plugin.requests[0][0]["client_pid"], proc.pid)
+        cmdline = Path(f"/proc/{proc.pid}/cmdline").read_bytes()
+        self.assertIn(b"elicitation_hook.py", cmdline)
+        proc.kill()
+        proc.wait(timeout=5)
+        self.assertFalse(Path(f"/proc/{proc.pid}").exists())
+
+    def test_python_exits_when_parent_dies(self) -> None:
+        self.write([user(channel())])
+        plugin = Plugin({"action": "accept", "content": None}, delay=30)
+        self.addCleanup(plugin.close)
+        launcher = (
+            "import subprocess, sys, os\n"
+            "p = subprocess.Popen([sys.executable, sys.argv[1]], stdin=subprocess.PIPE,\n"
+            "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            f"p.stdin.write({json.dumps(json.dumps(self.payload()))}.encode())\n"
+            "p.stdin.close()\n"
+            "print(p.pid, flush=True)\n"
+            "import time; time.sleep(60)\n"
+        )
+        env = dict(os.environ, TELEGRAM_WEBHOOK_PORT=str(plugin.port),
+                   TELEGRAM_WEBHOOK_TOKEN=TOKEN)
+        parent = subprocess.Popen([sys.executable, "-c", launcher, str(SCRIPT)], env=env,
+                                  stdout=subprocess.PIPE, text=True)
+        assert parent.stdout is not None
+        child = int(parent.stdout.readline())
+        deadline = time.time() + 15
+        while time.time() < deadline and not plugin.requests:
+            time.sleep(0.05)
+        self.assertTrue(plugin.requests)
+        parent.kill()
+        parent.wait(timeout=5)
+        deadline = time.time() + 6
+        while time.time() < deadline and Path(f"/proc/{child}").exists():
+            try:
+                if Path(f"/proc/{child}/stat").read_text().split()[2] == "Z":
+                    break
+            except OSError:
+                break
+            time.sleep(0.1)
+        state = ""
+        try:
+            state = Path(f"/proc/{child}/stat").read_text().split()[2]
+        except OSError:
+            pass
+        self.assertIn(state, ("", "Z"))
 
 
 if __name__ == "__main__":

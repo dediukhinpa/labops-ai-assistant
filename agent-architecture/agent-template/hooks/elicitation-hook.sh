@@ -14,10 +14,11 @@ if [ ! -f "$HOOK" ]; then
     exit 0
 fi
 mkdir -p "$WS/logs"
-OUT=$(python3 "$HOOK" 2>>"$WS/logs/hooks.log") || OUT=""
-if [ -n "$OUT" ]; then
-    printf '%s\n' "$OUT"
-else
+if ! command -v python3 >/dev/null 2>&1; then
     echo "$DECLINE"
+    exit 0
 fi
-exit 0
+# exec: python занимает место оболочки, поэтому сигнал, убивающий хук (прерванный ход,
+# перезапуск сессии), убивает и python. Иначе он дожил бы до предела ответа (310 с) и
+# держал бы вопрос открытым. Любой сбой внутри python сам превращается в decline.
+exec python3 "$HOOK" 2>>"$WS/logs/hooks.log"
