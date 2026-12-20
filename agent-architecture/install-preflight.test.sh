@@ -65,6 +65,8 @@ cp "$HERE/orchestration/lib/ui.sh" "$REPO/orchestration/lib/ui.sh"
 # plugin.sh даёт clear_foreign_modules — без него install.sh упадёт на сорсе,
 # и тест решит, что шаг 0 сломан, хотя сломана как раз копия.
 cp "$HERE/orchestration/lib/plugin.sh" "$REPO/orchestration/lib/plugin.sh"
+# connect-port.sh даёт connect_port_install (порт 443 для прямых подключений): сорсится при старте.
+cp "$HERE/orchestration/lib/connect-port.sh" "$REPO/orchestration/lib/connect-port.sh"
 # voice-install.sh даёт voice_install (шаг «Голос»): install.sh сорсит его при старте.
 cp "$HERE/orchestration/lib/voice-install.sh" "$REPO/orchestration/lib/voice-install.sh"
 # proxy-install.sh даёт proxy_install (шаг «Прокси»): install.sh сорсит его при старте.

@@ -70,6 +70,9 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Правила sudoers и передача окружения, совместимые с sudo-rs (Ubuntu 26.04).
 # shellcheck source=orchestration/lib/sudo-compat.sh
 . "$REPO_DIR/orchestration/lib/sudo-compat.sh"
+# Помощник порта 443 для прямого подключения сервисов и его правило sudo.
+# shellcheck source=orchestration/lib/connect-port.sh
+. "$REPO_DIR/orchestration/lib/connect-port.sh"
 
 # Значки и цвета вывода — общие для всей установки, см. orchestration/lib/ui.sh.
 # shellcheck source=orchestration/lib/ui.sh
@@ -301,6 +304,43 @@ grant_agent_autostart() {
   $SUDO visudo -cf "$SUDOERS_TMP" 2>&1 | sed 's/^/    /' || true
   rm -f "$SUDOERS_TMP"
   return 1
+}
+
+# grant_connect_port <пользователь> — помощник порта 443 и правило sudo для прямого
+# подключения сервисов. Отдельно от автостарта: нет права — агент подключает сервисы прежним
+# путём (ChatGPT / claude.ai), ничего не ломается. Сбой не останавливает установку; итог
+# проверяется по факту в самом конце (connect_port_final_notice). Выключатель —
+# LABOPS_DIRECT_CONNECT=off. Возвращает 0, если право выдано или не нужно.
+grant_connect_port() {
+  local user="$1"
+  if [ "${LABOPS_DIRECT_CONNECT:-on}" = "off" ]; then
+    note "прямое подключение сервисов выключено (LABOPS_DIRECT_CONNECT=off)"
+    return 0
+  fi
+  if connect_port_install "$user" "$REPO_DIR/orchestration/labops-connect-port"; then
+    ok "порт 443 для прямого подключения сервисов: право выдано $user"
+    return 0
+  fi
+  warn "право на порт 443 не выдано — сервисы будут подключаться прежним путём (ChatGPT / claude.ai)"
+  return 1
+}
+
+# connect_port_final_notice — итоговое предупреждение в САМОМ конце установки. Проверяет
+# право по факту: на root-пути install.sh перезапускается от пользователя агентов, и только
+# этот прогон знает, работает ли у него sudo -n на помощника. Печатает ничего, если право
+# есть, прямое подключение выключено или установка идёт от root.
+connect_port_final_notice() {
+  [ "${LABOPS_DIRECT_CONNECT:-on}" = "off" ] && return 0
+  [ "$MODE" = "full" ] || return 0
+  [ "$(id -u)" -ne 0 ] || return 0
+  connect_port_granted && return 0
+  printf "  ${UI_WARN}Прямое подключение сервисов не включено: у %s нет права на порт 443.${UI_RESET}\n" \
+    "$(id -un)"
+  echo "  Агент продолжит подключать сервисы прежним путём (через ChatGPT / claude.ai)."
+  echo "  Чтобы включить прямое подключение, выполните от администратора сервера:"
+  printf "    ${UI_BOLD}sudo bash %s/orchestration/connect-port-setup.sh %s${UI_RESET}\n" \
+    "$REPO_DIR" "$(id -un)"
+  return 0
 }
 
 # run_voice_step <пользователь агентов> <его дом> — шаг «Голос». Выполняется один раз
@@ -568,6 +608,10 @@ if [ "$(id -u)" -eq 0 ] && [ "$MODE" != "test" ] && [ "${SKIP_USER_SETUP:-0}" !=
     fi
 
     grant_agent_autostart "$AGENT_OS_USER"
+    grant_connect_port "$AGENT_OS_USER" || true
+    # Под пользователем агентов sudo-пароля нет: второй раз право не выдаём, а итог
+    # (есть ли оно) проверит последняя строка установки.
+    export LABOPS_CONNECT_PORT_HANDLED=1
     # Под пользователем install.sh перезапустится и снова дойдёт до выдачи прав:
     # второй раз спрашивать не нужно, а sudo у нового пользователя нет вовсе.
     export LABOPS_AUTOSTART_GRANTED=1
@@ -686,6 +730,27 @@ if [ "$(id -u)" -ne 0 ] && [ "$MODE" = "full" ] && [ "${AUTOSTART:-1}" = "1" ] \
     else
       note "автозапуск не настроен — агент будет запущен, но не переживёт перезагрузку"
     fi
+  fi
+fi
+
+# ── 2b2. Порт 443 для прямого подключения сервисов ───────────────
+# Установка не от root: помощник и правило sudo ставим сейчас, пока оператор рядом и может
+# ввести пароль sudo. На root-пути это уже сделано выше (до перезапуска от пользователя
+# агентов). Право проверяется по факту; нет sudo или отказ — сервисы подключаются прежним
+# путём, установка продолжается.
+if [ "$(id -u)" -ne 0 ] && [ "$MODE" = "full" ] && [ "${LABOPS_DIRECT_CONNECT:-on}" != "off" ] \
+   && [ "${LABOPS_CONNECT_PORT_HANDLED:-0}" != "1" ]; then
+  if connect_port_granted && cmp -s "$REPO_DIR/orchestration/labops-connect-port" \
+       "$CONNECT_PORT_HELPER"; then
+    : # помощник той же версии и право уже есть
+  elif [ -z "$SUDO" ]; then
+    warn "нет sudo — порт 443 для прямого подключения сервисов не настроить"
+  else
+    say "2b2. Порт 443 для прямого подключения сервисов"
+    echo "  Чтобы человек подключал сервисы одной ссылкой (без ChatGPT / claude.ai), агенту нужно"
+    echo "  открывать порт 443 на короткое время. Ставим помощника $CONNECT_PORT_HELPER и даём"
+    echo "  пользователю $(id -un) право без пароля ровно на него (он только отдаёт сокет)."
+    grant_connect_port "$(id -un)" || true
   fi
 fi
 
@@ -1294,3 +1359,4 @@ if [ "$RUNTIME_ARCH" != "$REPO_DIR" ]; then
   echo "  Обновить агентов после git pull в $MONO_ROOT_NOW:"
   printf "    ${UI_BOLD}sudo %s${UI_RESET}\n" "$LABOPS_RUNTIME_HELPER"
 fi
+connect_port_final_notice
