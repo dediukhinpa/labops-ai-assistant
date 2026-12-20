@@ -2,10 +2,10 @@
 # Юнит-тест session-exec.sh (ветка claude): мост прямого подключения идёт вторым --mcp-config
 # и первый файл не теряется; нет файла моста, LABOPS_DIRECT_CONNECT=off или сбой сборки JSON —
 # аргументы как раньше. Подставной claude пишет свои аргументы в журнал; живых tmux и claude нет.
-set -uo pipefail
+set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/session exec.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf -- "${TMP:?}"' EXIT
 
 fail() { echo "FAIL: $1"; exit 1; }
 
@@ -32,7 +32,7 @@ STUB
 chmod +x "$TMP/bin/claude"
 export PATH="$TMP/bin:$PATH"
 
-run() { rm -f "$TMP/out.log"; ( unset LABOPS_DIRECT_BRIDGE; env "$@" bash "$HERE/session-exec.sh" "$AGENT" ) >/dev/null 2>&1; }
+run() { rm -f -- "${TMP:?}/out.log"; ( unset LABOPS_DIRECT_BRIDGE; env "$@" bash "$HERE/session-exec.sh" "$AGENT" ) >/dev/null 2>&1; }
 mcp_count() { grep -c '^ARG=--mcp-config$' "$TMP/out.log" || true; }
 
 # 1. Файла моста нет — как раньше: один --mcp-config, метки нет.

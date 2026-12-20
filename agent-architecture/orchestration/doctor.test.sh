@@ -9,7 +9,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOCTOR="$HERE/doctor.sh"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf -- "${TMP:?}"' EXIT
 # Настоящий /etc/needrestart машины, где идёт тест, вердикт не трогает: по умолчанию
 # needrestart «не установлен», сценарии защиты задают свой каталог.
 export NEEDRESTART_CONF_DIR="$TMP/no-needrestart"
@@ -590,7 +590,7 @@ else
   bad "direct: предел времени (код $rc)"; echo "    $out"
 fi
 
-rm -rf "$TMP/lab/developer/.claude/skills"
+rm -rf -- "${TMP:?}/lab/developer/.claude/skills"
 out="$(dc_run)" && rc=0 || rc=$?
 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -qF "навык не установлен"; then
   ok "direct: нет скрипта — заметка, без падения"
