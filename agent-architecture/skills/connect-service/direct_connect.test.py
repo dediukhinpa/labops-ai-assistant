@@ -1219,6 +1219,43 @@ class CommandTests(Env):
         self.assertEqual(store.get(KEY).shared, False)  # своё осталось своим
         self.assertEqual(store._load(KEY, True).refresh_token, self.shared_token)
 
+    def test_disconnect_own_expired_keeps_live_shared(self) -> None:
+        """Н1: у других агентов доступ остаётся, в ответе это видно."""
+        store = self.other_agent_shares()
+        own = store.owned(KEY)
+        own.state = "expired"
+        store.save(own)
+        out = self.run_cmd("disconnect")
+        self.assertEqual((out["scope"], out["still_shared"], out["affects"]), ("own", True, []))
+        self.assertEqual(store.get(KEY).refresh_token, self.shared_token)
+
+    def test_login_never_overwrites_live_shared(self) -> None:
+        """Н2: пока человек входил, другой агент поделился своим - его запись не трогаем."""
+        for own_before in (True, False):
+            store = self.other_agent_shares()
+            own = store.owned(KEY)
+            if own_before:
+                own.state = "expired"
+                store.save(own)
+            else:
+                store.delete(KEY)
+            fresh = kit.make_connection(self.svc, Store(self.tmp / "other", self.tmp / "ol"), KEY)
+            self.assertEqual(dc.complete_login(self.ctx, store, fresh), "connected")
+            self.assertEqual(store._load(KEY, True).refresh_token, self.shared_token)
+            self.assertEqual(store._load(KEY, False).refresh_token, fresh.refresh_token)
+            store.delete(KEY)
+            store.delete(KEY)
+
+    def test_login_renews_expired_shared(self) -> None:
+        store = self.connect(shared=True)
+        old = store.owned(KEY)
+        old.state = "expired"
+        store.save(old, shared=True)
+        fresh = kit.make_connection(self.svc, Store(self.tmp / "other", self.tmp / "ol"), KEY)
+        self.assertEqual(dc.complete_login(self.ctx, store, fresh), "connected")
+        self.assertEqual(store._load(KEY, True).refresh_token, fresh.refresh_token)
+        self.assertIsNone(store._load(KEY, False))
+
     def test_share_replace_revokes_previous_shared_key(self) -> None:
         """С --replace общее заменено, прежний ключ отозван у сервиса (И4)."""
         store = self.other_agent_shares()

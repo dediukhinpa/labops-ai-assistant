@@ -530,6 +530,36 @@ class ServeTest(unittest.TestCase):
         self.assertIn("Готово, вернитесь в Telegram".encode(), replies["second"])
         self.assertIn(b"404", replies.get("other", b"404"))  # чужой state страницы не получает
 
+    def test_foreign_state_does_not_hold_places_during_exchange(self) -> None:
+        """Н6: занятыми считаются только обмен и повтор с тем же state, чужие - нет."""
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def handler(params):
+            started.set()
+            release.wait(10)
+            return True, True
+
+        servers: list = []
+        real = dp._Server
+
+        def make(*args):
+            servers.append(real(*args))
+            return servers[-1]
+
+        with mock.patch.object(dp, "_Server", make):
+            run = Run(self, handler)
+            for state in ("good", "good", "zzz", "yyy"):
+                threading.Thread(target=get, args=(run.port, f"{PATH}?state={state}&code=a"),
+                                 daemon=True).start()
+                self.assertTrue(started.wait(5))
+            time.sleep(0.5)
+            with servers[0].lock:
+                busy = sorted(conn.busy for conn in servers[0].active.values())
+            self.assertEqual(busy, [False, False, True, True])
+            release.set()
+            run.join()
+
     def test_long_handler_is_not_cut_by_sweep_or_eviction(self) -> None:
         """Handler работает дольше предела соединения, вокруг 30 чужих — ответ всё равно придёт."""
         started = threading.Event()

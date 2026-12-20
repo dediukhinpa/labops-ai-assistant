@@ -27,6 +27,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -59,6 +60,7 @@ QUEUE_POLL_S = 0.2           # как часто ждущий места выз�
 MAX_TOOLS_PER_SERVICE = 300
 MAX_DESCRIPTION = 16_000     # символов; длиннее - обрезаем
 MAX_TOOL_BYTES = 64 * 1024   # весь инструмент; больше - пропускаем
+MAX_SERVICE_BYTES = 1024 * 1024  # все инструменты одного сервиса; дальше - пропускаем
 MAX_SCHEMA_DEPTH = 40
 TOOL_FIELDS = ("title", "description", "outputSchema", "annotations")
 BOOL_HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
@@ -138,9 +140,68 @@ def clean_schema(node: Any, depth: int = 0, identifier: bool = False) -> Any:
                 raise BadTool("hidden characters in an identifier")
             return node
         return clean_text(node)
+    if isinstance(node, float) and not math.isfinite(node):
+        raise BadTool("number is not finite")  # в JSON такого нет: испортило бы весь ответ
     if node is None or isinstance(node, (bool, int, float)):
         return node
     raise BadTool("unexpected value in schema")
+
+
+def json_size(value: Any) -> int:
+    """Размер JSON в байтах UTF-8 (одиночный суррогат в имени не роняет подсчёт)."""
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8", "surrogatepass"))
+
+
+def object_schema(schema: Any) -> dict[str, Any]:
+    """Проверенная схема объекта: такая, какую клиенты MCP не отвергнут.
+
+    Клиент отвергает ВЕСЬ список из-за одной неверной схемы, поэтому проверяем и вложенное:
+    ``properties`` - объект объектов, ``required`` - список строк. ``true`` как схема свойства
+    («любое значение») допустимо в JSON Schema и заменяется на равнозначное ``{}``.
+    """
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        raise BadTool("schema is not an object")
+    if json_size(schema) > MAX_TOOL_BYTES:  # до очистки: она дороже
+        raise BadTool("schema too large")
+    out: dict[str, Any] = clean_schema(schema)
+    if "properties" in out:
+        if not isinstance(out["properties"], dict):
+            raise BadTool("properties is not an object")
+        props = {name: {} if value is True else value
+                 for name, value in out["properties"].items()}
+        if not all(isinstance(value, dict) for value in props.values()):
+            raise BadTool("property schema is not an object")
+        out["properties"] = props
+    if "required" in out and not (isinstance(out["required"], list)
+                                  and all(isinstance(n, str) for n in out["required"])):
+        raise BadTool("required is not a list of names")
+    return out
+
+
+def short_text(text: str) -> str:
+    """Очищенный текст не длиннее предела; лишнее отрезается ДО очистки (она дороже)."""
+    return clean_text(text[:2 * MAX_DESCRIPTION])[:MAX_DESCRIPTION]
+
+
+def sanitize_tools(raw: list[Any], key: str) -> list[dict[str, Any]]:
+    """Список сервиса -> безопасный список для кэша: негодное и лишнее пропускается."""
+    kept: list[dict[str, Any]] = []
+    total = 0
+    for tool in raw:
+        if len(kept) >= MAX_TOOLS_PER_SERVICE:
+            break
+        try:
+            clean = sanitize_tool(tool)
+        except (BadTool, RecursionError):
+            continue
+        size = json_size(clean)
+        if total + size > MAX_SERVICE_BYTES:
+            continue
+        total += size
+        kept.append(clean)
+    if len(kept) < len(raw):
+        LOG.warning("инструменты %s: пропущено %d из %d", key, len(raw) - len(kept), len(raw))
+    return kept
 
 
 def sanitize_tool(tool: Any) -> dict[str, Any]:
@@ -152,25 +213,25 @@ def sanitize_tool(tool: Any) -> dict[str, Any]:
     """
     if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"]:
         raise BadTool("no name")
-    schema = tool.get("inputSchema")
-    if not isinstance(schema, dict) or schema.get("type") != "object":
-        raise BadTool("inputSchema is not an object")
-    out: dict[str, Any] = {"name": tool["name"], "inputSchema": clean_schema(schema)}
+    out: dict[str, Any] = {"name": tool["name"],
+                           "inputSchema": object_schema(tool.get("inputSchema"))}
     for field_name in ("title", "description"):
         value = tool.get(field_name)
         if isinstance(value, str):
-            out[field_name] = clean_text(value)[:MAX_DESCRIPTION]
-    output = tool.get("outputSchema")
-    if isinstance(output, dict) and output.get("type") == "object":
-        out["outputSchema"] = clean_schema(output)
+            out[field_name] = short_text(value)
+    if "outputSchema" in tool:
+        try:
+            out["outputSchema"] = object_schema(tool["outputSchema"])
+        except BadTool:
+            pass  # описание ответа необязательно: без него инструмент работает
     notes = tool.get("annotations")
     if isinstance(notes, dict):
         kept: dict[str, Any] = {h: notes[h] for h in BOOL_HINTS if isinstance(notes.get(h), bool)}
         if isinstance(notes.get("title"), str):
-            kept["title"] = clean_text(notes["title"])[:MAX_DESCRIPTION]
+            kept["title"] = short_text(notes["title"])
         if kept:
             out["annotations"] = kept
-    if len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > MAX_TOOL_BYTES:
+    if json_size(out) > MAX_TOOL_BYTES:
         raise BadTool("tool too large")
     return out
 
@@ -187,7 +248,8 @@ def public_name(key: str, tool: str, used: set[str]) -> str:
     salt = 0
     while True:
         if clean != raw or len(clean) > MAX_NAME_LEN or salt:
-            digest = hashlib.sha256(f"{raw}#{salt}".encode()).hexdigest()[:HASH_LEN]
+            seed = f"{raw}#{salt}".encode("utf-8", "surrogatepass")
+            digest = hashlib.sha256(seed).hexdigest()[:HASH_LEN]
             name = f"{clean[:MAX_NAME_LEN - HASH_LEN - 1]}_{digest}"
         if name not in used:
             used.add(name)
@@ -472,7 +534,12 @@ class Bridge:
     # --- вывод ---------------------------------------------------------------------------
     def send(self, obj: dict[str, Any]) -> None:
         """Одна строка JSON в stdout под замком (параллельные потоки не перемешиваются)."""
-        line = json.dumps(obj, separators=(",", ":"))
+        try:
+            line = json.dumps(obj, separators=(",", ":"), allow_nan=False)
+        except ValueError:  # бесконечность в ответе сервиса: такая строка - не JSON
+            obj = {"jsonrpc": "2.0", "id": obj.get("id"),
+                   "error": error_obj(ERR_INTERNAL, "the service sent an invalid number")}
+            line = json.dumps(obj, separators=(",", ":"))
         with self._out_lock:
             try:
                 self.out.write(line + "\n")
@@ -497,28 +564,19 @@ class Bridge:
 
     # --- инструменты ---------------------------------------------------------------------
     def build_tools(self) -> list[dict[str, Any]]:
-        """Список инструментов всех подключений из кэша на диске; обновляет карту имён."""
+        """Список инструментов всех подключений из кэша на диске; обновляет карту имён.
+
+        В кэше уже очищенный список (``refresh_tools``): очистка идёт в фоне, а не здесь, в
+        главном цикле, где она задержала бы отмену и ответы других сервисов.
+        """
         used: set[str] = set()
         names: dict[str, tuple[str, dict[str, Any]]] = {}
         tools: list[dict[str, Any]] = []
         for conn in self.store.list():
-            raw = self.store.load_tools(conn.key) or []
-            taken = skipped = 0
-            for tool in raw:
-                if taken >= MAX_TOOLS_PER_SERVICE:
-                    skipped += 1
-                    continue
-                try:
-                    clean = sanitize_tool(tool)
-                except BadTool:
-                    skipped += 1
-                    continue
-                taken += 1
-                name = public_name(conn.key, clean["name"], used)
-                names[name] = (conn.key, {"name": clean["name"]})
-                tools.append({**clean, "name": name})
-            if skipped:
-                LOG.warning("инструменты %s: пропущено %d из %d", conn.key, skipped, len(raw))
+            for tool in self.store.load_tools(conn.key) or []:
+                name = public_name(conn.key, tool["name"], used)
+                names[name] = (conn.key, {"name": tool["name"]})
+                tools.append({**tool, "name": name})
         with self._names_lock:
             self._names = names
         return tools
@@ -543,7 +601,7 @@ class Bridge:
     def refresh_tools(self, key: str) -> bool:
         """Спрашивает у сервиса список инструментов; True, если кэш изменился."""
         upstream = self._upstream(key)
-        tools: list[Any] = []
+        raw: list[Any] = []
         cursor: str | None = None
         for _ in range(MAX_PAGES):
             params = {"cursor": cursor} if cursor else {}
@@ -551,10 +609,11 @@ class Bridge:
             result = reply.get("result")
             if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
                 raise UpstreamError("service sent no tool list")
-            tools.extend(t for t in result["tools"] if isinstance(t, dict))
+            raw.extend(result["tools"])
             cursor = result.get("nextCursor")
             if not isinstance(cursor, str) or not cursor:
                 break
+        tools = sanitize_tools(raw, key)
         if self.store.load_tools(key) == tools:
             self.store.save_tools(key, tools)  # обновить метку времени
             return False

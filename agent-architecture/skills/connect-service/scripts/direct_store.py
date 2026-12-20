@@ -320,6 +320,18 @@ class Store:
         """Подключение: свое важнее общего (кроме истёкшего своего); нет - None."""
         return self._pick(self._load(key, False), self._load(key, True))
 
+    def owned(self, key: str) -> Connection | None:
+        """Запись, которую меняют и удаляют: своя в ЛЮБОМ состоянии, иначе общая.
+
+        Не ``get``: тот вместо истёкшей своей отдаёт живую общую, и «отключи» у одного агента
+        отозвало бы доступ у всех.
+        """
+        return self._load(key, False) or self._load(key, True)
+
+    def has_shared(self, key: str) -> bool:
+        """Есть ли общее подключение с таким именем."""
+        return self._load(key, True) is not None
+
     def list(self) -> list[Connection]:
         """Все подключения (свои и общие, свои вытесняют общие), по имени."""
         found: dict[bool, dict[str, Connection]] = {True: {}, False: {}}
@@ -370,7 +382,7 @@ class Store:
         Берёт ту же блокировку, что и обновление: идущее обновление закончится до удаления,
         а следующее увидит, что файла нет, и ничего не воскресит.
         """
-        conn = self.get(key)
+        conn = self.owned(key)
         if conn is None:
             return False
         with self._lock(key, conn.shared):
@@ -397,7 +409,7 @@ class Store:
         Returns:
             ``(подключение, отозвано)`` или None, если подключения нет.
         """
-        conn = self.get(key)
+        conn = self.owned(key)
         if conn is None:
             return None
         with self._lock(key, conn.shared):

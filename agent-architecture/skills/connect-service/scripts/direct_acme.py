@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from direct_page import MAX_CONNECTIONS, MAX_PER_ADDRESS, address_key
+from direct_page import MAX_PER_ADDRESS, address_key
 from direct_store import ensure_dir
 
 log = logging.getLogger("direct_acme")
@@ -74,6 +74,7 @@ ACME_IDENTIFIER_OID = "1.3.6.1.5.5.7.1.31"
 CHALLENGE_TYPE = "tls-alpn-01"
 CHALLENGE_HANDSHAKE_TIMEOUT = 5.0
 CHALLENGE_TICK = 0.3
+CHALLENGE_MAX_CONNECTIONS = 64    # больше, чем у страницы: вытеснения здесь нет
 USER_AGENT = "mcp-connect/1"
 PROBE_ADDRESS = "8.8.8.8"         # UDP connect без отправки: узнаём исходящий интерфейс
 PROBE_PORT = 53
@@ -625,7 +626,7 @@ class _ChallengeServer:
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.previous_timeout: float | None = None
-        # Открытые рукопожатия по адресам: те же пределы, что у страницы возврата.
+        # Открытые рукопожатия по адресам: предел адреса тот же, что у страницы возврата.
         self.lock = threading.Lock()
         self.per_address: dict[str, int] = {}
         self.total = 0
@@ -652,7 +653,8 @@ class _ChallengeServer:
                 continue
             key = address_key(str(addr[0])) if addr else ""
             with self.lock:
-                if self.total >= MAX_CONNECTIONS or self.per_address.get(key, 0) >= MAX_PER_ADDRESS:
+                if (self.total >= CHALLENGE_MAX_CONNECTIONS
+                        or self.per_address.get(key, 0) >= MAX_PER_ADDRESS):
                     key = ""  # сверх предела: закрываем сразу, потока не заводим
                 else:
                     self.per_address[key] = self.per_address.get(key, 0) + 1

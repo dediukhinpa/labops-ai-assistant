@@ -204,6 +204,7 @@ class _Server:
         self.done = threading.Event()
         self.failure: BaseException | None = None
         # Итог для повторов: состояние (state) верного возврата и страница, что ему дали.
+        self.running_state = ""              # state возврата, который сейчас у handler
         self.final_state = ""
         self.final_page: bytes | None = None
 
@@ -361,17 +362,22 @@ def _state_of(params: dict[str, list[str]]) -> str:
 def _decide(srv: _Server, conn_id: int, params: dict[str, list[str]]) -> bytes | None:
     """Зовёт handler под замком. Возвращает страницу итога или None (обычный 404).
 
-    Пока handler работает (и пока соединение ждёт его итога), соединение помечено занятым:
-    его не рвёт ни sweep, ни вытеснение. После срока (srv.closed) новых вызовов handler нет.
+    Пока handler работает, соединение помечено занятым: его не рвёт ни sweep, ни вытеснение.
+    Так же ждёт итога повтор с ТЕМ ЖЕ state; чужой запрос ждёт недолго и места не держит.
+    После срока (srv.closed) новых вызовов handler нет.
     Повтор с тем же state после итога (человек обновил страницу) получает ту же страницу,
     второго обмена кода нет; повтор во время обмена ждёт его итога.
     """
     state = _state_of(params)
-    srv.set_busy(conn_id, True)
-    if not srv.handler_lock.acquire(timeout=HANDLER_WAIT):
+    with srv.lock:
+        same_running = bool(state) and state == srv.running_state
+        srv.set_busy_locked(conn_id, same_running)
+    if not srv.handler_lock.acquire(
+            timeout=HANDLER_WAIT if same_running else CONNECTION_TIMEOUT):
         srv.set_busy(conn_id, False)
         return None
     try:
+        srv.set_busy(conn_id, True)
         with srv.lock:
             if srv.finished:
                 same = bool(state) and state == srv.final_state
@@ -381,6 +387,7 @@ def _decide(srv: _Server, conn_id: int, params: dict[str, list[str]]) -> bytes |
                 srv.set_busy_locked(conn_id, False)
                 return None
             srv.handler_idle.clear()
+            srv.running_state = state
         try:
             try:
                 outcome = srv.handler(params)
@@ -391,6 +398,7 @@ def _decide(srv: _Server, conn_id: int, params: dict[str, list[str]]) -> bytes |
                 finish, success = True, False
             page = (PAGE_OK if success else PAGE_FAIL) if finish else None
             with srv.lock:
+                srv.running_state = ""
                 if finish:
                     srv.finished = True
                     srv.final_state = state

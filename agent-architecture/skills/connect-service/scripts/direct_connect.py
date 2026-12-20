@@ -41,7 +41,7 @@ import connect_service as cs
 import direct_bridge
 import direct_oauth
 from direct_http import NetError, Transport
-from direct_store import Connection, Expired, SharedExists, Store
+from direct_store import STATE_EXPIRED, Connection, Expired, SharedExists, Store
 
 LOG = logging.getLogger("direct_connect")
 
@@ -599,16 +599,19 @@ def complete_login(ctx: Ctx, store: Store, conn: Connection) -> str:
     """Проверяет новый ключ в памяти и только затем кладёт в хранилище.
 
     Неудачная проверка не трогает прежнюю (истёкшую) запись, а оборванный процесс не
-    оставляет непроверенный ключ на диске. Прежнее общее подключение возвращается в общую
-    папку (общий доступ человек уже разрешал).
+    оставляет непроверенный ключ на диске. В общую папку ключ идёт, только если заменяет
+    истёкшее общее (общий доступ человек уже разрешал). Живое общее, которое появилось за
+    время входа, чужое: не трогаем, сохраняем своё.
     """
     tools = fetch_tools(TrialStore(conn), conn.key, ctx.transport, ctx.tools_budget_s)
     if tools is None:
         revoke_quietly(conn, ctx.transport)
         return cs.OUTCOME_ERROR
-    previous = store.get(conn.key)
+    previous = store.owned(conn.key)
+    renew_shared = (previous is not None and previous.shared
+                    and previous.state == STATE_EXPIRED)
     try:
-        store.save(conn, shared=bool(previous and previous.shared))
+        store.save(conn, shared=renew_shared)
         store.save_tools(conn.key, tools)
     except Exception as error:  # noqa: BLE001
         LOG.error("ключ не сохранён: %s", type(error).__name__)
@@ -877,7 +880,7 @@ def disconnect(args: Any, ctx: Ctx) -> dict[str, Any]:
     out: dict[str, Any] = {
         "status": "disconnected", "service": service_of(plan).public(), "revoked": revoked,
         "scope": "shared" if conn.shared else "own",
-        "still_shared": store.get(plan.key) is not None,
+        "still_shared": store.has_shared(plan.key),
         "affects": cs.lab_agents(ctx.agent_id) if conn.shared else []}
     if not revoked:
         out["note"] = UNREVOKED_NOTE

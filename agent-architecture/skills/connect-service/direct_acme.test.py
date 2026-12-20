@@ -437,7 +437,7 @@ class ChallengeTest(unittest.TestCase):
                     self.assertEqual(tls.selected_alpn_protocol(), da.ALPN_PROTOCOL)
 
     def test_challenge_server_total_limit(self) -> None:
-        """Всего не больше 16 рукопожатий, даже с многих адресов (С3)."""
+        """Предел на всех есть (С3), но 16 чужих соединений проверяющего не вытесняют (Н5)."""
         ident = {"type": "ip", "value": PUBLIC_IP}
         cert = da.make_challenge_cert(self.key, ident, "t.k", self.dir)
         listener = socket.socket()
@@ -449,10 +449,12 @@ class ChallengeTest(unittest.TestCase):
             base = threading.active_count()
             hanging = [socket.create_connection(("127.0.0.1", port), timeout=2,
                                                 source_address=(f"127.0.1.{n // 4}", 0))
-                       for n in range(40)]  # десять адресов по четыре
+                       for n in range(100)]  # 25 адресов по четыре
             self.addCleanup(lambda: [s.close() for s in hanging])
             time.sleep(1.0)
-            self.assertLessEqual(threading.active_count() - base, 16)  # MAX_CONNECTIONS
+            busy = threading.active_count() - base
+            self.assertGreater(busy, 16)
+            self.assertLessEqual(busy, da.CHALLENGE_MAX_CONNECTIONS)
 
 
 class FlowTest(unittest.TestCase):

@@ -426,6 +426,24 @@ class TokenTests(unittest.TestCase):
             self.store.access_token("testsvc")
         self.assertLessEqual(len(closed), 1)
 
+    def test_remove_takes_own_expired_not_live_shared(self) -> None:
+        """Н1: «отключи» у одного агента не отзывает живое общее подключение."""
+        self.store.share("testsvc")
+        shared = self.store.owned("testsvc")
+        own = tk.make_connection(self.svc, self.store)
+        own.state = ds.STATE_EXPIRED
+        self.store.save(own)
+        self.assertTrue(self.store.get("testsvc").shared)  # для работы берётся живое общее
+        revoked: list[str] = []
+        removed = self.store.remove("testsvc", lambda c: not revoked.append(c.refresh_token))
+        self.assertFalse(removed[0].shared)
+        self.assertEqual(revoked, [own.refresh_token])
+        self.assertTrue(self.store.has_shared("testsvc"))
+        self.assertEqual(self.store.get("testsvc").refresh_token, shared.refresh_token)
+        self.store.save(own)
+        self.assertTrue(self.store.delete("testsvc"))
+        self.assertTrue(self.store.has_shared("testsvc"))
+
     def test_invalid_client_drops_registration(self) -> None:
         """И3: сервис забыл клиента - регистрация удаляется, следующий вход регистрирует заново."""
         self.assertIsNotNone(self.store.load_client("testsvc", self.conn.redirect_uri))

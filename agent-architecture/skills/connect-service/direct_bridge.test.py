@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import queue
@@ -14,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "scripts"))
@@ -640,10 +642,56 @@ class SanitizeTests(Base):
     """И6 и С1: список инструментов сервиса проверяется и очищается."""
 
     def listed(self, tools: list[Any]) -> dict[str, dict[str, Any]]:
+        """Весь путь: ответ сервиса -> очистка -> кэш на диске -> список для агента."""
         self.connect()
-        self.store.save_tools("testsvc", tools)
+        self.svc.tools = tools
         bridge = br.Bridge(self.store, self.t, Pipe())
+        bridge.refresh_tools("testsvc")
         return {t["name"]: t for t in bridge.build_tools()}
+
+    def test_nested_schema_errors_do_not_hide_good_tools(self) -> None:
+        """Н3: клиент MCP отверг бы весь список из-за одной вложенной ошибки."""
+        def tool(name: str, **schema: Any) -> dict[str, Any]:
+            return {"name": name, "inputSchema": {"type": "object", **schema}}
+
+        bad = [tool("p1", properties="x"), tool("p2", properties=[]),
+               tool("p3", properties={"a": "x"}), tool("r1", required="a"),
+               tool("r2", required=[1]), tool("r3", required=None),
+               tool("inf", properties={"a": {"maximum": float("inf")}})]
+        any_value = tool("any", properties={"a": True})
+        bad_output = {**tool("out"), "outputSchema": {"type": "object", "properties": "x"}}
+        listed = self.listed([*bad, any_value, bad_output])
+        self.assertEqual(set(listed), {"testsvc__any", "testsvc__out"})
+        self.assertEqual(listed["testsvc__any"]["inputSchema"]["properties"], {"a": {}})
+        self.assertNotIn("outputSchema", listed["testsvc__out"])
+
+    def test_cache_is_clean_and_bounded(self) -> None:
+        """Н4: на диск идёт уже очищенный список не больше предела на сервис."""
+        big = [{"name": f"t{n}", "description": "a" * 15_000, "inputSchema": {"type": "object"}}
+               for n in range(100)]
+        self.listed([{"name": "x", "_meta": {"a": 1}, "inputSchema": {"type": "object"}}, *big])
+        cached = self.store.load_tools("testsvc") or []
+        self.assertNotIn("_meta", cached[0])
+        self.assertLess(len(json.dumps(cached)), br.MAX_SERVICE_BYTES * 1.1)
+        self.assertGreater(len(cached), 5)
+
+    def test_surrogate_in_name_does_not_hide_the_service(self) -> None:
+        odd = {"name": "bad\ud800name", "inputSchema": {"type": "object"}}
+        good = {"name": "good", "inputSchema": {"type": "object"}}
+        self.assertIn("testsvc__good", self.listed([odd, good]))
+
+    def test_huge_text_is_cut_before_cleaning(self) -> None:
+        with mock.patch.object(br, "clean_text", wraps=br.clean_text) as spy:
+            br.short_text("a" * 1_000_000)
+        self.assertEqual(len(spy.call_args.args[0]), 2 * br.MAX_DESCRIPTION)
+
+    def test_infinite_number_in_answer_is_an_error_not_broken_json(self) -> None:
+        out = io.StringIO()
+        br.Bridge(self.store, self.t, out).send(
+            {"jsonrpc": "2.0", "id": 7, "result": {"x": float("inf")}})
+        reply = json.loads(out.getvalue(), parse_constant=lambda c: self.fail(c))
+        self.assertEqual(reply["id"], 7)
+        self.assertIn("error", reply)
 
     def test_bad_tool_does_not_hide_good_ones(self) -> None:
         good = {"name": "good", "description": "d", "inputSchema": {"type": "object"}}
