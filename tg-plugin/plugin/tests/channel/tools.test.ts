@@ -593,4 +593,38 @@ describe('reply: ссылки в тексте доходят без искаже
     const sent = (await sendThroughSafeApi(`${filler}\n\n${LINKS[0]!}\n\n${filler}`)).join('')
     expect(sent.replace(/<[^>]+>/g, '')).toContain(LINKS[0]!)
   })
+
+  // Ссылка входа прямого подключения: длинные случайные client_id/state/code_challenge не должны
+  // приниматься за секреты и вырезаться; «-», «_» и «__» в state — не разметка.
+  const B43 = (head: string): string => (head + 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'.repeat(2)).slice(0, 43)
+  const OAUTH_STATES = [
+    B43('Zx9'),
+    B43('-q7'),
+    B43('_k3'),
+    `${B43('ab').slice(0, 20)}__${B43('cd').slice(0, 21)}`,
+    `${B43('ab').slice(0, 10)}-_-${B43('cd').slice(0, 30)}`,
+    B43('9__'),
+    `${B43('e').slice(0, 41)}__`,
+    '_'.repeat(5) + B43('f').slice(0, 38),
+  ]
+  const oauthLink = (state: string): string =>
+    'https://mcp.notion.com/authorize?response_type=code&client_id=Ab3dEf7hJk9mNp2q' +
+    '&redirect_uri=https%3A%2F%2F203.0.113.7%2Fconnect%2Fcallback' +
+    `&code_challenge=${B43('Cc')}&code_challenge_method=S256&state=${state}` +
+    '&resource=https%3A%2F%2Fmcp.notion.com%2Fmcp'
+
+  test('ссылка входа OAuth: голая и markdown, разные state, без искажений', async () => {
+    for (const state of OAUTH_STATES) {
+      const link = oauthLink(state)
+      const bare = (await sendThroughSafeApi(`Войдите: ${link}`)).join('')
+      expect(bare.replace(/<[^>]+>/g, '')).toContain(link.replace(/&/g, '&amp;'))
+      expect(bare).not.toContain('<i>')
+      expect(bare).not.toContain('<b>')
+      expect(bare).not.toContain('***')
+      const md = (await sendThroughSafeApi(`Нажмите [войти](${link})`)).join('')
+      expect(md).toContain(`href="${link.replace(/&/g, '&amp;')}"`)
+      expect(md).toContain('>войти</a>')
+      expect(md).not.toContain('***')
+    }
+  })
 })

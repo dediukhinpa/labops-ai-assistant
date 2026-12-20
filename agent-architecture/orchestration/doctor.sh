@@ -392,6 +392,80 @@ check_pii() {
   return 0
 }
 
+# ── Прямые подключения сервисов (R11) ────────────────────────────────────────
+# Данные даёт навык connect-service: `connect_service.py direct-status` печатает JSON
+# {"enabled","right","bridge","connections":[{"key","name","state","shared"}]}. Нет права у
+# помощника порта — это НЕ поломка: агент подключает сервисы прежним путём, поэтому
+# предупреждение без вердикта, код возврата не меняется. Любой сбой (нет скрипта, старый
+# скрипт без команды, битый JSON, предел времени) — только заметка. В вывод идут лишь
+# перечисленные поля, очищенные от управляющих символов и ограниченные по длине.
+DIRECT_STATUS_TIMEOUT="${DIRECT_STATUS_TIMEOUT:-10}"
+DIRECT_NAME_MAX=60
+DIRECT_CONN_MAX=20
+check_direct_connect() {
+  local script="$AGENT_WS/skills/connect-service/scripts/connect_service.py"
+  local raw parsed line kind a b user
+  if [ ! -f "$script" ]; then
+    add_note "прямые подключения сервисов: навык не установлен — прежний путь"
+    return 0
+  fi
+  raw="$(AGENT_WORKSPACE="$AGENT_WS" AGENT_ID="$AGENT" CLAUDE_LAB="$CLAUDE_LAB" \
+    timeout -k 1 "$DIRECT_STATUS_TIMEOUT" python3 "$script" direct-status 2>/dev/null)" \
+    || { add_note "прямые подключения: статус недоступен (старая версия навыка или сбой)"
+         return 0; }
+  parsed="$(printf '%s' "$raw" | python3 -I -c '
+import json, sys, unicodedata
+name_max, conn_max = int(sys.argv[1]), int(sys.argv[2])
+def clean(v, n):
+    t = "".join(c if unicodedata.category(c)[0] != "C" else " " for c in str(v))
+    return " ".join(t.split())[:n]
+d = json.loads(sys.stdin.read())
+if not isinstance(d, dict):
+    raise SystemExit(1)
+print("ENABLED\t" + ("1" if d.get("enabled") is True else "0"))
+r = d.get("right")
+print("RIGHT\t" + (r if r in ("ok", "missing") else "unknown"))
+conns = d.get("connections")
+for c in (conns if isinstance(conns, list) else [])[:conn_max]:
+    if not isinstance(c, dict):
+        continue
+    st = c.get("state")
+    st = st if st in ("active", "expired") else "unknown"
+    nm = clean(c.get("name", ""), name_max) or "сервис"
+    print("CONN\t" + st + "\t" + nm + "\t" + ("1" if c.get("shared") is True else "0"))
+' "$DIRECT_NAME_MAX" "$DIRECT_CONN_MAX" 2>/dev/null)" \
+    || { add_note "прямые подключения: ответ статуса не разобран"; return 0; }
+  [ -n "$parsed" ] || { add_note "прямые подключения: ответ статуса пуст"; return 0; }
+  local enabled=0 right=unknown
+  while IFS=$'\t' read -r kind a b _; do
+    case "$kind" in
+      ENABLED) enabled="$a" ;;
+      RIGHT)   right="$a" ;;
+    esac
+  done <<< "$parsed"
+  if [ "$enabled" != "1" ]; then
+    add_note "прямые подключения сервисов выключены"
+    return 0
+  fi
+  if [ "$right" = "missing" ]; then
+    user="${AGENT_OS_USER:-$(id -un 2>/dev/null || echo agent)}"
+    add_warn "прямое подключение сервисов не включено: у помощника порта нет права. Сервисы \
+подключаются прежним путём — это не поломка. Включить: \
+sudo bash $SCRIPT_DIR/connect-port-setup.sh $user"
+  elif [ "$right" != "ok" ]; then
+    add_note "прямые подключения: право помощника порта не определено"
+  fi
+  while IFS=$'\t' read -r kind a b _; do
+    [ "$kind" = "CONN" ] || continue
+    case "$a" in
+      expired) add_warn "$b: вход истёк, попросите агента прислать новую ссылку" ;;
+      active)  add_note "прямое подключение: $b — активно" ;;
+      *)       add_note "прямое подключение: $b — состояние неизвестно" ;;
+    esac
+  done <<< "$parsed"
+  return 0
+}
+
 # ── Codex: вход в ChatGPT и живость драйвера ─────────────────────────────────
 check_codex_login() {
   case "$(codex_auth_state "$AGENT")" in
@@ -491,6 +565,7 @@ if [ "$DOCTOR_HARNESS" = "codex" ]; then
   check_second_brain
   check_consolidation
   check_pii
+  check_direct_connect
 else
 check_credentials
 check_unit
@@ -500,6 +575,7 @@ check_plumbing
 check_second_brain
 check_consolidation
 check_pii
+check_direct_connect
 fi
 
 # ── Вердикт ──────────────────────────────────────────────────────────────────

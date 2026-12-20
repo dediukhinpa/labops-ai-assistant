@@ -3,8 +3,8 @@
 
 import type { ElicitationRequest, ElicitationResult } from '../../channel/elicitation.js'
 import { createHash } from 'crypto'
-import { readFileSync } from 'fs'
-import { join } from 'path'
+import { existsSync, readdirSync, readFileSync } from 'fs'
+import { dirname, join } from 'path'
 
 import type { Logger } from '../../log.js'
 import { ClaudeHookPayloadSchema } from '../../schemas.js'
@@ -163,11 +163,88 @@ export const CODEX_CHANNEL_INSTRUCTIONS = [
   'choices as buttons.',
 ].join('\n')
 
-/** Окружение для codex app-server: без секретов плагина, с токеном MCP канала. */
-export function codexChildEnv(env: NodeJS.ProcessEnv, channelToken: string): NodeJS.ProcessEnv {
+/** Выключатель прямого подключения сервисов (значение off). */
+export const DIRECT_CONNECT_ENV = 'LABOPS_DIRECT_CONNECT'
+/** Метка для агента: в сессии есть мост прямого подключения. */
+export const DIRECT_BRIDGE_ENV = 'LABOPS_DIRECT_BRIDGE'
+/** Имя MCP-сервера моста в настройках codex. */
+export const DIRECT_BRIDGE_SERVER = 'connect'
+/** Путь моста внутри рабочей папки агента. */
+const DIRECT_BRIDGE_REL = join('skills', 'connect-service', 'scripts', 'direct_bridge.py')
+/** Подпуть папки с ключами прямых подключений (в рабочей папке и в общей части роя). */
+const DIRECT_SECRETS_DIR = 'connect-direct'
+
+/** Запуск моста: команда и аргументы для `mcp_servers.connect`. */
+export interface BridgeSpec {
+  command: string
+  args: string[]
+}
+
+/** Папка роя: CLAUDE_LAB, иначе два уровня вверх от рабочей папки (`<lab>/<agent>/.claude`). */
+export function labDir(workspace: string, env: NodeJS.ProcessEnv): string {
+  const fromEnv = env.CLAUDE_LAB
+  if (fromEnv !== undefined && fromEnv !== '') return fromEnv
+  return dirname(dirname(workspace))
+}
+
+/** Есть ли в папке хотя бы один файл `*.json`; ошибка чтения — нет. */
+function hasJsonConnection(dir: string): boolean {
+  try {
+    return readdirSync(dir).some(name => name.endsWith('.json'))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Умеет ли эта сессия мост: файл моста есть и выключатель не off. Подключений ещё может не быть:
+ * по этому признаку агент решает, предлагать ли прямой путь для первого сервиса.
+ *
+ * @param workspace Рабочая папка агента.
+ * @param env Окружение плагина.
+ */
+export function directBridgeAvailable(workspace: string, env: NodeJS.ProcessEnv): boolean {
+  return env[DIRECT_CONNECT_ENV] !== 'off' && existsSync(join(workspace, DIRECT_BRIDGE_REL))
+}
+
+/**
+ * Нужен ли мост прямого подключения: файл моста есть, выключатель не off и есть хоть одно
+ * подключение (личное или общее). Проверка идёт при каждом вызове: после подключения сервиса
+ * app-server перезапускается, и мост должен появиться. Истёкшее подключение тоже считается:
+ * мост сообщит о новой ссылке. Любой сбой чтения — моста нет.
+ *
+ * @param workspace Рабочая папка агента.
+ * @param env Окружение плагина.
+ * @returns Описание запуска моста или undefined.
+ */
+export function directBridgeSpec(
+  workspace: string,
+  env: NodeJS.ProcessEnv,
+): BridgeSpec | undefined {
+  if (!directBridgeAvailable(workspace, env)) return undefined
+  const bridge = join(workspace, DIRECT_BRIDGE_REL)
+  const lab = labDir(workspace, env)
+  const found =
+    hasJsonConnection(join(workspace, 'secrets', DIRECT_SECRETS_DIR)) ||
+    hasJsonConnection(join(lab, 'shared', 'secrets', DIRECT_SECRETS_DIR))
+  if (!found) return undefined
+  return { command: 'python3', args: [bridge, '--workspace', workspace, '--lab', lab] }
+}
+
+/**
+ * Окружение для codex app-server: без секретов плагина, с токеном MCP канала. Метка моста
+ * ставится, когда сессия его умеет (directBridgeAvailable), иначе унаследованная убирается.
+ */
+export function codexChildEnv(
+  env: NodeJS.ProcessEnv,
+  channelToken: string,
+  bridgeAvailable = false,
+): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...env }
   for (const key of SECRETS_NOT_FOR_CODEX) delete out[key]
   out[CHANNEL_TOKEN_ENV] = channelToken
+  delete out[DIRECT_BRIDGE_ENV]
+  if (bridgeAvailable) out[DIRECT_BRIDGE_ENV] = '1'
   return out
 }
 
@@ -175,7 +252,12 @@ export function codexChildEnv(env: NodeJS.ProcessEnv, channelToken: string): Nod
  * Аргументы app-server: MCP канала по HTTP на внутреннем порту плагина. Через прокси (норма)
  * аргументы прежние; напрямую — плюс адрес бэкенда вместо pii-proxy для провайдера агента.
  */
-export function appServerArgs(host: string, port: number, mode: PiiMode = 'proxy'): string[] {
+export function appServerArgs(
+  host: string,
+  port: number,
+  mode: PiiMode = 'proxy',
+  bridge?: BridgeSpec,
+): string[] {
   const url = `http://${host}:${port}${MCP_HTTP_PATH}`
   const args = [
     'app-server',
@@ -187,6 +269,11 @@ export function appServerArgs(host: string, port: number, mode: PiiMode = 'proxy
   if (mode === 'direct') {
     const key = `model_providers.${PII_MODEL_PROVIDER}.base_url`
     args.push('-c', `${key}=${JSON.stringify(DIRECT_BACKEND_URL)}`)
+  }
+  if (bridge !== undefined) {
+    const base = `mcp_servers.${DIRECT_BRIDGE_SERVER}`
+    args.push('-c', `${base}.command=${JSON.stringify(bridge.command)}`)
+    args.push('-c', `${base}.args=${JSON.stringify(bridge.args)}`)
   }
   return args
 }
@@ -233,7 +320,6 @@ export interface CodexBootstrapDeps {
 export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
   const env = deps.env ?? process.env
   const bin = env[CODEX_BIN_ENV] !== undefined && env[CODEX_BIN_ENV] !== '' ? env[CODEX_BIN_ENV] : 'codex'
-  const childEnv = codexChildEnv(env, deps.channelToken)
   const modeFile = env[PII_MODE_FILE_ENV] ?? ''
   const turnStallMs = turnStallFromEnv(env)
   const itemStallMs = itemStallFromEnv(env)
@@ -243,6 +329,7 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
   const rotateEveryTurns = rotateTurnsFromEnv(env)
   const rotateAtBytes = rotateBytesFromEnv(env)
   const codexHome = env.CODEX_HOME ?? ''
+  const childEnv = codexChildEnv(env, deps.channelToken)
   const hookCommand = env[REQUIRED_HOOK_ENV]?.trim() ?? ''
   let driver: CodexDriver | undefined
   driver = new CodexDriver({
@@ -269,14 +356,22 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
     ...(rotateEveryTurns !== undefined ? { rotateEveryTurns } : {}),
     ...(rotateAtBytes !== undefined ? { rotateAtBytes } : {}),
     ...(modeFile !== '' ? { piiMode: piiModeReader(modeFile) } : {}),
-    connect: mode =>
-      spawnAppServer({
+    connect: mode => {
+      // Мост проверяется при каждом запуске app-server: после подключения сервиса он
+      // перезапускается, и мост должен появиться (или пропасть при выключателе).
+      const bridge = directBridgeSpec(deps.workspace, env)
+      return spawnAppServer({
         bin,
-        args: appServerArgs(deps.webhookHost, deps.webhookPort, mode),
+        args: appServerArgs(deps.webhookHost, deps.webhookPort, mode, bridge),
         cwd: deps.workspace,
-        env: childEnv,
+        env: codexChildEnv(
+          env,
+          deps.channelToken,
+          directBridgeAvailable(deps.workspace, env),
+        ),
         onStderr: line => deps.log.debug('codex', { line: line.slice(0, 500) }),
-      }),
+      })
+    },
     effects: {
       status: async payload => {
         const parsed = ClaudeHookPayloadSchema.safeParse(payload)
