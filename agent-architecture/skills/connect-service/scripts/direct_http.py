@@ -44,6 +44,12 @@ NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
 SIXTO4_NET = ipaddress.ip_network("2002::/16")
 TEREDO_NET = ipaddress.ip_network("2001::/32")
 V4_COMPAT_NET = ipaddress.ip_network("::/96")
+# Специальные сети, которые ipaddress (Python 3.12) ещё считает глобальными: запрещаем явно.
+BLOCKED_NETS = tuple(ipaddress.ip_network(net) for net in (
+    "fec0::/10",       # site-local IPv6 (устарел, но внутренний)
+    "3fff::/20",       # документационный диапазон IPv6 (RFC 9637)
+    "192.88.99.0/24",  # анонс 6to4-реле (устарел)
+))
 
 
 class NetError(Exception):
@@ -70,6 +76,8 @@ def is_public_address(address: str) -> bool:
 
 def _public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Проверка одного разобранного адреса."""
+    if any(ip in net for net in BLOCKED_NETS):
+        return False
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
             return _public(ip.ipv4_mapped)
@@ -151,6 +159,12 @@ class _Guard:
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+    def abort(self) -> None:
+        """Рвёт сокеты, не закрывая объекты и не трогая замки буфера (можно из любого потока)."""
+        with self._lock:
+            for sock in self._socks:
+                self._kill(sock)
 
     def cancel(self) -> None:
         """Снимает таймер (запрос закончен)."""
@@ -261,6 +275,14 @@ class Stream:
             raise self._fail()
         self._take(len(line))
         return bytes(line)
+
+    def abort(self) -> None:
+        """Обрывает чтение из ЧУЖОГО потока: только ``shutdown`` сокетов.
+
+        ``close()`` ждёт замок буфера, который держит читающий поток, а он спит в чтении:
+        закрывать должен сам читающий, когда чтение вернётся с обрывом.
+        """
+        self._guard.abort()
 
     def close(self) -> None:
         """Закрывает соединение и снимает таймер."""

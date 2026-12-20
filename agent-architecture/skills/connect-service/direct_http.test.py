@@ -35,7 +35,11 @@ class AddressTests(unittest.TestCase):
                    "100.64.0.1", "0.0.0.0", "224.0.0.1", "::1", "::", "fe80::1", "fc00::1",
                    "::ffff:10.0.0.1", "::ffff:127.0.0.1", "::ffff:169.254.169.254",
                    "64:ff9b::7f00:1", "64:ff9b::a00:1", "2002:7f00:1::1", "2002:a9fe:a9fe::1",
-                   "2001::1", "::10.0.0.1", "not-an-ip", ""]
+                   "2001::1", "::10.0.0.1", "not-an-ip", "",
+                   # С6: специальные сети, которые ipaddress считает глобальными
+                   "fec0::1", "feff::1", "3fff::1", "3fff:fff::1", "192.88.99.1",
+                   "::ffff:192.88.99.1", "64:ff9b::c058:6301",
+                   "2002:c058:6301::1"]
         for address in public:
             self.assertTrue(dh.is_public_address(address), address)
         for address in private:
@@ -46,30 +50,35 @@ class RulesTests(unittest.TestCase):
     """Правила адреса и DNS: до сокета дело не доходит."""
 
     def setUp(self) -> None:
-        patcher = mock.patch("socket.create_connection",
-                             side_effect=AssertionError("соединение не должно открываться"))
-        patcher.start()
+        patcher = mock.patch("socket.create_connection", side_effect=OSError("не должно быть"))
+        self.connect = patcher.start()
         self.addCleanup(patcher.stop)
+
+    def refused(self, message: str, *args: object, **kwargs: object) -> None:
+        """Запрос отвергнут ИМЕННО правилом (текст ошибки), а сокет не открывался (Т1)."""
+        with self.assertRaises(dh.NetError) as ctx:
+            dh.request(*args, **kwargs)  # type: ignore[arg-type]
+        self.assertEqual(str(ctx.exception), message)
+        self.connect.assert_not_called()
 
     def test_ssrf_addresses_refused(self) -> None:
         for address in ["127.0.0.1", "169.254.169.254", "::1", "::ffff:10.0.0.1",
                         "64:ff9b::7f00:1", "2002:7f00:1::1"]:
-            with self.assertRaises(dh.NetError, msg=address):
-                dh.request("GET", "https://mcp.test/x", HOSTS, transport=fake_dns(address))
+            self.refused("адрес сервера не публичный", "GET", "https://mcp.test/x", HOSTS,
+                         transport=fake_dns(address))
 
     def test_mixed_dns_answer_refused(self) -> None:
         for answer in (["8.8.8.8", "10.0.0.1"], ["10.0.0.1", "8.8.8.8"],
                        ["8.8.8.8", "::ffff:10.0.0.1"]):
-            with self.assertRaises(dh.NetError, msg=str(answer)):
-                dh.request("GET", "https://mcp.test/x", HOSTS, transport=fake_dns(*answer))
+            self.refused("адрес сервера не публичный", "GET", "https://mcp.test/x", HOSTS,
+                         transport=fake_dns(*answer))
 
     def test_empty_and_failing_dns(self) -> None:
         def boom(_h: str, _p: int) -> list[str]:
             raise OSError("dns")
         for resolver in (lambda _h, _p: [], boom):
-            with self.assertRaises(dh.NetError):
-                dh.request("GET", "https://mcp.test/x", HOSTS,
-                           transport=dh.Transport(resolver=resolver))
+            self.refused("не удалось определить адрес сервера", "GET", "https://mcp.test/x",
+                         HOSTS, transport=dh.Transport(resolver=resolver))
 
     def test_url_rules(self) -> None:
         bad = ["http://mcp.test/x", "https://mcp.test:8443/x", "https://u:p@mcp.test/x",
@@ -77,18 +86,25 @@ class RulesTests(unittest.TestCase):
                "ftp://mcp.test/x", "https://mcp.test/x y", "https://mcp.test/x\r\nHost: a",
                "https://[::1]/x", ""]
         for url in bad:
-            with self.assertRaises(dh.NetError, msg=url):
+            with self.assertRaises(dh.NetError, msg=url) as ctx:
                 dh.request("GET", url, HOSTS, transport=fake_dns("8.8.8.8"))
-        with self.assertRaises(dh.NetError):
-            dh.request("PUT", "https://mcp.test/x", HOSTS, transport=fake_dns("8.8.8.8"))
-        with self.assertRaises(dh.NetError):
-            dh.request("GET", "https://mcp.test/x", HOSTS, {"X": "a\r\nB: c"},
-                       transport=fake_dns("8.8.8.8"))
+            self.assertNotEqual(str(ctx.exception), "адрес сервера не публичный", url)
+        self.connect.assert_not_called()
+        self.refused("метод не разрешён", "PUT", "https://mcp.test/x", HOSTS,
+                     transport=fake_dns("8.8.8.8"))
+        self.refused("недопустимый заголовок", "GET", "https://mcp.test/x", HOSTS,
+                     {"X": "a\r\nB: c"}, transport=fake_dns("8.8.8.8"))
 
     def test_explicit_443_allowed_by_url_check(self) -> None:
         # Порт 443 в адресе допустим; дальше упираемся в подставной DNS с частным адресом.
+        self.refused("адрес сервера не публичный", "GET", "https://mcp.test:443/x", HOSTS,
+                     transport=fake_dns("10.0.0.1"))
+
+    def test_public_address_does_reach_the_socket(self) -> None:
+        """Контроль самого теста: публичный адрес доходит до сокета (его мы и подменили)."""
         with self.assertRaises(dh.NetError):
-            dh.request("GET", "https://mcp.test:443/x", HOSTS, transport=fake_dns("10.0.0.1"))
+            dh.request("GET", "https://mcp.test/x", HOSTS, transport=fake_dns("8.8.8.8"))
+        self.assertEqual(self.connect.call_count, 1)
 
 
 class LiveTests(unittest.TestCase):

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -13,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "scripts"))
@@ -133,6 +135,91 @@ class FileTests(unittest.TestCase):
         for secret in (conn.access_token, conn.refresh_token, conn.client_secret):
             self.assertNotIn(secret, text)
         self.assertEqual(mode(self.root / "ws/secrets/connect-direct/tools/demo.json"), 0o600)
+
+
+    def test_expired_own_does_not_hide_live_shared(self) -> None:
+        """М2: истёкшее своё не заслоняет живое общее."""
+        self.store.save(sample("same", access_token="shared-token"), shared=True)
+        self.store.save(sample("same", access_token="own-token", state="expired"))
+        got = self.store.get("same")
+        self.assertTrue(got.shared)
+        self.assertEqual(got.access_token, "shared-token")
+        self.assertEqual(self.store.access_token("same"), "shared-token")
+        self.assertTrue(self.store.list()[0].shared)
+        # Вход заново обновляет своё и снова важнее общего.
+        self.store.save(sample("same", access_token="new-own"))
+        self.assertEqual(self.store.get("same").access_token, "new-own")
+        self.assertEqual(self.store.access_token("same"), "new-own")
+
+    def test_expired_own_stays_when_shared_is_dead_or_absent(self) -> None:
+        self.store.save(sample("same", state="expired"))
+        self.assertFalse(self.store.get("same").shared)
+        self.store.save(sample("same", state="expired"), shared=True)
+        self.assertFalse(self.store.get("same").shared)
+        with self.assertRaises(ds.Expired):
+            self.store.access_token("same")
+
+    def test_share_refuses_to_replace_existing_shared(self) -> None:
+        """И4: чужое общее не затирается молча."""
+        self.store.save(sample("same", access_token="shared-token"), shared=True)
+        self.store.save(sample("same", access_token="mine"))
+        self.store.save_tools("same", [{"name": "t"}])
+        with self.assertRaises(ds.SharedExists):
+            self.store.share("same")
+        self.assertEqual(self.store._load("same", True).access_token, "shared-token")
+        self.assertEqual(self.store._load("same", False).access_token, "mine")
+
+    def test_share_replace_returns_previous(self) -> None:
+        self.store.save(sample("same", access_token="shared-token"), shared=True)
+        self.store.save(sample("same", access_token="mine"))
+        previous = self.store.share("same", replace=True)
+        self.assertEqual(previous.access_token, "shared-token")
+        self.assertTrue(previous.shared)
+        self.assertEqual(self.store.get("same").access_token, "mine")
+        self.assertTrue(self.store.get("same").shared)
+        self.assertIsNone(self.store._load("same", False))
+
+    def test_share_without_existing_returns_none(self) -> None:
+        self.store.save(sample())
+        self.assertIsNone(self.store.share("demo"))
+        self.store.save(sample("other"))
+        self.assertIsNone(self.store.share("other", replace=True))
+
+    def test_drop_client_removes_only_that_registration(self) -> None:
+        self.store.save_client("svc", "https://a/connect/callback", {"client_id": "a"})
+        self.store.save_client("svc", "https://b/connect/callback", {"client_id": "b"})
+        self.store.drop_client("svc", "https://a/connect/callback")
+        self.assertIsNone(self.store.load_client("svc", "https://a/connect/callback"))
+        self.assertEqual(self.store.load_client("svc", "https://b/connect/callback"),
+                         {"client_id": "b"})
+        self.store.drop_client("svc", "https://a/connect/callback")  # повтор безвреден
+        self.store.drop_client("nothing", "https://a/connect/callback")
+
+    def test_fsync_of_file_and_directory(self) -> None:
+        """Т4: и файл, и папка сбрасываются на диск."""
+        kinds: list[str] = []
+        real = os.fsync
+
+        def spy(fd: int) -> None:
+            kinds.append("dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            real(fd)
+
+        with mock.patch.object(os, "fsync", side_effect=spy):
+            self.store.save(sample())
+        self.assertIn("file", kinds)
+        self.assertIn("dir", kinds)
+        self.assertLess(kinds.index("file"), kinds.index("dir"))  # сначала данные, потом имя
+
+    def test_existing_folder_is_tightened_to_0700(self) -> None:
+        """Т5: уже существующая папка с широкими правами сужается."""
+        folder = self.root / "ws/secrets/connect-direct"
+        folder.mkdir(parents=True)
+        os.chmod(folder, 0o755)
+        self.store.save(sample())
+        self.assertEqual(mode(folder), 0o700)
+        os.chmod(folder, 0o755)
+        ds.ensure_dir(folder)
+        self.assertEqual(mode(folder), 0o700)
 
     def test_corrupt_file_is_not_a_connection(self) -> None:
         self.store.save(sample())
@@ -259,6 +346,99 @@ class TokenTests(unittest.TestCase):
         with self.assertRaises(dh.NetError):
             self.store.access_token("testsvc")
         self.assertEqual(self.path.read_bytes(), before)
+
+
+    def test_space_is_reserved_before_the_request(self) -> None:
+        """И8: нет места - сетевого запроса нет, ключ цел, ошибка временная."""
+        self.age(expires_at=time.time() - 5)
+        before = self.path.read_bytes()
+        with mock.patch.object(os, "posix_fallocate",
+                               side_effect=OSError(errno.ENOSPC, "no space")):
+            with self.assertRaises(dh.NetError):
+                self.store.access_token("testsvc")
+        self.assertEqual(self.refreshes(), 0)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual([p.name for p in self.path.parent.iterdir() if p.suffix == ".tmp"], [])
+        self.assertEqual(self.store.get("testsvc").state, "active")
+        # Место появилось - обновление проходит.
+        self.assertNotEqual(self.store.access_token("testsvc"), self.conn.access_token)
+        self.assertEqual(self.refreshes(), 1)
+
+    def test_reservation_happens_before_request_and_file_is_replaced_in_place(self) -> None:
+        self.age(expires_at=time.time() - 5)
+        real = os.posix_fallocate
+        seen: list[tuple[int, int]] = []
+
+        def spy(fd: int, offset: int, length: int) -> None:
+            seen.append((self.refreshes(), length))
+            real(fd, offset, length)
+
+        with mock.patch.object(os, "posix_fallocate", side_effect=spy):
+            fresh = self.store.access_token("testsvc")
+        self.assertEqual(len(seen), 1)
+        requests_before, length = seen[0]
+        self.assertEqual(requests_before, 0)  # запроса к сервису ещё не было
+        self.assertGreater(length, self.path.stat().st_size)
+        saved = json.loads(self.path.read_text())  # усечено до нужной длины, JSON цел
+        self.assertEqual(saved["access_token"], fresh)
+        self.assertEqual(mode(self.path), 0o600)
+        self.assertEqual([p.name for p in self.path.parent.iterdir() if p.suffix == ".tmp"], [])
+
+    def test_failed_refresh_leaves_no_temp_file(self) -> None:
+        self.age(expires_at=time.time() - 5)
+        self.svc.refresh_status = 503
+        with self.assertRaises(dh.NetError):
+            self.store.access_token("testsvc")
+        self.svc.refresh_status = None
+        self.svc.reject_refresh = True
+        with self.assertRaises(ds.Expired):
+            self.store.access_token("testsvc")
+        self.assertEqual([p.name for p in self.path.parent.iterdir() if p.suffix == ".tmp"], [])
+
+    def test_invalid_client_on_shared_connection_does_not_deadlock(self) -> None:
+        """Регистрация удаляется, пока держится блокировка общего подключения: не ждём себя."""
+        self.store.share("testsvc")
+        self.svc.clients.clear()
+        started = time.monotonic()
+        with mock.patch.object(ds, "LOCK_WAIT_S", 3), self.assertRaises(ds.Expired):
+            self.store.access_token("testsvc", rejected=self.conn.access_token)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertIsNone(self.store.load_client("testsvc", self.conn.redirect_uri))
+
+    def test_failed_write_closes_reserved_descriptor_once(self) -> None:
+        """Повторный close мог бы закрыть чужой файл другого потока моста."""
+        self.age(expires_at=time.time() - 5)
+        real, taken, closed = ds.reserve_space, [], []
+        real_close = os.close
+
+        def spy(path: Path, size: int) -> ds.Reserved:
+            taken.append(real(path, size))
+            return taken[-1]
+
+        def close(fd: int) -> None:
+            if taken and fd == taken[0].fd:
+                closed.append(fd)
+            real_close(fd)
+
+        with mock.patch.object(ds, "reserve_space", spy), \
+                mock.patch.object(ds.os, "replace", side_effect=OSError(errno.EIO, "x")), \
+                mock.patch.object(ds.os, "close", close), self.assertRaises(OSError):
+            self.store.access_token("testsvc")
+        self.assertLessEqual(len(closed), 1)
+
+    def test_invalid_client_drops_registration(self) -> None:
+        """И3: сервис забыл клиента - регистрация удаляется, следующий вход регистрирует заново."""
+        self.assertIsNotNone(self.store.load_client("testsvc", self.conn.redirect_uri))
+        self.svc.clients.clear()
+        with self.assertRaises(ds.Expired):
+            self.store.access_token("testsvc", rejected=self.conn.access_token)
+        self.assertIsNone(self.store.load_client("testsvc", self.conn.redirect_uri))
+
+    def test_invalid_grant_keeps_registration(self) -> None:
+        self.svc.reject_refresh = True
+        with self.assertRaises(ds.Expired):
+            self.store.access_token("testsvc", rejected=self.conn.access_token)
+        self.assertIsNotNone(self.store.load_client("testsvc", self.conn.redirect_uri))
 
     def test_unknown_connection(self) -> None:
         with self.assertRaises(ds.NotConnected):

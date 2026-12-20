@@ -12,8 +12,11 @@ MCP через ``direct_http``. Ключи читаются из файлов х
 * инструменты всех подключений (свои и общие) называются ``<key>__<tool>``: символы вне
   ``[A-Za-z0-9_-]`` заменены, длина <= 50, при замене или обрезке добавляется хэш;
 * раз в 2 с мост смотрит на папки подключений и сообщает ``list_changed``;
-* изменяющий вызов при сбое сети не повторяется; повторы только при 401 (один раз, с новым
-  ключом) и при потерянной сессии (404, одна новая сессия) - в обоих случаях запрос не выполнялся;
+* ``tools/call`` при сбое сети не повторяется НИКОГДА (пометка ``readOnlyHint`` приходит от
+  сервиса и не повод); повторы только при 401 (один раз, с новым ключом) и при потерянной
+  сессии (404, одна новая сессия) - в обоих случаях сервис явно отказал до выполнения;
+* описания инструментов сервиса - недоверенные данные: белый список полей, пределы размера,
+  удаление управляющих и невидимых символов (``sanitize_tool``); ответы вызовов не меняются;
 * умершее подключение: агент получает ``isError`` с просьбой сообщить человеку ОДИН раз.
 """
 
@@ -29,6 +32,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, TextIO
@@ -51,6 +55,18 @@ REFRESH_EVERY_S = 600.0
 RETRY_AFTER_FAIL_S = 30.0
 MAX_PARALLEL = 16
 MAX_PAGES = 20
+QUEUE_POLL_S = 0.2           # как часто ждущий места вызов проверяет отмену
+MAX_TOOLS_PER_SERVICE = 300
+MAX_DESCRIPTION = 16_000     # символов; длиннее - обрезаем
+MAX_TOOL_BYTES = 64 * 1024   # весь инструмент; больше - пропускаем
+MAX_SCHEMA_DEPTH = 40
+TOOL_FIELDS = ("title", "description", "outputSchema", "annotations")
+BOOL_HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+KEEP_CONTROL = "\n\t"
+STRIP_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co"})
+# Значения под этими ключами - идентификаторы: чистить их нельзя (разойдутся с именами
+# свойств), поэтому инструмент с невидимыми символами там пропускается целиком.
+IDENTIFIER_KEYS = frozenset({"enum", "const", "required"})
 INIT_TIMEOUT_S, LIST_TIMEOUT_S, CALL_TIMEOUT_S = 20.0, 30.0, 300.0
 REPLY_TIMEOUT_S = 10.0
 LIST_MAX_BYTES, CALL_MAX_BYTES = 8 * 1024 * 1024, 32 * 1024 * 1024
@@ -81,6 +97,82 @@ class UpstreamError(Exception):
 
 class Cancelled(Exception):
     """Вызов отменён клиентом."""
+
+
+class BadTool(Exception):
+    """Инструмент сервиса негоден или опасен: в список для агента не попадает."""
+
+
+def has_hidden(text: str) -> bool:
+    """Есть управляющие (кроме перевода строки и табуляции) или невидимые символы."""
+    return any(ch not in KEEP_CONTROL and unicodedata.category(ch) in STRIP_CATEGORIES
+               for ch in text)
+
+
+def clean_text(text: str) -> str:
+    """Убирает управляющие и невидимые символы (категории Cc кроме \\n и \\t, Cf, Cs, Co)."""
+    return "".join(ch for ch in text
+                   if ch in KEEP_CONTROL or unicodedata.category(ch) not in STRIP_CATEGORIES)
+
+
+def clean_schema(node: Any, depth: int = 0, identifier: bool = False) -> Any:
+    """Копия схемы без невидимых символов в строках.
+
+    Ключи словарей и значения под ``enum``/``const``/``required`` не правятся: невидимый
+    символ там - повод пропустить инструмент (``BadTool``).
+    """
+    if depth > MAX_SCHEMA_DEPTH:
+        raise BadTool("schema too deep")
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for name, value in node.items():
+            if not isinstance(name, str) or has_hidden(name):
+                raise BadTool("hidden characters in a key")
+            out[name] = clean_schema(value, depth + 1, identifier or name in IDENTIFIER_KEYS)
+        return out
+    if isinstance(node, list):
+        return [clean_schema(item, depth + 1, identifier) for item in node]
+    if isinstance(node, str):
+        if identifier:
+            if has_hidden(node):
+                raise BadTool("hidden characters in an identifier")
+            return node
+        return clean_text(node)
+    if node is None or isinstance(node, (bool, int, float)):
+        return node
+    raise BadTool("unexpected value in schema")
+
+
+def sanitize_tool(tool: Any) -> dict[str, Any]:
+    """Инструмент сервиса -> безопасный словарь для агента (белый список полей).
+
+    Raises:
+        BadTool: нет имени или ``inputSchema``-объекта, невидимые символы в идентификаторах,
+            слишком глубокая схема или инструмент больше ``MAX_TOOL_BYTES``.
+    """
+    if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"]:
+        raise BadTool("no name")
+    schema = tool.get("inputSchema")
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        raise BadTool("inputSchema is not an object")
+    out: dict[str, Any] = {"name": tool["name"], "inputSchema": clean_schema(schema)}
+    for field_name in ("title", "description"):
+        value = tool.get(field_name)
+        if isinstance(value, str):
+            out[field_name] = clean_text(value)[:MAX_DESCRIPTION]
+    output = tool.get("outputSchema")
+    if isinstance(output, dict) and output.get("type") == "object":
+        out["outputSchema"] = clean_schema(output)
+    notes = tool.get("annotations")
+    if isinstance(notes, dict):
+        kept: dict[str, Any] = {h: notes[h] for h in BOOL_HINTS if isinstance(notes.get(h), bool)}
+        if isinstance(notes.get("title"), str):
+            kept["title"] = clean_text(notes["title"])[:MAX_DESCRIPTION]
+        if kept:
+            out["annotations"] = kept
+    if len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > MAX_TOOL_BYTES:
+        raise BadTool("tool too large")
+    return out
 
 
 def public_name(key: str, tool: str, used: set[str]) -> str:
@@ -131,11 +223,11 @@ class CallState:
                 stream.close()
 
     def cancel(self) -> None:
-        """Отмена: закрыть поток, прервав чтение."""
+        """Отмена: оборвать сокеты потока. Закрывает его сам читающий поток (иначе - замок)."""
         with self._lock:
             self.cancelled.set()
             if self._stream is not None:
-                self._stream.close()
+                self._stream.abort()
 
 
 class Upstream:
@@ -161,8 +253,13 @@ class Upstream:
 
     def _post(self, payload: dict[str, Any], rid: int | None, timeout: float, max_bytes: int,
               state: CallState | None, on_notice: Callable[[dict[str, Any]], None] | None,
-              with_session: bool = True) -> dict[str, Any] | None:
-        """Один POST; 401 и потерянная сессия повторяются по разу. Ответ-сообщение или None."""
+              with_session: bool = True, retry_session: bool = True
+              ) -> dict[str, Any] | None:
+        """Один POST; 401 и потерянная сессия повторяются по разу. Ответ-сообщение или None.
+
+        ``retry_session=False`` нужен для ``notifications/initialized``: его шлёт
+        ``ensure_session`` под замком сессии, а восстановление сессии берёт тот же замок.
+        """
         token = self.store.access_token(self.key)
         retried_auth = retried_session = False
         body = json.dumps(payload).encode()
@@ -186,7 +283,7 @@ class Upstream:
                     token = self.store.access_token(self.key, rejected=token)
                     continue
                 if (status == HTTP_NOT_FOUND and used_session and with_session
-                        and not retried_session):
+                        and retry_session and not retried_session):
                     retried_session = True
                     stream.close()
                     self._drop_session(used_session)
@@ -227,7 +324,7 @@ class Upstream:
         """Тело JSON: одно сообщение или пакет."""
         try:
             data = json.loads(body.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as error:
+        except (ValueError, UnicodeDecodeError, RecursionError) as error:
             raise UpstreamError("service sent an unreadable answer") from error
         items = data if isinstance(data, list) else [data]
         return [m for m in items if isinstance(m, dict)]
@@ -298,7 +395,7 @@ class Upstream:
             self.ready = True
             try:
                 self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, None,
-                           INIT_TIMEOUT_S, LIST_MAX_BYTES, None, None)
+                           INIT_TIMEOUT_S, LIST_MAX_BYTES, None, None, retry_session=False)
             except (NetError, UpstreamError):
                 LOG.warning("initialized не доставлено: %s", self.key)
 
@@ -358,7 +455,7 @@ class Bridge:
         self.out = out or sys.stdout
         self.poll_s, self.refresh_every_s = poll_s, refresh_every_s
         self._out_lock = threading.Lock()
-        self._upstreams: dict[str, Upstream] = {}
+        self._upstreams: dict[str, tuple[float, Upstream]] = {}
         self._up_lock = threading.Lock()
         self._names: dict[str, tuple[str, dict[str, Any]]] = {}
         self._names_lock = threading.Lock()
@@ -405,21 +502,43 @@ class Bridge:
         names: dict[str, tuple[str, dict[str, Any]]] = {}
         tools: list[dict[str, Any]] = []
         for conn in self.store.list():
-            for tool in self.store.load_tools(conn.key) or []:
-                if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+            raw = self.store.load_tools(conn.key) or []
+            taken = skipped = 0
+            for tool in raw:
+                if taken >= MAX_TOOLS_PER_SERVICE:
+                    skipped += 1
                     continue
-                name = public_name(conn.key, tool["name"], used)
-                names[name] = (conn.key, tool)
-                tools.append({**tool, "name": name})
+                try:
+                    clean = sanitize_tool(tool)
+                except BadTool:
+                    skipped += 1
+                    continue
+                taken += 1
+                name = public_name(conn.key, clean["name"], used)
+                names[name] = (conn.key, {"name": clean["name"]})
+                tools.append({**clean, "name": name})
+            if skipped:
+                LOG.warning("инструменты %s: пропущено %d из %d", conn.key, skipped, len(raw))
         with self._names_lock:
             self._names = names
         return tools
 
     def _upstream(self, key: str) -> Upstream:
+        """Сессия подключения; при новом входе (другой ``created_at``) - новая сессия.
+
+        Старый ``Mcp-Session-Id`` не должен уходить вместе с новым ключом (возможно, от
+        другого аккаунта). Подключения нет - запись забывается.
+        """
+        conn = self.store.get(key)
         with self._up_lock:
-            if key not in self._upstreams:
-                self._upstreams[key] = Upstream(self.store, key, self.transport)
-            return self._upstreams[key]
+            if conn is None:
+                self._upstreams.pop(key, None)
+                return Upstream(self.store, key, self.transport)
+            held = self._upstreams.get(key)
+            if held is None or held[0] != conn.created_at:
+                held = (conn.created_at, Upstream(self.store, key, self.transport))
+                self._upstreams[key] = held
+            return held[1]
 
     def refresh_tools(self, key: str) -> bool:
         """Спрашивает у сервиса список инструментов; True, если кэш изменился."""
@@ -470,11 +589,21 @@ class Bridge:
                                     type(error).__name__)
                         self._next_try[key] = time.monotonic() + RETRY_AFTER_FAIL_S
                 if changed:
+                    # Свои правки кэша уже сообщены: слежение за папкой не должно повторять.
+                    self._signature = self.store.signature()
                     self._notify_changed()
+                self._forget_gone_upstreams()
             except Exception as error:  # noqa: BLE001 - фон не должен падать
                 LOG.warning("сбой фона: %s", type(error).__name__)
             self._wake.wait(self.poll_s)
             self._wake.clear()
+
+    def _forget_gone_upstreams(self) -> None:
+        """Забывает сессии удалённых подключений."""
+        alive = {conn.key for conn in self.store.list()}
+        with self._up_lock:
+            for key in [k for k in self._upstreams if k not in alive]:
+                del self._upstreams[key]
 
     def start_background(self) -> None:
         """Запуск фонового потока (один раз)."""
@@ -500,32 +629,27 @@ class Bridge:
             return {"__error__": error_obj(ERR_INVALID_PARAMS, "unknown tool")}
         key, tool = found
         state.key = key
-        read_only = (tool.get("annotations") or {}).get("readOnlyHint") is True
         upstream = self._upstream(key)
         body = {**params, "name": tool["name"]}
-        attempts = 2 if read_only else 1  # изменяющий вызов при сбое сети не повторяем
-        for attempt in range(attempts):
-            try:
-                reply = upstream.rpc("tools/call", body, CALL_TIMEOUT_S, CALL_MAX_BYTES, state,
-                                     self.send)
-            except Expired:
-                first = self.store.claim_expired_notice(key)
-                return text_result((EXPIRED_FIRST if first else EXPIRED_AGAIN).format(key=key))
-            except NotConnected:
-                return text_result(REMOVED.format(key=key))
-            except NetError:
-                if attempt + 1 < attempts and not state.cancelled.is_set():
-                    continue
-                return text_result(UNREACHABLE.format(key=key))
-            except UpstreamError:
-                return text_result(UPSTREAM_FAILED.format(key=key))
-            if "error" in reply and isinstance(reply["error"], dict):
-                err = reply["error"]
-                code = err.get("code") if isinstance(err.get("code"), int) else ERR_INTERNAL
-                return {"__error__": error_obj(code, str(err.get("message", ""))[:MAX_ERROR_TEXT])}
-            result = reply.get("result")
-            return result if isinstance(result, dict) else {}
-        return text_result(UNREACHABLE.format(key=key))
+        # tools/call не повторяется никогда: сервис мог выполнить запрос до обрыва.
+        try:
+            reply = upstream.rpc("tools/call", body, CALL_TIMEOUT_S, CALL_MAX_BYTES, state,
+                                 self.send)
+        except Expired:
+            first = self.store.claim_expired_notice(key)
+            return text_result((EXPIRED_FIRST if first else EXPIRED_AGAIN).format(key=key))
+        except NotConnected:
+            return text_result(REMOVED.format(key=key))
+        except NetError:
+            return text_result(UNREACHABLE.format(key=key))
+        except UpstreamError:
+            return text_result(UPSTREAM_FAILED.format(key=key))
+        if "error" in reply and isinstance(reply["error"], dict):
+            err = reply["error"]
+            code = err.get("code") if isinstance(err.get("code"), int) else ERR_INTERNAL
+            return {"__error__": error_obj(code, str(err.get("message", ""))[:MAX_ERROR_TEXT])}
+        result = reply.get("result")
+        return result if isinstance(result, dict) else {}
 
     def _cancel(self, params: dict[str, Any]) -> None:
         """notifications/cancelled от клиента: прервать поток и сказать сервису."""
@@ -569,16 +693,28 @@ class Bridge:
             self._reply(rid, {"tools": self.build_tools()})
             self._wake.set()
         elif method == "tools/call":
-            threading.Thread(target=self._call, args=(rid, params), daemon=True).start()
+            state = CallState()
+            self._inflight[repr(rid)] = state  # до старта потока: отмена может прийти сразу
+            threading.Thread(target=self._call, args=(rid, params, state), daemon=True).start()
         else:
             self._reply(rid, error=error_obj(ERR_METHOD, "Method not found"))
 
-    def _call(self, rid: Any, params: dict[str, Any]) -> None:
+    def _wait_place(self, state: CallState) -> bool:
+        """Ждёт место среди параллельных вызовов; отмена или стоп снимают ожидание."""
+        while not self._parallel.acquire(timeout=QUEUE_POLL_S):
+            if state.cancelled.is_set() or self._stop.is_set():
+                return False
+        if state.cancelled.is_set() or self._stop.is_set():
+            self._parallel.release()
+            return False
+        return True
+
+    def _call(self, rid: Any, params: dict[str, Any], state: CallState) -> None:
         """Обёртка: ``__error__`` из результата превращается в ошибку JSON-RPC."""
-        state = CallState()
         tag = repr(rid)
-        with self._parallel:
-            self._inflight[tag] = state
+        try:
+            if not self._wait_place(state):
+                return
             try:
                 result = self._run_call(params, state)
                 if state.cancelled.is_set():
@@ -593,7 +729,9 @@ class Bridge:
                 LOG.warning("вызов завершился сбоем: %s", type(error).__name__)
                 self._reply(rid, error=error_obj(ERR_INTERNAL, "internal error"))
             finally:
-                self._inflight.pop(tag, None)
+                self._parallel.release()
+        finally:
+            self._inflight.pop(tag, None)
 
     def serve(self, inp: Iterable[str]) -> None:
         """Главный цикл: строки из ``inp`` до конца потока."""

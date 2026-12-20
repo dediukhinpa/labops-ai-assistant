@@ -15,7 +15,9 @@ rename, fsync папки). Свой ключ важнее общего с тем
 
 from __future__ import annotations
 
+import errno
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -43,6 +45,12 @@ LOCK_WAIT_S = 90.0
 LOCK_POLL_S = 0.05
 STATE_ACTIVE, STATE_EXPIRED = "active", "expired"
 HIDDEN = "[скрыто]"
+CLIENT_LOCK = ".client"      # отдельная блокировка файла регистраций
+# Место под новый файл ключа резервируется ДО запроса обновления (И8): старый файл x4, не
+# меньше 16 КиБ. Хватает с запасом даже для ответа сервиса с очень длинными ключами.
+RESERVE_FACTOR, RESERVE_MIN_BYTES = 4, 16 * 1024
+# Секрет клиента, истекающий раньше, чем через сутки, считается негодным (И3).
+SECRET_EXPIRY_MARGIN_S = 86400.0
 
 
 class StoreError(Exception):
@@ -55,6 +63,10 @@ class Expired(StoreError):
 
 class NotConnected(StoreError):
     """Такого подключения нет."""
+
+
+class SharedExists(StoreError):
+    """Общее подключение с таким именем уже есть: заменять только с согласия человека."""
 
 
 @dataclass
@@ -142,16 +154,74 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def atomic_write(path: Path, data: dict[str, Any]) -> None:
-    """Пишет JSON атомарно: файл создаётся сразу с 0600, fsync файла и папки."""
+class Reserved:
+    """Заранее занятое место под будущий файл: временный файл рядом с целевым (И8)."""
+
+    def __init__(self, fd: int, tmp: Path) -> None:
+        self.fd, self.tmp = fd, tmp
+
+    def release(self) -> None:
+        """Отказ от резерва: закрыть и удалить временный файл."""
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(self.tmp)
+        except OSError:
+            pass
+
+
+def _tmp_path(path: Path) -> Path:
+    return path.parent / f".{path.name}.{os.getpid()}.{rnd.token_hex(4)}.tmp"
+
+
+def reserve_space(path: Path, size: int) -> Reserved:
+    """Создаёт временный файл рядом с ``path`` и занимает в нём ``size`` байт.
+
+    Raises:
+        OSError: места нет (ENOSPC и др.); временный файл при этом удалён.
+    """
     ensure_dir(path.parent)
-    tmp = path.parent / f".{path.name}.{os.getpid()}.{rnd.token_hex(4)}.tmp"
+    tmp = _tmp_path(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False)
-            handle.flush()
-            os.fsync(handle.fileno())
+        try:
+            os.posix_fallocate(fd, 0, size)
+        except OSError as error:
+            if error.errno not in (errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                raise
+            os.pwrite(fd, b"\0" * size, 0)  # файловая система без fallocate: пишем нули
+            os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return Reserved(fd, tmp)
+
+
+def atomic_write(path: Path, data: dict[str, Any], reserved: Reserved | None = None) -> None:
+    """Пишет JSON атомарно: файл создаётся сразу с 0600, fsync файла и папки.
+
+    С ``reserved`` данные пишутся в уже занятый файл (запись не упрётся в нехватку места),
+    затем усечение до нужной длины, fsync и rename.
+    """
+    payload = json.dumps(data).encode("ascii")  # ASCII: одиночные суррогаты не падают
+    if reserved is None:
+        ensure_dir(path.parent)
+        tmp = _tmp_path(path)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE)
+    else:
+        tmp, fd = reserved.tmp, reserved.fd
+    try:
+        view, written = memoryview(payload), 0
+        while written < len(payload):
+            written += os.pwrite(fd, view[written:], written)
+        os.ftruncate(fd, len(payload))
+        os.fsync(fd)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -159,6 +229,8 @@ def atomic_write(path: Path, data: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
+    finally:
+        os.close(fd)  # ровно один раз: номер мог уже достаться другому потоку
     _fsync_dir(path.parent)
 
 
@@ -199,11 +271,15 @@ class Store:
         return self._dir(shared) / f"{check_key(key)}.json"
 
     @contextmanager
-    def _lock(self, key: str, shared: bool) -> Iterator[None]:
-        """Взаимная блокировка файла подключения между процессами и потоками."""
+    def _lock(self, key: str, shared: bool, kind: str = "") -> Iterator[None]:
+        """Взаимная блокировка файла подключения между процессами и потоками.
+
+        ``kind`` разводит блокировки разных файлов одного сервиса: регистрация клиента
+        удаляется, пока держится блокировка общего подключения, и общая запирала бы сама себя.
+        """
         locks = self._dir(shared) / LOCKS_DIR
         ensure_dir(locks)
-        fd = os.open(locks / f"{check_key(key)}.lock", os.O_RDWR | os.O_CREAT, FILE_MODE)
+        fd = os.open(locks / f"{check_key(key)}{kind}.lock", os.O_RDWR | os.O_CREAT, FILE_MODE)
         try:
             until = time.monotonic() + LOCK_WAIT_S
             while True:
@@ -231,13 +307,22 @@ class Store:
             return None
 
     # --- чтение --------------------------------------------------------------------------
+    @staticmethod
+    def _pick(own: Connection | None, shared: Connection | None) -> Connection | None:
+        """Своё важнее общего, но истёкшее своё не заслоняет живое общее (М2)."""
+        if own is None:
+            return shared
+        if own.state == STATE_EXPIRED and shared is not None and shared.state == STATE_ACTIVE:
+            return shared
+        return own
+
     def get(self, key: str) -> Connection | None:
-        """Подключение: свое важнее общего; нет - None."""
-        return self._load(key, False) or self._load(key, True)
+        """Подключение: свое важнее общего (кроме истёкшего своего); нет - None."""
+        return self._pick(self._load(key, False), self._load(key, True))
 
     def list(self) -> list[Connection]:
         """Все подключения (свои и общие, свои вытесняют общие), по имени."""
-        found: dict[str, Connection] = {}
+        found: dict[bool, dict[str, Connection]] = {True: {}, False: {}}
         for shared in (True, False):
             folder = self._dir(shared)
             try:
@@ -250,12 +335,27 @@ class Store:
                     continue
                 conn = self._load(stem, shared)
                 if conn is not None:
-                    found[stem] = conn
-        return [found[k] for k in sorted(found)]
+                    found[shared][stem] = conn
+        keys = sorted(set(found[True]) | set(found[False]))
+        picked = (self._pick(found[False].get(k), found[True].get(k)) for k in keys)
+        return [conn for conn in picked if conn is not None]
 
-    def signature(self) -> tuple[tuple[str, bool, str], ...]:
-        """Состав подключений (имя, общее, состояние): меняется при добавлении и смерти."""
-        return tuple((c.key, c.shared, c.state) for c in self.list())
+    def _tools_digest(self, conn: Connection) -> str:
+        """Хэш СОДЕРЖИМОГО кэша инструментов (метка времени не в счёт); пусто - кэша нет."""
+        data = read_json(self._dir(conn.shared) / TOOLS_DIR / f"{conn.key}.json")
+        tools = data.get("tools") if data else None
+        if not isinstance(tools, list):
+            return ""
+        blob = json.dumps(tools, sort_keys=True).encode("ascii")
+        return hashlib.sha256(blob).hexdigest()
+
+    def signature(self) -> tuple[tuple[str, bool, str, str], ...]:
+        """Состав подключений и их инструментов: (имя, общее, состояние, хэш инструментов).
+
+        Меняется при добавлении, смерти и смене набора инструментов - в том числе тогда, когда
+        общий кэш обновил другой агент. Обновление одной метки времени подпись не меняет.
+        """
+        return tuple((c.key, c.shared, c.state, self._tools_digest(c)) for c in self.list())
 
     # --- запись --------------------------------------------------------------------------
     def save(self, conn: Connection, shared: bool = False) -> None:
@@ -319,14 +419,31 @@ class Store:
             _fsync_dir(self._dir(fresh.shared))
         return fresh, revoked
 
-    def share(self, key: str) -> None:
-        """Переносит свое подключение в общую папку (только по явной просьбе человека)."""
+    def share(self, key: str, replace: bool = False) -> Connection | None:
+        """Переносит свое подключение в общую папку (только по явной просьбе человека).
+
+        Args:
+            key: имя подключения.
+            replace: заменить уже существующее общее. Без него общее чужое не трогаем.
+
+        Returns:
+            Прежнее общее подключение, если оно было и заменено (вызывающий отзывает его
+            ключ у сервиса), иначе None.
+
+        Raises:
+            NotConnected: своего подключения нет.
+            SharedExists: общее с таким именем уже есть, а ``replace`` ложно.
+        """
+        previous: Connection | None = None
         with self._lock(key, False):
             conn = self._load(key, False)
             if conn is None:
                 raise NotConnected("подключение не найдено")
             tools = self.load_tools(key)
             with self._lock(key, True):
+                previous = self._load(key, True)
+                if previous is not None and not replace:
+                    raise SharedExists("общее подключение уже есть")
                 atomic_write(self._path(key, True), conn.to_dict())
             os.unlink(self._path(key, False))
             _fsync_dir(self.own_dir)
@@ -336,6 +453,7 @@ class Store:
                 os.unlink(self.own_dir / TOOLS_DIR / f"{key}.json")
             except FileNotFoundError:
                 pass
+        return previous
 
     # --- ключ доступа --------------------------------------------------------------------
     def _usable(self, conn: Connection, rejected: str | None) -> bool:
@@ -387,19 +505,34 @@ class Store:
             if not conn.refresh_token:
                 self._mark_expired(conn)
                 raise Expired("подключение истекло")
+            path = self._path(key, conn.shared)
+            # Сервис при обновлении гасит старый refresh token: если новый некуда записать,
+            # подключение потеряно. Поэтому место занимаем ДО запроса (И8).
             try:
-                fresh = self._refresh(conn)
-            except NetError:
-                raise
-            except Exception as error:  # noqa: BLE001
-                from direct_oauth import TokenRejected
-                if isinstance(error, TokenRejected):
-                    self._mark_expired(conn)
-                    raise Expired("подключение истекло") from None
-                raise NetError("не удалось обновить ключ") from None
-            fresh = replace(fresh, shared=conn.shared, state=STATE_ACTIVE,
-                            expired_notified=False)
-            atomic_write(self._path(key, conn.shared), fresh.to_dict())
+                size = path.stat().st_size * RESERVE_FACTOR + RESERVE_MIN_BYTES
+                reserved = reserve_space(path, size)
+            except OSError:
+                raise NetError("нет места для сохранения ключа") from None
+            try:
+                try:
+                    fresh = self._refresh(conn)
+                except NetError:
+                    raise
+                except Exception as error:  # noqa: BLE001
+                    from direct_oauth import ClientRejected, TokenRejected
+                    if isinstance(error, TokenRejected):
+                        if isinstance(error, ClientRejected) and conn.redirect_uri:
+                            self.drop_client(key, conn.redirect_uri)
+                        self._mark_expired(conn)
+                        raise Expired("подключение истекло") from None
+                    raise NetError("не удалось обновить ключ") from None
+                fresh = replace(fresh, shared=conn.shared, state=STATE_ACTIVE,
+                                expired_notified=False)
+                taken, reserved = reserved, None  # дальше файлом владеет atomic_write
+                atomic_write(path, fresh.to_dict(), taken)
+            finally:
+                if reserved is not None:
+                    reserved.release()
             return fresh.access_token
 
     def claim_expired_notice(self, key: str) -> bool:
@@ -451,9 +584,20 @@ class Store:
         item = (data or {}).get("registrations", {}).get(redirect_uri)
         return item if isinstance(item, dict) else None
 
+    def drop_client(self, key: str, redirect_uri: str) -> None:
+        """Удаляет регистрацию клиента, которую сервис не признаёт: вход зарегистрирует заново."""
+        with self._lock(key, True, CLIENT_LOCK):
+            path = self._client_path(key)
+            data = read_json(path) or {}
+            regs = data.get("registrations")
+            if not isinstance(regs, dict) or redirect_uri not in regs:
+                return
+            del regs[redirect_uri]
+            atomic_write(path, {"registrations": regs})
+
     def save_client(self, key: str, redirect_uri: str, registration: dict[str, Any]) -> None:
         """Запоминает регистрацию отдельно на каждый адрес возврата."""
-        with self._lock(key, True):
+        with self._lock(key, True, CLIENT_LOCK):
             path = self._client_path(key)
             data = read_json(path) or {}
             regs = data.get("registrations")

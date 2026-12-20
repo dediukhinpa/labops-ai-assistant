@@ -46,6 +46,9 @@ REJECT_CODES = frozenset({"invalid_grant", "invalid_client", "unauthorized_clien
 TEMPORARY_CODES = frozenset({"temporarily_unavailable", "server_error", "slow_down"})
 HTTP_REJECT_STATUSES = frozenset({400, 401})
 DECLINE_CODE = "access_denied"
+CLIENT_REJECT_CODE = "invalid_client"
+# Секрет клиента, истекающий раньше, чем через сутки, не используем (И3).
+SECRET_EXPIRY_MARGIN_S = 86400.0
 
 
 class OAuthError(Exception):
@@ -62,6 +65,10 @@ class CallbackRejected(OAuthError):
 
 class TokenRejected(OAuthError):
     """Сервис отверг refresh token или клиента: подключение мертво, нужна новая ссылка."""
+
+
+class ClientRejected(TokenRejected):
+    """Сервис не признаёт нашего клиента (``invalid_client``): регистрация мертва."""
 
 
 @dataclass(frozen=True)
@@ -99,6 +106,7 @@ class Registration:
     client_secret: str | None
     auth_method: str
     redirect_uri: str
+    store: Store | None = field(default=None, repr=False, compare=False)
 
     def __repr__(self) -> str:
         """Без секрета."""
@@ -273,10 +281,10 @@ def register(svc: DirectService, meta: Meta, redirect_uri: str, store: Store,
     Принимается то, что реально вернул сервер (например, секрет вместо ``none``).
     """
     saved = store.load_client(svc.key, redirect_uri)
-    if saved and saved.get("issuer") == svc.issuer:
+    if saved and saved.get("issuer") == svc.issuer and not _secret_expiring(saved):
         try:
             return Registration(saved["client_id"], saved.get("client_secret"),
-                                saved["auth_method"], redirect_uri)
+                                saved["auth_method"], redirect_uri, store)
         except KeyError:
             pass
     asked = _request_method(meta)
@@ -306,11 +314,31 @@ def register(svc: DirectService, meta: Meta, redirect_uri: str, store: Store,
             asked if asked != METHOD_NONE else METHOD_BASIC)
     if method not in KNOWN_METHODS or (method != METHOD_NONE and not secret):
         raise OAuthError("сервис выбрал неподдерживаемый способ входа клиента")
-    reg = Registration(client_id, secret, method, redirect_uri)
-    store.save_client(svc.key, redirect_uri, {
+    reg = Registration(client_id, secret, method, redirect_uri, store)
+    record: dict[str, Any] = {
         "issuer": svc.issuer, "client_id": client_id, "client_secret": secret,
-        "auth_method": method, "created_at": time.time()})
+        "auth_method": method, "created_at": time.time()}
+    expires = data.get("client_secret_expires_at")
+    if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > 0:
+        record["secret_expires_at"] = float(expires)
+    store.save_client(svc.key, redirect_uri, record)
     return reg
+
+
+def _secret_expiring(saved: dict[str, Any]) -> bool:
+    """Секрет сохранённой регистрации истёк или истекает в ближайшие сутки (0 - бессрочный)."""
+    expires = saved.get("secret_expires_at")
+    return isinstance(expires, (int, float)) and expires - time.time() < SECRET_EXPIRY_MARGIN_S
+
+
+def forget_registration(svc: DirectService, meta: Meta, redirect_uri: str, store: Store) -> None:
+    """Забывает регистрацию клиента на этот адрес возврата: следующий вход зарегистрирует заново.
+
+    Нужна, когда вход не состоялся по неизвестной причине (например, 30 минут тишины) и
+    регистрация могла оказаться негодной. ``meta`` оставлен для единообразия вызова.
+    """
+    del meta
+    store.drop_client(svc.key, redirect_uri)
 
 
 def new_flow(svc: DirectService, meta: Meta, redirect_uri: str) -> Flow:
@@ -411,6 +439,8 @@ def _token_call(url: str, hosts: Iterable[str], form: dict[str, str], method: st
     code = data.get("error") if isinstance(data, dict) else None
     refused = (form.get("grant_type") == "refresh_token" and isinstance(code, str)
                and resp.status in HTTP_REJECT_STATUSES and code not in TEMPORARY_CODES)
+    if code == CLIENT_REJECT_CODE:
+        raise ClientRejected("сервис не признаёт клиента")
     if code in REJECT_CODES or refused:
         raise TokenRejected("сервис отверг подключение")
     if resp.status >= HTTP_SERVER_ERROR_MIN or resp.status == HTTP_TOO_MANY:
@@ -448,8 +478,13 @@ def exchange(svc: DirectService, meta: Meta, reg: Registration, flow: Flow, code
     form = {"grant_type": "authorization_code", "code": code,
             "redirect_uri": flow.redirect_uri, "code_verifier": flow.verifier,
             "resource": svc.resource}
-    data = _token_call(meta.token_endpoint, svc.hosts, form, reg.auth_method, reg.client_id,
-                       reg.client_secret, transport)
+    try:
+        data = _token_call(meta.token_endpoint, svc.hosts, form, reg.auth_method,
+                           reg.client_id, reg.client_secret, transport)
+    except ClientRejected:
+        if reg.store is not None:  # сервис забыл клиента: в следующий раз регистрируемся заново
+            reg.store.drop_client(svc.key, reg.redirect_uri)
+        raise
     return Connection(
         key=svc.key, issuer=svc.issuer, resource=svc.resource, address=svc.address,
         hosts=list(svc.hosts),
@@ -483,7 +518,10 @@ def revoke(conn: Connection, transport: Transport | None = None) -> bool:
     if not conn.revocation_endpoint:
         return False
     tokens = [(conn.refresh_token, "refresh_token"), (conn.access_token, "access_token")]
-    done = False
+    # Успех определяет долгоживущий ключ: пока refresh token жив у сервиса, отозванный
+    # access token ничего не значит (R9). Access учитываем только если refresh token нет.
+    refresh_done: bool | None = None
+    access_done = False
     try:
         _check_endpoint(conn.revocation_endpoint, conn.hosts)
         for token, hint in tokens:
@@ -493,7 +531,15 @@ def revoke(conn: Connection, transport: Transport | None = None) -> bool:
             headers = _client_auth(conn.auth_method, conn.client_id, conn.client_secret, form)
             resp = direct_http.request("POST", conn.revocation_endpoint, conn.hosts, headers,
                                        urlencode(form).encode(), transport=transport)
-            done = done or HTTP_OK_MIN <= resp.status <= HTTP_OK_MAX
+            accepted = HTTP_OK_MIN <= resp.status <= HTTP_OK_MAX
+            if hint == "refresh_token":
+                refresh_done = accepted
+            else:
+                access_done = accepted
     except (OAuthError, NetError):
         LOG.warning("отзыв ключа не удался: %s", conn.key)
-    return done
+        if conn.refresh_token and refresh_done is None:
+            refresh_done = False
+    if conn.refresh_token:
+        return bool(refresh_done)
+    return access_done

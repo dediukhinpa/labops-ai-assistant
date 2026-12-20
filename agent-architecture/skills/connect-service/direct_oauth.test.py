@@ -224,6 +224,71 @@ class RegisterTests(Base):
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(len(json.loads(path.read_text())["registrations"]), 2)
 
+
+    def test_saved_registration_of_other_issuer_is_not_used(self) -> None:
+        """Т7: регистрация, сохранённая для другого издателя, не годится."""
+        meta = oa.discover(self.direct, self.t)
+        first = oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        saved = self.store.load_client("testsvc", REDIRECT)
+        saved["issuer"] = "https://other.test"
+        self.store.save_client("testsvc", REDIRECT, saved)
+        second = oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        self.assertEqual(self.svc.register_requests, 2)
+        self.assertNotEqual(first.client_id, second.client_id)
+
+    def test_secret_expiring_within_a_day_is_registered_again(self) -> None:
+        """И3: client_secret_expires_at учитывается с запасом в сутки."""
+        self.svc.register_method = "client_secret_post"
+        meta = oa.discover(self.direct, self.t)
+        self.svc.secret_expires_at = int(time.time()) + 3600
+        oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        self.assertEqual(self.svc.register_requests, 2)
+        self.svc.secret_expires_at = int(time.time()) + 10 * 86400
+        oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        self.assertEqual(self.svc.register_requests, 3)
+        oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        self.assertEqual(self.svc.register_requests, 3)  # запас большой: используем
+
+    def test_secret_that_never_expires_is_kept(self) -> None:
+        self.svc.register_method = "client_secret_post"
+        self.svc.secret_expires_at = 0  # RFC 7591: 0 - не истекает
+        meta = oa.discover(self.direct, self.t)
+        oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        self.assertEqual(self.svc.register_requests, 1)
+
+    def test_invalid_client_on_exchange_drops_registration(self) -> None:
+        meta = oa.discover(self.direct, self.t)
+        reg = oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        flow = oa.new_flow(self.direct, meta, REDIRECT)
+        back = self.svc.approve(oa.authorize_url(self.direct, meta, reg, flow))
+        code = oa.check_callback(parse_qs(urlsplit(back).query), flow)
+        self.svc.clients.clear()  # сервис удалил нашего клиента
+        with self.assertRaises(oa.TokenRejected):
+            oa.exchange(self.direct, meta, reg, flow, code, self.t)
+        self.assertIsNone(self.store.load_client("testsvc", REDIRECT))
+        oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        self.assertEqual(self.svc.register_requests, 2)
+
+    def test_invalid_grant_on_exchange_keeps_registration(self) -> None:
+        meta = oa.discover(self.direct, self.t)
+        reg = oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        flow = oa.new_flow(self.direct, meta, REDIRECT)
+        with self.assertRaises(oa.TokenRejected):
+            oa.exchange(self.direct, meta, reg, flow, "wrong-code", self.t)
+        self.assertIsNotNone(self.store.load_client("testsvc", REDIRECT))
+
+    def test_forget_registration(self) -> None:
+        meta = oa.discover(self.direct, self.t)
+        oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        oa.register(self.direct, meta, REDIRECT_NAME, self.store, self.t)
+        self.assertIsNone(oa.forget_registration(self.direct, meta, REDIRECT, self.store))
+        self.assertIsNone(self.store.load_client("testsvc", REDIRECT))
+        self.assertIsNotNone(self.store.load_client("testsvc", REDIRECT_NAME))
+        oa.register(self.direct, meta, REDIRECT, self.store, self.t)
+        self.assertEqual(self.svc.register_requests, 3)
+
     def test_repr_hides_secret(self) -> None:
         self.svc.register_method = "client_secret_post"
         meta = oa.discover(self.direct, self.t)
@@ -452,6 +517,30 @@ class TokenTests(Base):
         conn = self.login()
         self.assertTrue(oa.revoke(conn, self.t))
         self.assertEqual(self.svc.revoked, ["refresh_token", "access_token"])
+
+    def test_partial_revoke_is_not_success(self) -> None:
+        """Б3: refresh token не отозван, access отозван - это НЕ успех (R9)."""
+        conn = self.login()
+        self.svc.revoke_status = {"refresh_token": 503}
+        self.assertFalse(oa.revoke(conn, self.t))
+        self.svc.revoke_status = {"refresh_token": 400}
+        self.assertFalse(oa.revoke(conn, self.t))
+        self.assertEqual(self.svc.revoked.count("access_token"), 2)  # access всё равно пробуем
+
+    def test_refresh_decides_over_access(self) -> None:
+        conn = self.login()
+        self.svc.revoke_status = {"access_token": 503}
+        self.assertTrue(oa.revoke(conn, self.t))  # долгоживущий ключ отозван
+        self.svc.revoke_status = {}
+        conn.refresh_token = None
+        self.assertTrue(oa.revoke(conn, self.t))  # refresh нет: решает access
+        self.svc.revoke_status = {"access_token": 500}
+        self.assertFalse(oa.revoke(conn, self.t))
+
+    def test_revoke_refresh_network_failure_is_false(self) -> None:
+        conn = self.login()
+        with mock.patch.object(dh, "request", side_effect=dh.NetError("down")):
+            self.assertFalse(oa.revoke(conn, self.t))
 
     def test_revoke_failures_are_false(self) -> None:
         conn = self.login()

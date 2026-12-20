@@ -139,6 +139,12 @@ class TestService:
         meta_patch: словарь, накладываемый на метаданные (для тестов подделки).
         sse: отвечать на MCP-запросы потоком SSE.
         drop_redirect: регистрация «забывает» вернуть наш redirect_uri.
+        initialized_status: если задан - на notifications/initialized сервис отвечает этим
+            статусом (например, 404: сессия потеряна между двумя запросами).
+        silent_calls: инструменты, на которые сервис открывает поток SSE и замолкает
+            на ``silent_seconds``.
+        revoke_status: статус отзыва по подсказке типа ключа (``refresh_token``/``access_token``).
+        secret_expires_at: client_secret_expires_at в ответе регистрации (None - поля нет).
     """
 
     __test__ = False  # не тест для pytest
@@ -167,6 +173,11 @@ class TestService:
         self.meta_patch: dict[str, Any] = {}
         self.sse = False
         self.drop_redirect = False
+        self.initialized_status: int | None = None
+        self.silent_calls: set[str] = set()
+        self.silent_seconds = 8.0
+        self.revoke_status: dict[str, int] = {}
+        self.secret_expires_at: int | None = None
         self.drop_calls: set[str] = set()   # инструменты, на которые сервер рвёт соединение
         self.paths: list[str] = []          # пути GET (метаданные)
         self.last_register_body: dict[str, Any] = {}
@@ -330,8 +341,9 @@ def make_handler(svc: TestService) -> type[BaseHTTPRequestHandler]:
                 self._token(body)
             elif path == "/revoke":
                 form = {k: v[0] for k, v in parse_qs(body.decode()).items()}
-                svc.revoked.append(form.get("token_type_hint", ""))
-                self._send(200, {})
+                hint = form.get("token_type_hint", "")
+                svc.revoked.append(hint)
+                self._send(svc.revoke_status.get(hint, 200), {})
             elif path == "/mcp":
                 self._mcp(body)
             else:
@@ -345,6 +357,8 @@ def make_handler(svc: TestService) -> type[BaseHTTPRequestHandler]:
             reply: dict[str, Any] = {"client_id": client_id, "client_name": data["client_name"],
                                      "redirect_uris": [] if svc.drop_redirect
                                      else data["redirect_uris"]}
+            if svc.secret_expires_at is not None:
+                reply["client_secret_expires_at"] = svc.secret_expires_at
             record = dict(reply, method=svc.register_method)
             if svc.register_method != "none":
                 record["client_secret"] = reply["client_secret"] = svc.new_secret("csec")
@@ -449,12 +463,18 @@ def make_handler(svc: TestService) -> type[BaseHTTPRequestHandler]:
                 self._send(404, {"error": "no session"})
                 return
             if rid is None:
+                if method == "notifications/initialized" and svc.initialized_status:
+                    self._send(svc.initialized_status, {"error": "session lost"})
+                    return
                 if method == "notifications/cancelled":
                     svc.cancelled.append((msg.get("params") or {}).get("requestId"))
                 self._send(202)
                 return
             if method == "tools/call" and name in svc.drop_calls:
                 self.connection.close()  # обрыв без ответа
+                return
+            if method == "tools/call" and name in svc.silent_calls:
+                self._silent(rid)
                 return
             if method == "tools/call" and name == "slow":
                 time.sleep(float((msg["params"].get("arguments") or {}).get("seconds", 0.3)))
@@ -463,6 +483,16 @@ def make_handler(svc: TestService) -> type[BaseHTTPRequestHandler]:
                 self._sse(rid, result, ask=name == "ask_client")
             else:
                 self._send(200, {"jsonrpc": "2.0", "id": rid, "result": result})
+
+        def _silent(self, rid: Any) -> None:
+            """Заголовки и одно событие SSE, затем тишина (сервис завис)."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'event: message\ndata: {"jsonrpc":"2.0","method":'
+                             b'"notifications/progress","params":{"progress":1}}\n\n')
+            self.wfile.flush()
+            time.sleep(svc.silent_seconds)
 
         def _result(self, method: str, msg: dict[str, Any]) -> dict[str, Any]:
             if method == "tools/list":
