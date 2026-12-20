@@ -521,6 +521,8 @@ export class CodexDriver {
   private waitingOnUser = 0
   /** Запросы elicitation, ждущие человека: отменяются концом хода, /stop, остановкой. */
   private readonly elicitAborts = new Set<AbortController>()
+  /** Те же запросы по id запроса app-server: для уведомления serverRequest/resolved. */
+  private readonly elicitByRequest = new Map<string, AbortController>()
   /** Номер «поколения» ожиданий человека: растёт при отмене, устаревшие ожидания не начинаются. */
   private humanEpoch = 0
   /** Хвост очереди ожиданий человека по чатам: вопрос агента и elicitation не крадут ответы. */
@@ -798,7 +800,7 @@ export class CodexDriver {
     conn.onNotification((method, params) => {
       if (this.conn === conn) this.onNotification(method, params)
     })
-    conn.setServerRequestHandler((method, params) => this.onServerRequest(method, params))
+    conn.setServerRequestHandler((method, params, id) => this.onServerRequest(method, params, id))
     conn.onClose(code => {
       // Старый app-server, закрытый при смене режима, — штатно, драйвер живёт дальше.
       if (this.conn !== conn) return
@@ -1164,6 +1166,7 @@ export class CodexDriver {
     this.humanEpoch += 1
     for (const c of this.elicitAborts) c.abort()
     this.elicitAborts.clear()
+    this.elicitByRequest.clear()
   }
 
   /**
@@ -1457,6 +1460,17 @@ export class CodexDriver {
     }
     const turn = this.active
     switch (method) {
+      case 'serverRequest/resolved': {
+        // codex сам снял запрос (предел времени, конец хода): ждать человека по нему незачем.
+        // Только этот запрос по id; своё resolved после нашего ответа уже ничего не находит.
+        const key = String(p.requestId)
+        const c = this.elicitByRequest.get(key)
+        if (c !== undefined) {
+          this.elicitByRequest.delete(key)
+          c.abort()
+        }
+        return
+      }
       case 'turn/started': {
         const id = record(p.turn).id
         if (turn !== undefined && turn.id === '' && typeof id === 'string') {
@@ -1655,7 +1669,7 @@ export class CodexDriver {
    * Запрос MCP elicitation от сервера: показать человеку и вернуть его ответ. Без активного
    * хода, в чужой нити, в тихом или фоновом ходе — decline без сообщения человеку.
    */
-  private async onElicitation(p: Record<string, unknown>): Promise<unknown> {
+  private async onElicitation(p: Record<string, unknown>, requestId: number | string): Promise<unknown> {
     const isForm = p.mode === 'form' || p.mode === 'openai/form' || p.mode === 'openaiForm'
     const emptyForm = isForm && Object.keys(record(record(p.requestedSchema).properties)).length === 0
     // Собственное разрешение codex на вызов инструмента: при never он его не спрашивал вовсе.
@@ -1709,6 +1723,8 @@ export class CodexDriver {
     const chatId = turn.chatId
     const controller = new AbortController()
     this.elicitAborts.add(controller)
+    const requestKey = String(requestId)
+    this.elicitByRequest.set(requestKey, controller)
     const epoch = this.humanEpoch
     this.waitingOnUser += 1
     this.lastTurnActivity = this.now()
@@ -1731,12 +1747,13 @@ export class CodexDriver {
       return ELICITATION_DECLINED
     } finally {
       this.elicitAborts.delete(controller)
+      if (this.elicitByRequest.get(requestKey) === controller) this.elicitByRequest.delete(requestKey)
       this.waitingOnUser -= 1
       this.lastTurnActivity = this.now()
     }
   }
 
-  private async onServerRequest(method: string, params: unknown): Promise<unknown> {
+  private async onServerRequest(method: string, params: unknown, id: number | string): Promise<unknown> {
     const p = record(params)
     switch (method) {
       case 'item/commandExecution/requestApproval':
@@ -1748,7 +1765,7 @@ export class CodexDriver {
         this.deps.log.warn('codex legacy approval request declined', { method })
         return { decision: 'denied' }
       case 'mcpServer/elicitation/request':
-        return this.onElicitation(p)
+        return this.onElicitation(p, id)
       case 'item/tool/requestUserInput': {
         const chatId = this.active?.chatId ?? ''
         const questions = Array.isArray(p.questions) ? (p.questions as UserInputQuestion[]) : []

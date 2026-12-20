@@ -5,7 +5,9 @@ import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
-import type { ElicitationRelay, ElicitationRequest } from '../../src/channel/elicitation.js'
+import { spawn } from 'child_process'
+
+import { createElicitationRelay, type ElicitationRelay, type ElicitationRequest } from '../../src/channel/elicitation.js'
 import { getStatePaths, loadConfig, type AppConfig, type StatePaths } from '../../src/config.js'
 import { createLogger } from '../../src/log.js'
 import { ensureStateDirs } from '../../src/state/store.js'
@@ -119,5 +121,40 @@ describe('POST /hooks/elicitation', () => {
     expect((await post(h, valid)).status).toBe(200)
     expect(signal).toBeDefined()
     expect(signal?.aborted).toBe(false)
+  })
+
+  test('client_pid: хук убит kill -9 — вопрос снят, следующее сообщение человека не съедается', async () => {
+    const sent: string[] = []
+    const relay = createElicitationRelay({
+      telegramApi: { sendMessage: async (_c, text) => { sent.push(text); return { message_id: sent.length } } },
+      log: createLogger('test-elicit'),
+      isAllowedSender: () => true,
+      timeoutMs: 30_000,
+    })
+    const h = await start(relay)
+    const child = spawn('sleep', ['60'], { stdio: 'ignore' })
+    const pid = child.pid!
+    try {
+      const resp = post(h, {
+        ...valid,
+        mode: 'form',
+        requested_schema: { type: 'object', properties: {} },
+        client_pid: pid,
+      })
+      await new Promise(r => setTimeout(r, 300))
+      process.kill(pid, 'SIGKILL')
+      const r = await resp
+      expect(await r.json()).toEqual({ action: 'decline', content: null })
+      expect(await relay.tryHandleText({ chatId: OPERATOR_ID, fromUserId: 100000001, text: 'привет, как дела?' })).toBe(false)
+      expect(sent.some(t => t.includes('Вопрос снят'))).toBe(true)
+    } finally {
+      try { process.kill(pid, 'SIGKILL') } catch { /* уже убит */ }
+    }
+  })
+
+  test('client_pid не целое больше 1 — 400', async () => {
+    const h = await start({ request: async () => ({ action: 'decline', content: null }), tryHandleText: async () => false })
+    expect((await post(h, { ...valid, client_pid: 1 })).status).toBe(400)
+    expect((await post(h, { ...valid, client_pid: 'x' })).status).toBe(400)
   })
 })

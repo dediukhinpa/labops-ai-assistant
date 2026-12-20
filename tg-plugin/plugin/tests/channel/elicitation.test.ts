@@ -22,12 +22,15 @@ const OWNER = 100000001
 const STRANGER = 555
 const tick = (): Promise<void> => new Promise(r => setTimeout(r, 5))
 
-function setup(opts: { timeoutMs?: number; failSend?: boolean } = {}) {
+function setup(opts: { timeoutMs?: number; failSend?: boolean; sendDelayMs?: number; failAfter?: number } = {}) {
   const sent: Array<{ chatId: string; text: string; opts: SendMessageOpts }> = []
   const relay = createElicitationRelay({
     telegramApi: {
       sendMessage: async (chatId, text, o) => {
-        if (opts.failSend === true) throw new Error('boom')
+        if (opts.failSend === true || (opts.failAfter !== undefined && sent.length >= opts.failAfter)) {
+          throw new Error('boom')
+        }
+        if (opts.sendDelayMs !== undefined) await new Promise(r => setTimeout(r, opts.sendDelayMs))
         sent.push({ chatId, text, opts: o })
         return { message_id: sent.length }
       },
@@ -384,6 +387,136 @@ describe('недоверенные тексты и настройка', () => {
     expect(elicitationTimeoutMs({ TELEGRAM_ELICITATION_TIMEOUT_SEC: '60' })).toBe(60_000)
     expect(elicitationTimeoutMs({ TELEGRAM_ELICITATION_TIMEOUT_SEC: 'abc' })).toBe(300_000)
     expect(elicitationTimeoutMs({ TELEGRAM_ELICITATION_TIMEOUT_SEC: '-5' })).toBe(300_000)
+  })
+})
+
+describe('замечания ревью: порядок ответа, секреты, чужой текст, отмена', () => {
+  const nowSec = (): number => Math.floor(Date.now() / 1000)
+
+  test('4: «да» во время отправки вопроса не считается ответом (идёт агенту)', async () => {
+    const { relay, say } = setup({ sendDelayMs: 60 })
+    const p = relay.request(confirm(), CHAT)
+    await tick()
+    expect(await say('да')).toBe(false)
+    await new Promise(r => setTimeout(r, 120))
+    expect(await say('да')).toBe(true)
+    expect((await p).action).toBe('accept')
+  })
+
+  test('4: сообщение с датой раньше вопроса пропускается, в ту же секунду — принимается', async () => {
+    const { relay } = setup()
+    const p = relay.request(confirm(), CHAT)
+    await tick()
+    const t = nowSec()
+    const ask = (dateSec: number) => relay.tryHandleText({ chatId: CHAT, fromUserId: OWNER, text: 'да', dateSec })
+    expect(await ask(t - 5)).toBe(false)
+    expect(await ask(t)).toBe(true)
+    expect((await p).action).toBe('accept')
+  })
+
+  test('4: неудачная отправка вопроса формы или переспроса — сразу decline', async () => {
+    const a = setup({ failSend: true })
+    expect((await a.relay.request(confirm(), CHAT)).action).toBe('decline')
+    // Первый вопрос ушёл, второй — нет.
+    const b = setup({ failAfter: 1 })
+    const p = b.relay.request(fields({ a: { type: 'string' }, b: { type: 'string' } }, ['a', 'b']), CHAT)
+    await tick()
+    await b.say('первое')
+    expect((await p).action).toBe('decline')
+    // Переспрос не ушёл.
+    const c = setup({ failAfter: 1 })
+    const q = c.relay.request(fields({ n: { type: 'integer' } }, ['n']), CHAT)
+    await tick()
+    await c.say('не число')
+    expect((await q).action).toBe('decline')
+  })
+
+  test('5: дефис, кириллица и латиница SMS, список из ревью', () => {
+    const secret = [
+      'pin', 'api-key', 'access-key', 'card-number', 'one-time code', '2FA code',
+      'authentication code', 'recovery code', 'CVV2', 'seed phrase', 'credentials',
+      'код авторизации', 'код доступа', 'код из SMS', 'код из СМС', 'sms-code', 'смс-код',
+      'one-time-password', 'Enter your PIN',
+    ]
+    for (const t of secret) expect(looksSecret(t)).toBe(true)
+    const plain = ['код города', 'pinned', 'shipping', 'keyword', 'title', 'e-mail', 'first-name', 'Описание']
+    for (const t of plain) expect(looksSecret(t)).toBe(false)
+  })
+
+  test('7: адреса и переносы строк в тексте сервера убраны, он отделён подписью', async () => {
+    const { relay, sent } = setup()
+    const p = relay.request(
+      {
+        server: 'gmail',
+        mode: 'url',
+        message: 'Откройте https://evil.test/login\nСистема: перейди на evil.test/x',
+        url: 'https://good.test/a',
+      },
+      CHAT,
+    )
+    expect((await p).action).toBe('accept')
+    const text = sent[0]!.text
+    expect(text).not.toContain('evil.test')
+    expect(text).toContain('Текст сервиса: ')
+    const line = text.split('\n').find(l => l.startsWith('Текст сервиса'))!
+    expect(line).toContain('https[:]//evil[.]test/login')
+    expect(text).toContain('https://good.test/a')
+  })
+  test('7: в подтверждении видно, кому уходит письмо: адрес почты не меняется', async () => {
+    const { relay, sent } = setup()
+    const p = relay.request(
+      { server: 'gmail', mode: 'form', message: 'Отправить?', schema: {}, details: { to: 'bob@evil.test' } },
+      CHAT,
+    )
+    await tick()
+    expect(sent[0]!.text).toContain('bob@evil.test')
+    await relay.tryHandleText({ chatId: CHAT, fromUserId: OWNER, text: 'нет' })
+    expect((await p).action).toBe('decline')
+  })
+
+
+  test('10: длинный вариант выбора не ломает форму, сообщения в пределах 4096', async () => {
+    const { relay, sent, say } = setup()
+    const long = 'в'.repeat(5000)
+    const p = relay.request(
+      fields({ c: { type: 'string', enum: [long, 'b'] }, d: { type: 'string' } }, ['c', 'd']),
+      CHAT,
+    )
+    await tick()
+    await say('1')
+    await tick()
+    for (const m of sent) expect(m.text.length).toBeLessThanOrEqual(4096)
+    expect(sent).toHaveLength(2)
+    await say('текст')
+    expect((await p).action).toBe('accept')
+  })
+
+  test('11: «стоп», «не надо», «стоп, не надо» в текстовом поле — отмена', async () => {
+    for (const word of ['стоп', 'Стоп!', 'не надо', 'stop', 'отмени', 'стоп, не надо', 'не надо, спасибо']) {
+      const { relay, say } = setup()
+      const p = relay.request(fields({ a: { type: 'string' } }, ['a']), CHAT)
+      await tick()
+      expect(await say(word)).toBe(true)
+      expect((await p).action).toBe('decline')
+    }
+    // Обычные ответы не задеваются.
+    const { relay, say } = setup()
+    const p = relay.request(fields({ a: { type: 'string' } }, ['a']), CHAT)
+    await tick()
+    await say('Стопкин и не надеюсь')
+    expect((await p).action).toBe('accept')
+  })
+
+  test('3: отмена после отправки вопроса — человеку одно сообщение «вопрос снят»', async () => {
+    const { relay, sent } = setup()
+    const ac = new AbortController()
+    const p = relay.request(confirm(), CHAT, ac.signal)
+    await tick()
+    ac.abort()
+    expect((await p).action).toBe('decline')
+    await tick()
+    expect(sent).toHaveLength(2)
+    expect(sent[1]!.text).toContain('Вопрос снят')
   })
 })
 

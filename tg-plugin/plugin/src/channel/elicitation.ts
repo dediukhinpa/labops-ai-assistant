@@ -11,7 +11,10 @@
 //  - форма без полей: «Ответьте да или нет». Непонятный ответ съедается один раз (с
 //    пояснением), второй непонятный подряд — decline, а этот текст уходит агенту.
 //  - форма с полями: по одному вопросу, неверный ответ переспрашивается (не больше
-//    MAX_FIELD_RETRIES раз на поле), «отмена» — decline, «-» пропускает необязательное поле.
+//    MAX_FIELD_RETRIES раз на поле), «отмена»/«стоп»/«не надо» — decline, «-» пропускает
+//    необязательное поле.
+//  - ответы принимаются только после успешной отправки вопроса и только от сообщений не раньше
+//    вопроса (по дате Telegram): «да», отправленное до вопроса, ответом не считается.
 //  - секретные поля (пароль, токен, код из СМС, номер карты) не спрашиваются никогда.
 // Один активный запрос на чат, остальные ждут в очереди; предел времени идёт на весь запрос,
 // включая очередь. Тексты, пришедшие от сервера MCP, недоверенные: чистятся и режутся.
@@ -36,6 +39,8 @@ const MAX_SERVER_CHARS = 80
 const MAX_LABEL_CHARS = 200
 const MAX_OPTION_CHARS = 80
 const MAX_OPTIONS_SHOWN = 20
+/** Предел длины одного сообщения Telegram. */
+const MAX_TELEGRAM_CHARS = 4096
 const MS_PER_SEC = 1000
 const SEC_PER_MIN = 60
 const MS_PER_MIN = MS_PER_SEC * SEC_PER_MIN
@@ -65,6 +70,8 @@ export interface ElicitationTextInput {
   readonly chatId: string
   readonly fromUserId: number | undefined
   readonly text: string
+  /** Дата сообщения по Telegram, целые секунды Unix; не задана — не проверяется. */
+  readonly dateSec?: number | undefined
 }
 
 export interface ElicitationRelayDeps {
@@ -102,9 +109,25 @@ const DECLINE: ElicitationResult = { action: 'decline', content: null }
 // eslint-disable-next-line no-control-regex
 const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f]/g
 
+// Адреса в тексте сервера: Telegram сделал бы их нажимаемыми, а проверена только ссылка url.
+// Адрес остаётся читаемым, но ненажимаемым («evil[.]test»): подтверждая действие, человек должен
+// видеть, куда оно направлено. Адреса почты не меняются.
+const ADDRESS_RE = /[a-z][a-z0-9+.-]*:\/\/\S+|(?<![@\p{L}\p{N}._%+-])(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}(?![\p{L}\p{N}@])(?:[/:?#]\S*)?/giu
+
+/** Сделать адрес ненажимаемым: «[:]//» и «[.]» вместо «://» и точек. */
+function defang(address: string): string {
+  return address.replace('://', '[:]//').replace(/\./g, '[.]')
+}
+
+/** Текст от сервера: без управляющих знаков, переносов строк и нажимаемых адресов, с пределом длины. */
 function clean(text: unknown, max: number): string {
   const s = typeof text === 'string' ? text : ''
-  const stripped = s.replace(CONTROL_RE, ' ').trim()
+  const stripped = s
+    .replace(CONTROL_RE, ' ')
+    .replace(/[\n\r\u2028\u2029]+/g, ' ')
+    .replace(ADDRESS_RE, defang)
+    .replace(/ {2,}/g, ' ')
+    .trim()
   return stripped.length <= max ? stripped : `${stripped.slice(0, max - 1)}…`
 }
 
@@ -145,11 +168,15 @@ export function safeLinkHost(url: string): string | null {
 const SECRET_WORDS = [
   'password', 'passwords', 'passcode', 'passwd', 'pass phrase', 'passphrase',
   'secret', 'secrets', 'token', 'tokens', 'api key', 'apikey', 'private key', 'secret key',
-  'access key', 'cvv', 'cvc', 'otp', 'pin code', 'card number', 'credit card',
-  'sms code', 'verification code', 'confirmation code', 'one time code', 'security code',
-  'парол(?:ь|я|ю|ем|е|и|ей)', 'пин-?код\\p{L}*', 'токен(?:а|у|ом|е|ы|ов)?',
-  'ключ(?:а|у|ом|е|и|ей)?', 'код(?:а|у|ом|е)? из смс', 'смс-?код\\p{L}*',
-  'код(?:а|у|ом|е)? подтверждения', 'номер(?:а|у|ом|е)? карты', 'секрет(?:а|у|ом|е|ы|ов)?',
+  'access key', 'cvv', 'cvc', 'cvv2', 'cvc2', 'otp', 'totp', 'pin', 'pin code', 'card number',
+  'credit card', 'sms code', 'verification code', 'confirmation code', 'one time code',
+  'security code', 'authentication code', 'authorization code', 'auth code', 'access code',
+  'recovery code', 'backup code', '2 ?fa', 'mfa code', 'seed phrase', 'credentials?',
+  'смс code', 'sms ?код\\p{L}*',
+  'парол(?:ь|я|ю|ем|е|и|ей)', 'пин ?код\\p{L}*', 'токен(?:а|у|ом|е|ы|ов)?',
+  'ключ(?:а|у|ом|е|и|ей)?', 'код(?:а|у|ом|е)? из (?:смс|sms)', 'смс ?код\\p{L}*',
+  'код(?:а|у|ом|е)? (?:подтверждения|авторизации|доступа|безопасности)',
+  'сид ?фраз\\p{L}*', 'секретн\\p{L}* фраз\\p{L}*', 'номер(?:а|у|ом|е)? карты', 'секрет(?:а|у|ом|е|ы|ов)?',
   'одноразов\\p{L}* код\\p{L}*',
 ]
 const SECRET_RE = new RegExp(
@@ -157,11 +184,11 @@ const SECRET_RE = new RegExp(
   'iu',
 )
 
-/** Имя поля и текст формы приводятся к словам: snake_case и camelCase → пробелы. */
+/** Имя поля и текст формы приводятся к словам: snake_case, camelCase и дефис → пробелы. */
 function normalizeForSecretScan(text: string): string {
   return text
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/[_.]+/g, ' ')
+    .replace(/[_.-]+/g, ' ')
     .toLowerCase()
 }
 
@@ -299,7 +326,15 @@ export function parseFormSchema(message: string, schema: unknown): SchemaParse {
 
 const YES_WORDS = new Set(['да', 'разрешить', 'разрешаю', 'yes'])
 const NO_WORDS = new Set(['нет', 'отклонить', 'отклоняю', 'no'])
-const CANCEL_WORDS = new Set(['отмена', 'отменить', 'cancel'])
+const CANCEL_WORDS = new Set(['отмена', 'отменить', 'отмени', 'cancel', 'стоп', 'stop', 'не надо'])
+// Фразы, начинающиеся со «стоп» / «не надо» («стоп, не надо»), — тоже отмена.
+const CANCEL_PREFIX_RE = /^(?:стоп|не надо)(?![\p{L}\p{N}])/u
+
+/** Это отмена формы: слово из списка или фраза, начинающаяся со «стоп» / «не надо». */
+function isCancel(text: string): boolean {
+  const w = normalizeAnswer(text)
+  return CANCEL_WORDS.has(w) || CANCEL_PREFIX_RE.test(w)
+}
 const SKIP_MARK = '-'
 const TRAILING_PUNCT_RE = /[.!?…,;:\s]+$/u
 
@@ -386,7 +421,7 @@ function questionText(field: Field, index: number, total: number, hint?: string)
     const shown = field.choices.slice(0, MAX_OPTIONS_SHOWN)
     lines.push(
       `Варианты${field.kind === 'multi' ? ' (можно несколько через запятую)' : ''}:`,
-      ...shown.map((c, i) => `${i + 1}. ${c.title}${c.title !== c.value ? ` (${c.value})` : ''}`),
+      ...shown.map((c, i) => `${i + 1}. ${c.title}${c.title !== c.value ? ` (${clean(c.value, MAX_OPTION_CHARS)})` : ''}`),
     )
   } else if (field.kind === 'boolean') {
     lines.push('Ответьте «да» или «нет».')
@@ -401,6 +436,8 @@ function questionText(field: Field, index: number, total: number, hint?: string)
 interface Pending {
   readonly chatId: string
   done: boolean
+  /** Хоть один вопрос человеку уже ушёл (тогда при отмене ему пишется, что вопрос снят). */
+  asked: boolean
   result: ElicitationResult | undefined
   settle(result: ElicitationResult, notice?: string): void
   readonly promise: Promise<ElicitationResult>
@@ -408,6 +445,11 @@ interface Pending {
 
 interface Session {
   readonly rec: Pending
+  /**
+   * Секунда отправки последнего вопроса. Пока не задана (вопрос ещё уходит или не ушёл),
+   * ответы не принимаются; сообщения с датой раньше этой секунды — не ответ.
+   */
+  openedAtSec: number | undefined
   handle(text: string): Promise<boolean>
 }
 
@@ -428,7 +470,8 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
   const say = async (chatId: string, text: string): Promise<boolean> => {
     try {
       // Без parse_mode и без reply_markup: текст недоверенный, кнопок нет.
-      await deps.telegramApi.sendMessage(chatId, text, {})
+      const safe = text.length <= MAX_TELEGRAM_CHARS ? text : `${text.slice(0, MAX_TELEGRAM_CHARS - 1)}…`
+      await deps.telegramApi.sendMessage(chatId, safe, {})
       return true
     } catch (err) {
       log.warn('elicitation: send failed', {
@@ -437,6 +480,19 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
       })
       return false
     }
+  }
+
+  /**
+   * Отправить вопрос и только после успеха открыть приём ответа. Дата Telegram в целых секундах,
+   * поэтому ответ в ту же секунду, что и вопрос, принимается.
+   */
+  const ask = async (session: Session, text: string): Promise<boolean> => {
+    session.openedAtSec = undefined
+    const sentAtSec = Math.floor(now() / MS_PER_SEC)
+    if (!(await say(session.rec.chatId, text))) return false
+    session.rec.asked = true
+    session.openedAtSec = sentAtSec
+    return true
   }
 
   const sayQuiet = (chatId: string, text: string): void => {
@@ -449,10 +505,12 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
       resolve = r
     })
     let timer: ReturnType<typeof setTimeout> | undefined
-    const onAbort = (): void => p.settle(DECLINE)
+    // Вопрос уже был отправлен — человеку коротко сообщается, что он снят.
+    const onAbort = (): void => p.settle(DECLINE, p.asked ? 'Вопрос снят, действие не выполнено.' : undefined)
     const p: Pending = {
       chatId,
       done: false,
+      asked: false,
       result: undefined,
       promise,
       settle(result, notice) {
@@ -506,7 +564,7 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
     }
     const text = [
       `Сервис «${server}» просит открыть ссылку (сайт ${host}).`,
-      clean(req.message, MAX_MESSAGE_CHARS),
+      `Текст сервиса: ${clean(req.message, MAX_MESSAGE_CHARS)}`,
       '',
       url,
       '',
@@ -525,14 +583,15 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
     const server = header(req)
     const details = showDetails(req.details)
     const text = [
-      `Сервис «${server}» просит разрешение: ${clean(req.message, MAX_MESSAGE_CHARS)}`,
+      `Сервис «${server}» просит разрешение. Текст сервиса: ${clean(req.message, MAX_MESSAGE_CHARS)}`,
       ...(details !== '' ? [`Параметры вызова: ${details}`] : []),
       '',
       `Ответьте «да» или «нет». Без ответа ${Math.round(timeoutMs / MS_PER_MIN)} мин. действие не будет выполнено.`,
     ].join('\n')
     let ambiguous = 0
-    sessions.set(chatId, {
+    const session: Session = {
       rec: p,
+      openedAtSec: undefined,
       async handle(answer) {
         const yn = parseYesNo(answer)
         if (yn === true) {
@@ -545,17 +604,18 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
         }
         ambiguous += 1
         if (ambiguous === 1) {
-          await say(
-            chatId,
-            'Не понял ответ. Это сообщение агенту не передано. Ответьте «да» или «нет».',
-          )
+          // Неудачная отправка переспроса — сразу decline (ask закрывает приём на время отправки).
+          if (!(await ask(session, 'Не понял ответ. Это сообщение агенту не передано. Ответьте «да» или «нет».'))) {
+            p.settle(DECLINE)
+          }
           return true
         }
         p.settle(DECLINE, 'Ответ снова непонятен — действие отклонено. Это сообщение передано агенту.')
         return false
       },
-    })
-    if (!(await say(chatId, text))) p.settle(DECLINE)
+    }
+    sessions.set(chatId, session)
+    if (!(await ask(session, text))) p.settle(DECLINE)
     await p.promise
   }
 
@@ -572,12 +632,13 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
     const finish = (): void => {
       p.settle({ action: 'accept', content: values }, 'Ответы приняты и отправлены сервису.')
     }
-    sessions.set(chatId, {
+    const session: Session = {
       rec: p,
+      openedAtSec: undefined,
       async handle(answer) {
         const field = fields[index]
         if (field === undefined) return true
-        if (CANCEL_WORDS.has(normalizeAnswer(answer))) {
+        if (isCancel(answer)) {
           p.settle(DECLINE, 'Отменено, ничего не отправлено сервису.')
           return true
         }
@@ -595,7 +656,7 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
             p.settle(DECLINE, 'Ответ так и не подошёл — форму отклонил, ничего не отправлено сервису.')
             return true
           }
-          await say(chatId, questionText(field, index, fields.length, hint))
+          if (!(await ask(session, questionText(field, index, fields.length, hint)))) p.settle(DECLINE)
           return true
         }
         retries = 0
@@ -605,19 +666,20 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
           finish()
           return true
         }
-        await say(chatId, questionText(next, index, fields.length))
+        if (!(await ask(session, questionText(next, index, fields.length)))) p.settle(DECLINE)
         return true
       },
-    })
+    }
+    sessions.set(chatId, session)
     const first = fields[0]
     if (first === undefined) return
     const intro = [
-      `Сервис «${server}» просит заполнить форму: ${clean(req.message, MAX_MESSAGE_CHARS)}`,
-      `Ответы получит только этот сервис («${server}»). Отменить — «отмена».`,
+      `Сервис «${server}» просит заполнить форму. Текст сервиса: ${clean(req.message, MAX_MESSAGE_CHARS)}`,
+      `Ответы получит только этот сервис («${server}»). Отменить — «отмена» или «стоп».`,
       '',
       questionText(first, 0, fields.length),
     ].join('\n')
-    if (!(await say(chatId, intro))) p.settle(DECLINE)
+    if (!(await ask(session, intro))) p.settle(DECLINE)
     await p.promise
   }
 
@@ -668,6 +730,9 @@ export function createElicitationRelay(deps: ElicitationRelayDeps): ElicitationR
       if (input.fromUserId === undefined) return false
       if (!deps.isAllowedSender(input.fromUserId, input.chatId)) return false
       if (input.text.trim().startsWith('/')) return false
+      // Вопрос ещё не ушёл, или сообщение написано раньше него — это не ответ, оно идёт агенту.
+      if (session.openedAtSec === undefined) return false
+      if (input.dateSec !== undefined && input.dateSec < session.openedAtSec) return false
       return session.handle(input.text)
     },
   }

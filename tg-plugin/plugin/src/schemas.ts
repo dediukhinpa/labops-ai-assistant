@@ -70,6 +70,8 @@ export const ElicitationRouteRequestSchema = z.object({
   requested_schema: z.unknown().optional(),
   details: z.unknown().optional(),
   elicitation_id: z.string().max(500).optional(),
+  // pid процесса хука на этой же машине: по нему видно, что хук убит и ждать человека незачем.
+  client_pid: z.number().int().gt(1).optional(),
 })
 export type ElicitationRouteRequest = z.infer<typeof ElicitationRouteRequestSchema>
 

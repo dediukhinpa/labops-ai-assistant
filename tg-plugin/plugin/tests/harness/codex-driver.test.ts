@@ -1730,6 +1730,33 @@ describe('elicitation в драйвере', () => {
     expect(server.responseTo('e1')!.result).toEqual({ action: 'accept', content: {}, _meta: null })
   })
 
+  test('serverRequest/resolved снимает ожидание именно этого запроса, остальные живут', async () => {
+    const { driver, server, calls } = elicitSetup()
+    await driver.start()
+    await driver.deliver(msg('42', 'создай событие', 1))
+    await tick()
+    server.emit({ id: 'r1', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    // Второй ждёт в очереди чата за первым.
+    server.emit({ id: 'r2', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    expect(calls).toHaveLength(1)
+    server.notify('serverRequest/resolved', { threadId: 'thr-new', requestId: 'r1' })
+    await tick()
+    expect(calls[0]!.signal.aborted).toBe(true)
+    expect(server.responseTo('r1')!.result).toEqual({ action: 'decline', content: null, _meta: null })
+    // Второй дошёл до релея и не отменён.
+    expect(calls).toHaveLength(2)
+    expect(calls[1]!.signal.aborted).toBe(false)
+    expect(server.responseTo('r2')).toBeUndefined()
+    // Своё resolved после нашего ответа ничего не ломает.
+    calls[1]!.resolve({ action: 'accept', content: {} })
+    await tick()
+    server.notify('serverRequest/resolved', { threadId: 'thr-new', requestId: 'r2' })
+    await tick()
+    expect(server.responseTo('r2')!.result).toEqual({ action: 'accept', content: {}, _meta: null })
+  })
+
   test('режимы: openaiForm и openai/form — форма, url — ссылка с elicitationId', async () => {
     const { driver, server, calls } = elicitSetup()
     await driver.start()

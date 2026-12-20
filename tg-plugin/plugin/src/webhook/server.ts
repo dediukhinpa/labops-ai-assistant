@@ -55,6 +55,8 @@ const BODY_LIMIT_BYTES = 256 * 1024
 // 4 questions × 4 options × ~1 KB preview ≈ 16 KB worst case, leaving
 // headroom for header/description text + question prose.
 const ASK_BODY_LIMIT_BYTES = 64 * 1024
+/** Как часто проверять, жив ли процесс хука Elicitation (client_pid), мс. */
+const ELICITATION_LIVENESS_MS = 1000
 // Read-receipt bodies are tiny ({chat_id, message_id, emoji}); 4 KB is
 // generous and keeps the route cheap to abuse-proof.
 const REACT_BODY_LIMIT_BYTES = 4 * 1024
@@ -863,7 +865,9 @@ async function handleReplyFallback(
 /**
  * POST /hooks/elicitation: хук Elicitation Claude Code просит человека подтвердить действие,
  * открыть ссылку или заполнить форму. Ответ приходит, когда человек ответил (или вышел предел
- * релея). Клиент закрыл соединение — запрос отменяется (decline), человек больше не ждётся.
+ * релея). Если хук убит, запрос отменяется (decline), человек больше не ждётся. Надёжно это
+ * видно только по pid хука (client_pid, раз в секунду); событие close в Bun для сокета
+ * запроса часто не приходит, оно лишь дополнительная страховка.
  */
 async function handleElicitation(
   req: IncomingMessage,
@@ -899,6 +903,18 @@ async function handleElicitation(
   }
   res.on('close', onClose)
   req.socket.on('close', onClose)
+  // Проверка живости хука: ESRCH — процесса нет, EPERM — жив (чужой пользователь).
+  const clientPid = body.client_pid
+  const liveness = clientPid === undefined
+    ? undefined
+    : setInterval(() => {
+        try {
+          process.kill(clientPid, 0)
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ESRCH') controller.abort()
+        }
+      }, ELICITATION_LIVENESS_MS)
+  liveness?.unref?.()
   try {
     const result = await elicitation.request(
       {
@@ -918,6 +934,9 @@ async function handleElicitation(
   } catch (err) {
     log.warn('elicitation relay failed', { error: err instanceof Error ? err.message : String(err) })
     if (!res.writableEnded) reply(res, 200, { action: 'decline', content: null })
+  } finally {
+    // Таймер снимается всегда, иначе он переживёт запрос.
+    if (liveness !== undefined) clearInterval(liveness)
   }
 }
 

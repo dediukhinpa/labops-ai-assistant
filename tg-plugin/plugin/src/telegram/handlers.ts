@@ -1180,17 +1180,6 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
   // so the receipt never lies. Both stages cover every message type and both
   // the DM and per-chat multichat sessions uniformly.
 
-  // Ответ на запрос MCP elicitation (да/нет, значение поля формы): только от разрешённого
-  // отправителя в том же чате; команды «/» и непонятный текст идут агенту.
-  if (deps.elicitation !== undefined && ctx.chat !== undefined) {
-    const consumed = await deps.elicitation.tryHandleText({
-      chatId: String(ctx.chat.id),
-      fromUserId: ctx.from?.id,
-      text,
-    })
-    if (consumed) return
-  }
-
   // Ответ цифрой на окно выбора, отправленное оператору. Съедается, только пока
   // окно открыто и пишет оператор в личку; иначе текст идёт агенту как обычно.
   if (deps.choiceDialog !== undefined) {
@@ -1246,6 +1235,19 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
       // fall through — text might genuinely be "yes abcde fix it" if the user
       // ever starts a sentence that way. Channel sees the message.
     }
+  }
+
+  // Ответ на запрос MCP elicitation (да/нет, значение поля формы): только от разрешённого
+  // отправителя в том же чате; команды «/» и непонятный текст идут агенту.
+  // Стоит ПОСЛЕ решения по разрешению (`yes <id>` / `no <id>`): оно важнее вопроса сервиса.
+  if (deps.elicitation !== undefined && ctx.chat !== undefined) {
+    const consumed = await deps.elicitation.tryHandleText({
+      chatId: String(ctx.chat.id),
+      fromUserId: ctx.from?.id,
+      text,
+      ...(ctx.message?.date !== undefined ? { dateSec: ctx.message.date } : {}),
+    })
+    if (consumed) return
   }
 
   // PRX-1 TASK-2 (2026-05-27): AskUserQuestion «Other» text-reply

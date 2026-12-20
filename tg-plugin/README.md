@@ -215,7 +215,8 @@ When an MCP server (calendar, mail, cloud) needs the person mid-call, the plugin
 - **Link (url mode):** the link is sent as text (server and site named, a note that passwords are typed only on the page) and the request is answered `accept` ("link shown"); the server tracks completion itself. The same server+link (or elicitation id) is never sent twice within the timeout. Only `https`, no login/password in the address.
 - **Confirmation (form without fields):** "answer yes or no" with a shortened view of the call parameters (up to 500 characters). Exact words only (да/разрешаю/yes, нет/отклонить/no). An unclear reply is swallowed once with an explanation; a second unclear reply declines and that text goes to the agent.
 - **Form with fields:** one question per message (string, number, yes/no, choices, multi-choice); a wrong answer is asked again up to 2 times, `отмена` declines, `-` skips an optional field. More than 6 fields or an unknown schema is declined.
-- **Secret fields** (password, token, API key, SMS/OTP code, card number) are never asked: declined with an explanation.
+- **Secret fields** (password, token, API key, SMS/OTP code, card number) are not asked: declined with an explanation. A secret is recognised by the field name and description, so an unusually named field may be missed.
+- Answer with **text**: a voice message is not an answer (the agent gets its transcript, and the question is declined).
 - Only a user allowed by the gate (`allowed_user_ids`, or the multichat policy) in the same chat can answer; messages starting with `/` are never swallowed. One active request per chat, the rest queue; the timeout covers the queue too. Silent and background turns (no Telegram or `connect_service` input) bother no one: forms and links are declined; for confirmations on Codex see the mode below.
 
 `TELEGRAM_ELICITATION_TIMEOUT_SEC` — how long to wait for the person (default 300).

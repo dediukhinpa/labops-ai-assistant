@@ -40,7 +40,11 @@ export class RpcError extends Error {
 }
 
 /** Обработчик запроса сервера: результат уходит в ответ, исключение — ошибкой. */
-export type ServerRequestHandler = (method: string, params: unknown) => Promise<unknown>
+export type ServerRequestHandler = (
+  method: string,
+  params: unknown,
+  id: number | string,
+) => Promise<unknown>
 
 interface Pending {
   method: string
@@ -197,7 +201,7 @@ export class AppServerConnection {
       return
     }
     try {
-      const result = await this.requestHandler(method, params)
+      const result = await this.requestHandler(method, params, id)
       this.send({ jsonrpc: '2.0', id, result: result ?? null })
     } catch (err) {
       const code = err instanceof RpcError ? err.code : RPC_INTERNAL_ERROR
