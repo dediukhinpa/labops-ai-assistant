@@ -75,6 +75,7 @@ class DirectService:
     scopes: tuple[str, ...] = ()
     needs_hostname: bool = False
     name: str = ""
+    address: str = ""
 
 
 @dataclass
@@ -159,14 +160,15 @@ def load_direct(source: Mapping[str, Any] | Path | str, key: str | None = None) 
             resource=str(block["resource"]),
             hosts=tuple(str(h).lower() for h in hosts),  # type: ignore[union-attr]
             scopes=tuple(str(s) for s in scopes), needs_hostname=bool(block.get("needs_hostname")),
-            name=str(entry.get("name", "")))
+            name=str(entry.get("name", "")),
+            address=str(entry.get("address") or block["resource"]))
     except (KeyError, TypeError) as error:
         raise OAuthError("неполное описание прямого подключения") from error
     from direct_store import check_key
     check_key(svc.key)
     if not svc.hosts:
         raise OAuthError("не заданы домены сервиса")
-    for url in (svc.issuer, svc.resource):
+    for url in (svc.issuer, svc.resource, svc.address):
         _check_endpoint(url, svc.hosts)
     return svc
 
@@ -449,7 +451,8 @@ def exchange(svc: DirectService, meta: Meta, reg: Registration, flow: Flow, code
     data = _token_call(meta.token_endpoint, svc.hosts, form, reg.auth_method, reg.client_id,
                        reg.client_secret, transport)
     return Connection(
-        key=svc.key, issuer=svc.issuer, resource=svc.resource, hosts=list(svc.hosts),
+        key=svc.key, issuer=svc.issuer, resource=svc.resource, address=svc.address,
+        hosts=list(svc.hosts),
         token_endpoint=meta.token_endpoint, revocation_endpoint=meta.revocation_endpoint,
         client_id=reg.client_id, client_secret=reg.client_secret, auth_method=reg.auth_method,
         redirect_uri=flow.redirect_uri, **_tokens(data, None))

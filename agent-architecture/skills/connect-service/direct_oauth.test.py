@@ -250,7 +250,7 @@ class ScopeTests(Base):
         self.assertEqual(query["code_challenge"], [flow.challenge])
         self.assertEqual(query["code_challenge_method"], ["S256"])
         self.assertEqual(query["state"], [flow.state])
-        self.assertEqual(query["resource"], ["https://mcp.test/mcp"])
+        self.assertEqual(query["resource"], ["https://mcp.test"])
         self.assertEqual(query["scope"], ["read write"])
         self.assertGreaterEqual(len(flow.state), 22)  # 128 бит в base64url - 22 символа
         self.assertNotIn(flow.verifier, url)
@@ -359,7 +359,7 @@ class TokenTests(Base):
     def test_exchange_ok(self) -> None:
         conn = self.login()
         self.assertEqual((conn.key, conn.resource, conn.auth_method), ("testsvc",
-                         "https://mcp.test/mcp", "none"))
+                         "https://mcp.test", "none"))
         self.assertTrue(conn.refresh_token)
         self.assertGreater(conn.expires_at, time.time() + 3000)
         self.assertEqual(conn.redirect_uri, REDIRECT)

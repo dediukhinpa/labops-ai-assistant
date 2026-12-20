@@ -174,7 +174,7 @@ class Upstream:
                 raise NotConnected("подключение не найдено")
             used_session = self.session_id
             stream = direct_http.open_stream(
-                "POST", conn.resource, conn.hosts, self._headers(token, with_session), body,
+                "POST", conn.endpoint, conn.hosts, self._headers(token, with_session), body,
                 timeout, max_bytes, self.transport)
             if state is not None:
                 state.attach(stream)
@@ -262,7 +262,7 @@ class Upstream:
                 return
             try:
                 with direct_http.open_stream(
-                        "POST", conn.resource, conn.hosts, self._headers(token, with_session),
+                        "POST", conn.endpoint, conn.hosts, self._headers(token, with_session),
                         json.dumps(reply).encode(), REPLY_TIMEOUT_S, LIST_MAX_BYTES,
                         self.transport) as answer:
                     answer.read()
@@ -311,7 +311,7 @@ class Upstream:
             if conn is None:
                 raise NotConnected("подключение не найдено")
             with direct_http.open_stream(
-                    "POST", conn.resource, conn.hosts, self._headers(token, False),
+                    "POST", conn.endpoint, conn.hosts, self._headers(token, False),
                     json.dumps(payload).encode(), INIT_TIMEOUT_S, LIST_MAX_BYTES,
                     self.transport) as stream:
                 if stream.status == HTTP_UNAUTHORIZED and attempt == 0:

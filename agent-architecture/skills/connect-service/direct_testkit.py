@@ -153,7 +153,9 @@ class TestService:
         else:
             self.ca, self.cert, self.key = shared_ca(host)
         self.issuer = f"https://{host}{issuer_path}"
-        self.resource = f"https://{host}/mcp"
+        # Ресурс OAuth намеренно не совпадает с адресом MCP (так у Airtable).
+        self.resource = f"https://{host}"
+        self.address = f"https://{host}/mcp"
         self.register_method = "none"
         self.token_lifetime: float | None = 3600
         self.rotate = False
@@ -223,7 +225,7 @@ class TestService:
 
     def entry(self, key: str = "testsvc") -> dict[str, Any]:
         """Запись каталога с блоком direct для этого сервиса."""
-        return {"name": "Test Service", "address": self.resource, "aliases": [],
+        return {"name": "Test Service", "address": self.address, "aliases": [],
                 "direct": {"key": key, "issuer": self.issuer, "resource": self.resource,
                            "hosts": [self.host], "scopes": [], "needs_hostname": False}}
 

@@ -68,6 +68,7 @@ class Connection:
     token_endpoint: str
     client_id: str
     access_token: str
+    address: str = ""  # адрес MCP; пусто - совпадает с ресурсом
     redirect_uri: str = ""
     revocation_endpoint: str | None = None
     client_secret: str | None = None
@@ -79,6 +80,11 @@ class Connection:
     expired_notified: bool = False
     created_at: float = field(default_factory=time.time)
     shared: bool = False  # где лежит; в файл не пишется
+
+    @property
+    def endpoint(self) -> str:
+        """Куда ходить за инструментами (у Airtable отличается от ресурса OAuth)."""
+        return self.address or self.resource
 
     def __repr__(self) -> str:
         """Только безопасные поля."""
