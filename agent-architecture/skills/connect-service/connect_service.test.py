@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""Тесты connect_service.py: поиск, ссылки, сторож, доставка итога, безопасность."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import importlib.util
+import io
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).with_name("scripts") / "connect_service.py"
+spec = importlib.util.spec_from_file_location("connect_service", SCRIPT)
+cs = importlib.util.module_from_spec(spec)
+sys.modules["connect_service"] = cs
+spec.loader.exec_module(cs)
+
+NOTION_URL = "https://claude.ai/customize/connectors?needed=notion&return=terminal"
+MAIL = "someone@example.test"
+INSTALL_URL = "https://chatgpt.com/apps/calendar/install"
+
+FAKE_SERVER = textwrap.dedent('''
+    import json, os, sys, time
+    sc = json.load(open(os.environ["FAKE_SCENARIO"]))
+    home = os.environ["CODEX_HOME"]
+    rec = {"methods": [], "home": home, "entries": {}}
+    for n in os.listdir(home):
+        p = os.path.join(home, n)
+        rec["entries"][n] = {"link": os.path.islink(p),
+                             "target": os.path.realpath(p)}
+    def save():
+        tmp = os.environ["FAKE_RECORD"] + ".tmp"
+        json.dump(rec, open(tmp, "w"))
+        os.replace(tmp, os.environ["FAKE_RECORD"])
+    save()
+    if sc.get("mode") == "die":
+        sys.exit(3)
+    for line in sys.stdin:
+        m = json.loads(line)
+        if "method" not in m:
+            continue
+        rec["methods"].append(m["method"]); save()
+        if "id" not in m:
+            continue
+        meth, res = m["method"], {}
+        if meth == "plugin/search":
+            if sc.get("mode") == "hang_search":
+                time.sleep(60)
+            res = {"data": sc.get("search", []), "nextCursor": None}
+        elif meth == "plugin/read":
+            res = {"plugin": {"apps": sc.get("apps", [])}}
+        elif meth == "app/installed":
+            res = {"apps": sc.get("installed", [])}
+        print(json.dumps({"id": m["id"], "result": res}), flush=True)
+''')
+
+
+def hit(name: str, developer: str = "", plugin: str | None = None) -> dict:
+    """Элемент ответа plugin/search."""
+    return {"marketplaceName": "mk", "marketplacePath": None, "plugin": {
+        "id": f"id-{plugin or name}", "name": plugin or name.lower().replace(" ", "-"),
+        "interface": {"displayName": name, "developerName": developer,
+                      "shortDescription": f"{name} desc"}}}
+
+
+class CodexEnv(unittest.TestCase):
+    """Поддельный codex app-server и общий вход агента."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        shared = self.tmp / "shared"
+        shared.mkdir()
+        for name in cs.CODEX_SHARED_FILES:
+            (shared / name).write_text("secret" if name == "auth.json" else "")
+        self.home = self.tmp / "agent" / ".codex"
+        self.home.mkdir(parents=True)
+        for name in cs.CODEX_SHARED_FILES:
+            (self.home / name).symlink_to(shared / name)
+        self.shared = shared
+        self.record = self.tmp / "record.json"
+        self.scenario = self.tmp / "scenario.json"
+        self.server = self.tmp / "fake_server.py"
+        self.server.write_text(FAKE_SERVER)
+        self.binary = self.tmp / "codex"
+        self.binary.write_text(f'#!/bin/sh\nexec {sys.executable} {self.server} "$@"\n')
+        self.binary.chmod(0o755)
+        self.set_scenario({})
+        env = {"FAKE_SCENARIO": str(self.scenario), "FAKE_RECORD": str(self.record),
+               "CODEX_BIN": str(self.binary), "CODEX_HOME": str(self.home),
+               "CLAUDE_LAB": str(self.tmp / "lab"), "AGENT_ID": "agent"}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def set_scenario(self, data: dict) -> None:
+        self.scenario.write_text(json.dumps(data))
+
+    def recorded(self) -> dict:
+        return json.loads(self.record.read_text())
+
+
+class CodexTests(CodexEnv):
+    def test_allowed_methods_constant(self) -> None:
+        self.assertEqual(cs.ALLOWED_METHODS,
+                         {"initialize", "plugin/search", "plugin/read", "app/installed"})
+
+    def test_forbidden_method_never_sent(self) -> None:
+        with cs.CodexBackend()._factory() as client:
+            for method in ("plugin/install", "plugin/uninstall", "config/write", "account/logout"):
+                with self.assertRaises(cs.ForbiddenMethod):
+                    client.request(method, {})
+        self.assertNotIn("plugin/install", self.recorded()["methods"])
+        self.assertLessEqual(set(self.recorded()["methods"]), {"initialize", "initialized"})
+
+    def test_auth_untouched_and_locks_linked(self) -> None:
+        auth = self.shared / "auth.json"
+        before = (auth.read_bytes(), auth.stat().st_mtime_ns)
+        self.set_scenario({"search": [hit("Calendar")]})
+        cs.CodexBackend().resolve("Calendar", None)
+        self.assertEqual((auth.read_bytes(), auth.stat().st_mtime_ns), before)
+        entries = self.recorded()["entries"]
+        for name in cs.CODEX_SHARED_FILES:
+            self.assertTrue(entries[name]["link"], name)
+            self.assertEqual(entries[name]["target"], os.path.realpath(self.shared / name))
+
+    def test_temp_home_removed_after_success_error_and_death(self) -> None:
+        backend = cs.CodexBackend()
+        backend.resolve("Calendar", None)
+        self.assertFalse(Path(self.recorded()["home"]).exists())
+        self.assertTrue((self.shared / "auth.json").exists())
+        self.set_scenario({"mode": "die"})
+        with self.assertRaises(cs.BackendError):
+            backend.resolve("Calendar", None)
+        self.assertFalse(Path(self.recorded()["home"]).exists())
+        self.assertTrue((self.shared / "auth.json.lock").exists())
+
+    def test_temp_home_removed_on_sigterm(self) -> None:
+        self.set_scenario({"mode": "hang_search"})
+        env = dict(os.environ, LABOPS_HARNESS="codex")
+        proc = subprocess.Popen([sys.executable, str(SCRIPT), "find", "Calendar"], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if self.record.exists() and "plugin/search" in self.recorded().get("methods", []):
+                break
+            time.sleep(0.1)
+        home = Path(self.recorded()["home"])
+        self.assertTrue(home.exists())
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=15)
+        self.assertFalse(home.exists())
+        self.assertTrue((self.shared / "auth.json").exists())
+
+    def test_installed_name_gets_connected_without_search(self) -> None:
+        self.set_scenario({"installed": [
+            {"id": "a1", "runtimeName": "Google Calendar", "enabled": True, "callable": True}]})
+        res = cs.CodexBackend().resolve("google  calendar™", None)
+        self.assertEqual(res.status, "connected")
+        self.assertNotIn("plugin/search", self.recorded()["methods"])
+
+    def test_similar_is_not_found(self) -> None:
+        self.set_scenario({"search": [hit("Calendar Pro"), hit("Calendar Plus")]})
+        res = cs.CodexBackend().resolve("Calendar", None)
+        self.assertEqual(res.status, "similar")
+        self.assertIsNone(res.service)
+        self.assertEqual(len(res.alternatives), 2)
+
+    def test_not_found(self) -> None:
+        self.assertEqual(cs.CodexBackend().resolve("Whoop", None).status, "not_found")
+
+    def test_exact_prefers_openai(self) -> None:
+        self.set_scenario({"search": [hit("Calendar", "Someone", "cal-a"),
+                                      hit("Calendar", "OpenAI", "cal-b")]})
+        res = cs.CodexBackend().resolve("calendar", None)
+        self.assertEqual((res.status, res.service.id), ("found", "cal-b"))
+
+    def test_exact_ambiguous_is_similar(self) -> None:
+        self.set_scenario({"search": [hit("Calendar", "A", "cal-a"),
+                                      hit("Calendar", "B", "cal-b")]})
+        self.assertEqual(cs.CodexBackend().resolve("Calendar", None).status, "similar")
+
+    def link_for(self, installed: list, apps: list) -> cs.LinkResult:
+        self.set_scenario({"search": [hit("Calendar")], "apps": apps, "installed": installed})
+        backend = cs.CodexBackend()
+        res = backend.resolve("Calendar", None)
+        self.assertEqual(res.status, "found")
+        return backend.start_link(res.service, None)
+
+    def test_link_pending_and_connected(self) -> None:
+        apps = [{"id": "a1", "installUrl": INSTALL_URL}, {"id": "a2", "installUrl": None}]
+        res = self.link_for([], apps)
+        self.assertEqual((res.status, res.url), ("pending", INSTALL_URL))
+        # Не все apps подключены -> ещё не подключено.
+        ok = {"id": "a1", "enabled": True, "callable": True}
+        self.assertEqual(self.link_for([ok], apps).status, "pending")
+        both = [ok, {"id": "a2", "enabled": True, "callable": True}]
+        self.assertEqual(self.link_for(both, apps).status, "connected")
+        # enabled=false или callable=false не считаются подключением.
+        off = [{"id": "a1", "enabled": False, "callable": True}]
+        self.assertEqual(self.link_for(off, [apps[0]]).status, "pending")
+
+    def test_link_without_apps_unavailable_and_foreign_domain(self) -> None:
+        self.assertEqual(self.link_for([], []).status, "unavailable")
+        res = self.link_for([], [{"id": "a1", "installUrl": "https://chatgpt.com.evil.test/x"}])
+        self.assertEqual((res.status, res.url), ("unavailable", ""))
+        self.assertEqual(self.link_for([], [{"id": "a1", "installUrl": "http://chatgpt.com/x"}])
+                         .status, "unavailable")
+
+    def test_other_agents_by_realpath(self) -> None:
+        lab = self.tmp / "lab"
+        for agent, same in (("agent", True), ("buddy", True), ("loner", False)):
+            home = lab / agent / ".codex"
+            home.mkdir(parents=True)
+            target = self.shared / "auth.json"
+            if not same:
+                target = lab / "other-auth.json"
+                target.write_text("x")
+            (home / "auth.json").symlink_to(target)
+        self.assertEqual(cs.CodexBackend().other_agents("agent"), ["buddy"])
+
+
+class UrlTests(unittest.TestCase):
+    def test_safe_url(self) -> None:
+        good = "https://chatgpt.com/apps/x?y=1"
+        self.assertEqual(cs.safe_url(good, "chatgpt.com"), good)
+        for bad in ("http://chatgpt.com/x", "https://chatgpt.com.evil.test/x",
+                    "https://evil.test/chatgpt.com", "https://u:p@chatgpt.com/x",
+                    "https://chatgpt.com@evil.test/x", "https://chatgpt.com/a b",
+                    "javascript:alert(1)", "", "https://sub.chatgpt.com/x"):
+            self.assertEqual(cs.safe_url(bad, "chatgpt.com"), "", bad)
+
+    def test_normalize(self) -> None:
+        self.assertEqual(cs.normalize(" Google  Calendar™ "), cs.normalize("google-calendar"))
+        self.assertEqual(cs.normalize("monday.com"), cs.normalize("Monday com"))
+
+    def test_scrub(self) -> None:
+        self.assertNotIn("@", cs.scrub(f"mail {MAIL} ok"))
+        self.assertNotIn("A" * 40, cs.scrub("tok " + "A" * 40))
+
+    def test_scrub_keeps_link_with_long_id(self) -> None:
+        link = "https://chatgpt.com/apps/x/connector_" + "0a" * 16
+        out = cs.scrub_fields({"url": link, "note": MAIL, "service": {"id": "B" * 40, "name": "C" * 40}})
+        self.assertEqual(out["url"], link)
+        self.assertEqual(out["service"]["id"], "B" * 40)
+        self.assertNotIn("@", out["note"])
+        self.assertNotIn("C" * 40, out["service"]["name"])
+
+
+NOTION_OUT = (
+    'Checking your claude.ai connectors…\nThat address belongs to "Notion" in the directory.\n'
+    f"Claude Code is signed in as {MAIL} ({MAIL}'s Organization).\nOpen this link:\n"
+    f"  \x1b]8;;{NOTION_URL}\x07{NOTION_URL}\x1b]8;;\x07\n\nOn claude.ai, press Connect.\n"
+)
+UNKNOWN_OUT = (
+    '"Zz" will connect to mcp.example.test. Add it on claude.ai only if you trust that server.\n'
+    f"signed in as {MAIL}\nOpen this link:\n  https://claude.ai/customize/connectors?modal=add\n"
+)
+LIST_OUT = "Checking MCP server health…\n\n" \
+           "claude.ai Notion: https://mcp.notion.com/mcp - ✔ Connected\n" \
+           "claude.ai Slack: https://mcp.slack.com/mcp - ! Needs authentication\n"
+
+
+class Runner:
+    """Подменяет запуск claude, запоминает вызовы."""
+
+    def __init__(self, listing: str = "", add: str = NOTION_OUT, login: str = "") -> None:
+        self.calls: list[list[str]] = []
+        self.outputs = {"list": listing, "add": add, "login": login}
+
+    def __call__(self, args: list[str]) -> str:
+        self.calls.append(args)
+        return self.outputs[args[1]]
+
+
+class ClaudeTests(unittest.TestCase):
+    def test_parse_and_link_extraction(self) -> None:
+        items = cs.parse_list(LIST_OUT)
+        self.assertEqual([(i.short, i.connected) for i in items],
+                         [("Notion", True), ("Slack", False)])
+        self.assertEqual(cs.extract_claude_link(NOTION_OUT), NOTION_URL)
+        evil = f"\x1b]8;;https://evil.test/x\x07 https://claude.ai.evil.test/y {MAIL}"
+        self.assertEqual(cs.extract_claude_link(evil), "")
+
+    def test_found_link_and_no_mail(self) -> None:
+        runner = Runner(listing="")
+        backend = cs.ClaudeBackend(runner)
+        res = backend.resolve("Notion", None)
+        self.assertEqual((res.status, res.service.name), ("found", "Notion"))
+        link = backend.start_link(res.service, None)
+        self.assertEqual((link.status, link.url), ("pending", NOTION_URL))
+        self.assertEqual(runner.calls[-1][:3], ["mcp", "add", "--web"])
+        args = argparse.Namespace(name="Notion", url=None, chat_id="1", no_watch=True)
+        with mock.patch.dict(os.environ, {"AGENT_ID": "me", "CLAUDE_LAB": tempfile.mkdtemp()}):
+            out = cs.cmd_link(args, backend)
+        self.assertNotIn(MAIL, json.dumps(out))
+        self.assertEqual(out["status"], "pending")
+        self.assertFalse(out["watching"])
+
+    def test_connected_gets_no_new_link(self) -> None:
+        runner = Runner(listing=LIST_OUT)
+        backend = cs.ClaudeBackend(runner)
+        args = argparse.Namespace(name="notion", url=None, chat_id="1", no_watch=False)
+        with mock.patch.object(cs, "spawn_watcher") as spawn:
+            out = cs.cmd_link(args, backend)
+        self.assertEqual(out["status"], "connected")
+        self.assertIsNone(out["url"])
+        spawn.assert_not_called()
+        self.assertTrue(all(call[1] == "list" for call in runner.calls))
+
+    def test_known_needs_auth_uses_login(self) -> None:
+        login = f"Visit this URL:\n  \x1b]8;;{NOTION_URL}\x07{NOTION_URL}\x1b]8;;\x07\n"
+        runner = Runner(listing=LIST_OUT, login=login)
+        backend = cs.ClaudeBackend(runner)
+        res = backend.resolve("Slack", None)
+        self.assertEqual(res.status, "found")
+        self.assertTrue(res.service.ref["known"])
+        self.assertEqual(backend.start_link(res.service, None).url, NOTION_URL)
+        self.assertEqual(runner.calls[-1], ["mcp", "login", "claude.ai Slack", "--no-browser"])
+
+    def test_unknown_address_is_not_found_without_link(self) -> None:
+        backend = cs.ClaudeBackend(Runner(add=UNKNOWN_OUT))
+        res = backend.resolve("Zz", "https://mcp.example.test/mcp")
+        self.assertEqual(res.status, "not_found")
+        self.assertNotIn("https://", res.note)
+
+    def test_not_in_catalog_hint_and_similar(self) -> None:
+        backend = cs.ClaudeBackend(Runner())
+        res = backend.resolve("WHOOP", None)
+        self.assertEqual(res.status, "not_found")
+        self.assertIn("--url", res.note)
+        google = backend.resolve("Google", None)
+        self.assertEqual(google.status, "similar")
+        self.assertIsNone(google.service)
+
+    def test_iphone_calendar_not_google(self) -> None:
+        res = cs.ClaudeBackend(Runner()).resolve("календарь айфона", None)
+        self.assertNotEqual(res.status, "found")
+        for svc in res.alternatives:
+            self.assertNotIn("Google", svc.name)
+
+    def test_aliases_and_catalog_addresses(self) -> None:
+        catalog = cs.load_catalog()
+        self.assertEqual(len(catalog), 20)
+        for entry in catalog:
+            self.assertTrue(entry["address"].startswith("https://"))
+        backend = cs.ClaudeBackend(Runner())
+        self.assertEqual(backend.resolve("гугл календарь", None).service.name, "Google Calendar")
+        self.assertEqual(backend.resolve("Gmail", None).service.name, "Gmail")
+
+    def test_runs_from_empty_temp_dir(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        ws = tmp / "ws"
+        ws.mkdir()
+        fake = tmp / "claude"
+        fake.write_text('#!/bin/sh\npwd > "$REC"\nls -A | wc -l >> "$REC"\n'
+                        'cat >> "$REC"\necho ok\n')
+        fake.chmod(0o755)
+        rec = tmp / "rec"
+        with mock.patch.dict(os.environ, {"CLAUDE_BIN": str(fake), "REC": str(rec),
+                                          "AGENT_WORKSPACE": str(ws)}):
+            os.chdir(ws)
+            out = cs.run_claude(["mcp", "list"])
+        lines = rec.read_text().splitlines()
+        self.assertIn("ok", out)
+        self.assertNotEqual(lines[0], str(ws))
+        self.assertNotEqual(Path(lines[0]).resolve(), ws.resolve())
+        self.assertEqual(lines[1].strip(), "0")
+        self.assertFalse(Path(lines[0]).exists())
+        self.assertEqual(len(lines), 2)  # stdin = /dev/null
+
+
+class FakeClock(cs.Clock):
+    def __init__(self) -> None:
+        self.t = 0.0
+        self.pauses: list[float] = []
+
+    def now(self) -> float:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.pauses.append(seconds)
+        self.t += seconds
+
+
+class ScriptedBackend:
+    """Бэкенд с заранее заданными ответами is_connected."""
+
+    name = "codex"
+
+    def __init__(self, answers: list) -> None:
+        self.answers = list(answers)
+        self.calls = 0
+
+    def is_connected(self, service: cs.Service) -> bool:
+        self.calls += 1
+        value = self.answers.pop(0) if self.answers else False
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+SERVICE = cs.Service("cal", "Calendar", ref={"app_ids": ["a1"]})
+
+
+class WatcherTests(unittest.TestCase):
+    def watch(self, answers: list, harness: str = "codex") -> tuple[str, FakeClock, int]:
+        clock = FakeClock()
+        backend = ScriptedBackend(answers)
+        outcome = cs.Watcher(backend, SERVICE, cs.timing_for(harness), clock).run()
+        return outcome, clock, backend.calls
+
+    def test_timeout_and_schedule_codex(self) -> None:
+        outcome, clock, _ = self.watch([])
+        self.assertEqual(outcome, "timeout")
+        self.assertEqual(clock.pauses[:20], [15.0] * 20)
+        self.assertEqual(set(clock.pauses[20:]), {30.0})
+        self.assertAlmostEqual(clock.t, 30 * 60)
+
+    def test_schedule_claude(self) -> None:
+        _, clock, _ = self.watch([], "claude")
+        self.assertEqual(clock.pauses[:15], [20.0] * 15)
+        self.assertEqual(set(clock.pauses[15:]), {60.0})
+
+    def test_connected(self) -> None:
+        self.assertEqual(self.watch([False, False, True])[0], "connected")
+
+    def test_single_failure_does_not_end_wait(self) -> None:
+        err = cs.BackendError("x")
+        self.assertEqual(self.watch([err, False, err, err, True])[0], "connected")
+
+    def test_five_failures_is_error(self) -> None:
+        err = cs.BackendError("x")
+        outcome, _, calls = self.watch([err] * 5 + [True])
+        self.assertEqual((outcome, calls), ("error", 5))
+
+
+class SingleWatcherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ws = Path(tempfile.mkdtemp())
+        patcher = mock.patch.dict(os.environ, {"AGENT_WORKSPACE": str(self.ws), "AGENT_ID": "me",
+                                               "CLAUDE_LAB": str(self.ws / "lab")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def watch_args(self) -> argparse.Namespace:
+        payload = json.dumps({**SERVICE.public(), "ref": SERVICE.ref})
+        return argparse.Namespace(backend="codex", service=payload, chat_id="7")
+
+    def lock_path(self) -> Path:
+        path = self.ws / cs.STATE_SUBDIR / f"{cs.state_slug('codex', SERVICE)}.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def test_second_link_same_url_and_no_second_spawn(self) -> None:
+        backend = mock.Mock(spec=cs.CodexBackend)
+        backend.name = "codex"
+        backend.resolve.return_value = cs.Resolution("found", SERVICE)
+        backend.start_link.return_value = cs.LinkResult("pending", INSTALL_URL)
+        backend.other_agents.return_value = ["buddy"]
+        args = argparse.Namespace(name="Calendar", url=None, chat_id="7", no_watch=False)
+        with mock.patch.object(cs, "spawn_watcher") as spawn:
+            first = cs.cmd_link(args, backend)
+            self.assertTrue(first["watching"])
+            self.assertTrue(first["shared_login"])
+            self.assertEqual(first["other_agents"], ["buddy"])
+            spawn.assert_called_once()
+            # Сторож «живёт»: держит блокировку файла сам.
+            with open(self.lock_path(), "a+") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                second = cs.cmd_link(args, backend)
+            spawn.assert_called_once()
+        self.assertEqual((second["url"], second["watching"]), (INSTALL_URL, True))
+        self.assertEqual(backend.start_link.call_count, 1)
+        self.assertEqual(oct(stat.S_IMODE((self.lock_path().with_suffix(".json")).stat().st_mode)),
+                         "0o600")
+
+    def test_watch_exits_if_locked_by_another(self) -> None:
+        delivery = mock.Mock()
+        with open(self.lock_path(), "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rc = cs.cmd_watch(self.watch_args(), FakeClock(), ScriptedBackend([True]), delivery)
+        self.assertEqual(rc, 0)
+        delivery.send.assert_not_called()
+
+    def test_exactly_one_outcome_delivered_and_lock_released(self) -> None:
+        delivery = mock.Mock()
+        rc = cs.cmd_watch(self.watch_args(), FakeClock(), ScriptedBackend([False, True]), delivery)
+        self.assertEqual(rc, 0)
+        delivery.send.assert_called_once()
+        self.assertEqual(delivery.send.call_args.args[0], "connected")
+        self.assertFalse(cs.watcher_running(self.lock_path()))
+
+    def test_timeout_outcome_delivered_once(self) -> None:
+        delivery = mock.Mock()
+        cs.cmd_watch(self.watch_args(), FakeClock(), ScriptedBackend([]), delivery)
+        delivery.send.assert_called_once()
+        self.assertEqual(delivery.send.call_args.args[0], "timeout")
+
+
+class DeliveryTests(unittest.TestCase):
+    def test_codex_file_contract(self) -> None:
+        ws = Path(tempfile.mkdtemp())
+        delivery = cs.CodexDelivery(ws)
+        delivery.send("connected", SERVICE, "55")
+        delivery.send("timeout", SERVICE, "55")
+        files = sorted((ws / cs.INBOX_SUBDIR).iterdir())
+        self.assertEqual(len(files), 2)
+        self.assertTrue(all(f.suffix == ".json" and not f.name.startswith(".") for f in files))
+        first, second = (json.loads(f.read_text()) for f in files)
+        self.assertEqual((first["source"], first["chat_id"], first["refresh_tools"]),
+                         ("connect_service", "55", True))
+        self.assertIsInstance(first["ts"], int)
+        self.assertFalse(second["refresh_tools"])
+        self.assertIn("ONE", first["text"])
+        self.assertNotIn("poll", first["text"].split("ONE", 1)[0])
+
+    def make_claude(self, idle_after: int | None) -> tuple[cs.ClaudeDelivery, mock.Mock, list]:
+        pane = mock.Mock()
+        state = {"n": 0}
+
+        def idle() -> bool:
+            state["n"] += 1
+            return idle_after is not None and state["n"] > idle_after
+
+        pane.clean_idle.side_effect = idle
+        pane.send_line.return_value = True
+        posted: list = []
+        def poster(text: str, chat: str) -> bool:
+            posted.append((text, chat))
+            return True
+
+        return cs.ClaudeDelivery(pane, FakeClock(), poster), pane, posted
+
+    def test_new_connector_reload_then_message(self) -> None:
+        delivery, pane, posted = self.make_claude(idle_after=2)
+        delivery.send("connected", cs.Service("n", "Notion", ref={"known": False}), "9")
+        pane.send_line.assert_called_once_with("/reload-plugins")
+        self.assertEqual(posted[0][1], "9")
+        self.assertNotIn("NOT refreshed", posted[0][0])
+
+    def test_known_connector_reconnect(self) -> None:
+        delivery, pane, _ = self.make_claude(idle_after=0)
+        delivery.send("connected", cs.Service("s", "Slack", ref={"known": True}), "9")
+        pane.send_line.assert_called_once_with("/mcp reconnect claude.ai Slack")
+
+    def test_no_idle_sends_honest_message_without_refresh(self) -> None:
+        delivery, pane, posted = self.make_claude(idle_after=None)
+        delivery.send("connected", SERVICE, "9")
+        pane.send_line.assert_not_called()
+        self.assertIn("NOT refreshed", posted[0][0])
+
+    def test_timeout_does_not_touch_pane(self) -> None:
+        delivery, pane, posted = self.make_claude(idle_after=0)
+        delivery.send("timeout", SERVICE, "9")
+        pane.send_line.assert_not_called()
+        pane.clean_idle.assert_not_called()
+        self.assertEqual(len(posted), 1)
+
+    def test_post_retries_then_gives_up(self) -> None:
+        pane = mock.Mock()
+        poster = mock.Mock(return_value=False)
+        cs.ClaudeDelivery(pane, FakeClock(), poster).send("error", SERVICE, "9")
+        self.assertEqual(poster.call_count, cs.POST_ATTEMPTS)
+
+
+class HarnessTests(unittest.TestCase):
+    def test_harness_resolution(self) -> None:
+        lab = Path(tempfile.mkdtemp())
+        (lab / "shared").mkdir()
+        (lab / "shared" / "swarm.env").write_text(
+            'HARNESS="codex"\nHARNESS_AGENT_MY_BOT=claude\nOTHER=1\n')
+        base = {"CLAUDE_LAB": str(lab), "AGENT_ID": "x"}
+        with mock.patch.dict(os.environ, base):
+            os.environ.pop("LABOPS_HARNESS", None)
+            self.assertEqual(cs.harness_name(), "codex")
+            os.environ["AGENT_ID"] = "my-bot"
+            self.assertEqual(cs.harness_name(), "claude")
+            os.environ["LABOPS_HARNESS"] = "codex"
+            self.assertEqual(cs.harness_name(), "codex")
+            os.environ["LABOPS_HARNESS"] = "bogus"
+            with self.assertRaises(cs.BackendError):
+                cs.harness_name()
+
+    def test_json_only_on_stdout(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cs.emit({"status": "x", "note": MAIL})
+        self.assertEqual(len(buf.getvalue().strip().splitlines()), 1)
+        self.assertNotIn(MAIL, buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

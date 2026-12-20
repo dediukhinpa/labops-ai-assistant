@@ -448,7 +448,7 @@ fi
 log "Copying memory-management scripts..."
 # task_poller.py -- тело поллера рядом с обёрткой task-poller.sh: обёртка ищет
 # его в своём каталоге и без него молча выходит, а доставка задач умирает.
-for script in active-writer.sh reflect-nudge.sh decay-sweep.sh archive-roll.sh brain-flush.sh task-poller.sh task_poller.py mcp-call.sh reply_guard.py; do
+for script in active-writer.sh reflect-nudge.sh decay-sweep.sh archive-roll.sh brain-flush.sh task-poller.sh task_poller.py mcp-call.sh reply_guard.py elicitation_hook.py; do
     if [ -f "${SCRIPTS_DIR}/${script}" ]; then
         if [ "$CONVERT_WITHOUT_BRAIN" = "1" ]; then
             note "Skipping (no shared memory): scripts/${script}"
@@ -465,7 +465,7 @@ for script in active-writer.sh reflect-nudge.sh decay-sweep.sh archive-roll.sh b
 done
 
 log "Copying hooks..."
-for hook in heartbeat-hook.sh session-start-hook.sh stop-hook.sh precompact-hook.sh; do
+for hook in heartbeat-hook.sh session-start-hook.sh stop-hook.sh precompact-hook.sh elicitation-hook.sh; do
     if [ -f "${HOOKS_DIR}/${hook}" ]; then
         if [ "$CONVERT_WITHOUT_BRAIN" = "1" ]; then
             note "Skipping (no shared memory): hooks/${hook}"

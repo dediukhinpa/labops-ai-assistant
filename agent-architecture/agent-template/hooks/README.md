@@ -15,6 +15,7 @@ so the harness is never stalled.
 | `stop-hook.sh` | `Stop` (end of each turn) | Append a salience-tagged episodic entry to `core/active/episodic.md` (via `scripts/active-writer.sh`) + a verbose JSON line to `logs/verbose-YYYY-MM-DD.jsonl`; increment the turn counter and, every `MEMORY_CHECKPOINT_EVERY_N_TURNS` (default 20), fire `scripts/reflect-nudge.sh --reason checkpoint`; once a day run `decay-sweep.sh` + `archive-roll.sh`. |
 | `precompact-hook.sh` | `PreCompact` | Snapshot `core/active/episodic.md` to `core/active/pre-compact/recent-<ts>.md`; keep newest `KEEP_SNAPSHOTS` (default 10); then `scripts/brain-flush.sh --reason precompact`. |
 | `heartbeat-hook.sh` | SessionStart, UserPromptSubmit, Pre/PostToolUse, Notification, Stop | Touch `state/heartbeat` -- the watchdog reads it as the liveness signal. |
+| `elicitation-hook.sh` | `Elicitation` | An MCP server asks the person for input: forward the question to their Telegram chat (`scripts/elicitation_hook.py`, `POST /hooks/elicitation`). Last real message not from Telegram (background turn) or any error -> `decline`, exit 0; timeout 320 s. |
 
 ### Lost replies (`scripts/reply_guard.py`)
 

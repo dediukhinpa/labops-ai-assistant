@@ -1,0 +1,1121 @@
+#!/usr/bin/env python3
+"""Подключение внешнего сервиса (календарь, почта, Notion...) по ссылке для человека в чате.
+
+Команды (в stdout всегда один JSON-объект; код 0 для штатных ответов, 1 при сбое):
+
+    find "<имя>" [--url <адрес MCP>]
+    link "<имя или id>" --chat-id <чат> [--url <адрес MCP>] [--no-watch]
+    status "<имя или id>"
+    watch ...            внутренняя команда: отдельный процесс-сторож
+
+Харнес берётся из LABOPS_HARNESS, иначе из shared/swarm.env (как в lib/harness.sh):
+
+* codex: каталог плагинов и список подключений читает ``codex app-server`` (только
+  чтение, отдельный временный CODEX_HOME со ссылками на общий вход агента);
+* claude: ``claude mcp list`` / ``login`` / ``add --web`` из новой пустой папки.
+
+Скрипт НИЧЕГО не отключает и не подключает сам: он лишь получает ссылку, которую человек
+открывает в браузере. Не вызываются logout, login (codex), plugin/install, plugin/uninstall,
+config/*; auth.json не записывается (список разрешённых методов держит ALLOWED_METHODS).
+
+Переменные окружения: AGENT_WORKSPACE, AGENT_ID, CLAUDE_LAB, CODEX_HOME, CODEX_BIN,
+CLAUDE_BIN, TELEGRAM_WEBHOOK_PORT / TELEGRAM_WEBHOOK_TOKEN / TELEGRAM_WEBHOOK_HOST.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import fcntl
+import hashlib
+import importlib.util
+import json
+import logging
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import urlsplit
+
+LOG = logging.getLogger("connect_service")
+
+# --- общие константы ---------------------------------------------------------------------
+MAX_ALTERNATIVES = 5
+WAIT_LIMIT_S = 30 * 60
+SEC_PER_MIN = 60
+MAX_CONSECUTIVE_FAILURES = 5
+# Паузы между проверками: (первые FAST_WINDOW_S секунд, потом).
+CODEX_FAST_S, CODEX_SLOW_S, CODEX_FAST_WINDOW_S = 15.0, 30.0, 300.0
+CLAUDE_FAST_S, CLAUDE_SLOW_S, CLAUDE_FAST_WINDOW_S = 20.0, 60.0, 300.0
+IDLE_WAIT_S = 10 * 60
+IDLE_POLL_S = 5.0
+AFTER_COMMAND_PAUSE_S = 3.0
+POST_ATTEMPTS = 3
+POST_RETRY_PAUSE_S = 5.0
+HTTP_TIMEOUT_S = 10.0
+CODEX_REQUEST_TIMEOUT_S = 15.0
+CODEX_STOP_GRACE_S = 3.0
+CLAUDE_TIMEOUT_S = 30.0
+SEARCH_LIMIT = 20
+DEFAULT_INPUT_COL0 = 2
+DIR_MODE = 0o700
+FILE_MODE = 0o600
+STATE_SUBDIR = Path("state") / "connect-service"
+INBOX_SUBDIR = Path("state") / "codex-inbox"
+CATALOG_FILE = "claude_services.json"
+PREFERRED_DEVELOPER = "openai"
+CODEX_SHARED_FILES = ("auth.json", "auth.json.lock", "auth.lock")
+CODEX_URL_HOST = "chatgpt.com"
+CLAUDE_URL_HOST = "claude.ai"
+CLAUDE_PREFIX = "claude.ai "
+SIMILAR_RATIO = 0.8
+MIN_SIMILAR_LEN = 3
+MS_PER_SEC = 1000
+SECRET_RE = re.compile(r"[A-Za-z0-9_\-]{32,}")
+EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+HIDDEN = "[скрыто]"
+# Проверенная ссылка (safe_url) и id каталога: вырезание испортило бы адрес для человека.
+RAW_FIELDS = frozenset({"url", "id"})
+
+OUTCOME_CONNECTED, OUTCOME_TIMEOUT, OUTCOME_ERROR = "connected", "timeout", "error"
+
+# Единственные методы app-server, которые клиент вообще согласен отправить (R8).
+ALLOWED_METHODS = frozenset({"initialize", "plugin/search", "plugin/read", "app/installed"})
+ALLOWED_NOTIFICATIONS = frozenset({"initialized"})
+
+
+class BackendError(Exception):
+    """Сбой бэкенда: текст безопасен для показа (без токенов и адресов почты)."""
+
+
+class ForbiddenMethod(BackendError):
+    """Клиент отказался отправлять метод вне списка разрешённых."""
+
+
+# --- модель -------------------------------------------------------------------------------
+@dataclass
+class Service:
+    """Сервис в каталоге. ``ref`` - служебные данные бэкенда, наружу не выдаются."""
+
+    id: str
+    name: str
+    developer: str = ""
+    description: str = ""
+    ref: dict[str, Any] = field(default_factory=dict)
+
+    def public(self) -> dict[str, str]:
+        """Поля, которые попадают в JSON ответа."""
+        return {
+            "id": self.id, "name": self.name,
+            "developer": self.developer, "description": self.description,
+        }
+
+
+@dataclass
+class Resolution:
+    """Итог поиска имени: found | similar | not_found | connected."""
+
+    status: str
+    service: Service | None = None
+    alternatives: list[Service] = field(default_factory=list)
+    note: str = ""
+
+
+@dataclass
+class LinkResult:
+    """Итог получения ссылки: pending | connected | unavailable | not_found."""
+
+    status: str
+    url: str = ""
+    note: str = ""
+
+
+class Backend(Protocol):
+    """Бэкенд харнеса."""
+
+    name: str
+
+    def resolve(self, query: str, url: str | None) -> Resolution:
+        """Ищет сервис по имени или id."""
+
+    def start_link(self, service: Service, url: str | None) -> LinkResult:
+        """Получает ссылку подключения (или сообщает, что уже подключено)."""
+
+    def is_connected(self, service: Service) -> bool:
+        """Подключён ли сервис сейчас."""
+
+    def other_agents(self, own_id: str) -> list[str]:
+        """Агенты, у которых то же подключение (общий вход)."""
+
+
+def normalize(text: str) -> str:
+    """Сравнимая форма имени: без регистра, пробелов, знаков и ™."""
+    text = unicodedata.normalize("NFKC", text.replace("™", "").replace("®", ""))
+    return re.sub(r"[\W_]+", "", text.casefold())
+
+
+def safe_url(raw: str, host: str) -> str:
+    """Возвращает ссылку, если она https на ровно этот домен; иначе пустую строку."""
+    raw = (raw or "").strip()
+    if not raw or re.search(r"[\s\x00-\x1f\x7f]", raw):
+        return ""
+    try:
+        parts = urlsplit(raw)
+        hostname = parts.hostname
+        parts.port  # noqa: B018 - проверка порта
+    except ValueError:
+        return ""
+    if parts.scheme != "https" or parts.username or parts.password or hostname != host:
+        return ""
+    return raw
+
+
+def scrub(text: str) -> str:
+    """Убирает из текста адреса почты и длинные токеноподобные строки."""
+    return SECRET_RE.sub(HIDDEN, EMAIL_RE.sub(HIDDEN, text))
+
+
+def similar_names(query: str, services: list[Service]) -> list[Service]:
+    """Похожие на запрос сервисы (подстрока или близкая строка), до MAX_ALTERNATIVES."""
+    key = normalize(query)
+    if not key:
+        return []
+    scored: list[tuple[float, Service]] = []
+    for svc in services:
+        other = normalize(svc.name)
+        if not other:
+            continue
+        ratio = difflib.SequenceMatcher(None, key, other).ratio()
+        contains = min(len(key), len(other)) >= MIN_SIMILAR_LEN and (key in other or other in key)
+        if contains or ratio >= SIMILAR_RATIO:
+            scored.append((1.0 if contains else ratio, svc))
+    scored.sort(key=lambda item: -item[0])
+    return [svc for _, svc in scored[:MAX_ALTERNATIVES]]
+
+
+# --- окружение роя ------------------------------------------------------------------------
+def lab_dir() -> Path:
+    """Корень лаборатории агентов."""
+    return Path(os.environ.get("CLAUDE_LAB") or Path.home() / ".claude-lab")
+
+
+def read_swarm_key(key: str) -> str:
+    """Значение строки KEY=... из shared/swarm.env (последняя строка выигрывает)."""
+    value = ""
+    try:
+        lines = (lab_dir() / "shared" / "swarm.env").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        match = re.match(rf"\s*{re.escape(key)}=(.*)$", line)
+        if match:
+            value = match.group(1).strip().strip("\"'")
+    return value
+
+
+def harness_name() -> str:
+    """Харнес: LABOPS_HARNESS, иначе собственный харнес агента, иначе харнес роя."""
+    value = os.environ.get("LABOPS_HARNESS", "").strip()
+    agent = os.environ.get("AGENT_ID", "")
+    if not value and re.fullmatch(r"[a-z0-9][a-z0-9-]*", agent):
+        value = read_swarm_key("HARNESS_AGENT_" + agent.upper().replace("-", "_"))
+    value = value or read_swarm_key("HARNESS") or "claude"
+    if value not in ("claude", "codex"):
+        raise BackendError("неизвестный харнес роя")
+    return value
+
+
+def lab_agents(own_id: str) -> list[str]:
+    """Другие агенты лаборатории этого пользователя (по каталогам с .claude или .codex)."""
+    names: list[str] = []
+    try:
+        entries = sorted(lab_dir().iterdir())
+    except OSError:
+        return names
+    for entry in entries:
+        if entry.name in ("shared", own_id) or not entry.is_dir():
+            continue
+        if (entry / ".claude").is_dir() or (entry / ".codex").is_dir():
+            names.append(entry.name)
+    return names
+
+
+# --- бэкенд codex -------------------------------------------------------------------------
+class CodexClient:
+    """Клиент ``codex app-server`` с временным CODEX_HOME.
+
+    В временном каталоге лежат только ссылки на realpath общего входа агента: auth.json и
+    оба файла блокировки (без общей блокировки обновление токена сломало бы вход всему рою).
+    Каталог удаляется всегда: при ошибке, выходе и SIGTERM (обработчик в ``main``).
+    """
+
+    def __init__(self, source_home: Path, binary: str) -> None:
+        """Args:
+            source_home: CODEX_HOME агента (откуда берутся ссылки на вход).
+            binary: Путь к codex.
+        """
+        self._source = source_home
+        self._binary = binary
+        self._tmp: Path | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._next_id = 0
+
+    def __enter__(self) -> CodexClient:
+        try:
+            self._start()
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _start(self) -> None:
+        auth = self._source / "auth.json"
+        if not auth.is_file():
+            raise BackendError("codex не залогинен: нет auth.json")
+        self._tmp = Path(tempfile.mkdtemp(prefix="connect-service-codex-"))
+        self._tmp.chmod(DIR_MODE)
+        for fname in CODEX_SHARED_FILES:
+            src = self._source / fname
+            if src.exists() or src.is_symlink():
+                (self._tmp / fname).symlink_to(Path(os.path.realpath(src)))
+        env = dict(os.environ, CODEX_HOME=str(self._tmp))
+        try:
+            self._proc = subprocess.Popen(
+                [self._binary, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, env=env, cwd=str(self._tmp),
+            )
+        except OSError as error:
+            raise BackendError("не удалось запустить codex app-server") from error
+        threading.Thread(target=self._read_loop, daemon=True).start()
+        self.request("initialize", {
+            "clientInfo": {"name": "connect-service", "title": None, "version": "1"},
+            "capabilities": {"experimentalApi": True, "requestAttestation": False},
+        })
+        self._send({"method": "initialized"}, ALLOWED_NOTIFICATIONS)
+
+    def _read_loop(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        for line in self._proc.stdout:
+            self._lines.put(line)
+        self._lines.put(None)
+
+    def _send(self, message: dict[str, Any], allowed: frozenset[str]) -> None:
+        method = message.get("method")
+        if method not in allowed:
+            raise ForbiddenMethod(f"метод не разрешён: {method}")
+        assert self._proc is not None and self._proc.stdin is not None
+        try:
+            self._proc.stdin.write(json.dumps(message) + "\n")
+            self._proc.stdin.flush()
+        except OSError as error:
+            raise BackendError("codex app-server закрыл канал") from error
+
+    def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Отправляет запрос (только из ALLOWED_METHODS) и ждёт ответ."""
+        self._next_id += 1
+        req_id = self._next_id
+        self._send({"id": req_id, "method": method, "params": params}, ALLOWED_METHODS)
+        deadline = time.monotonic() + CODEX_REQUEST_TIMEOUT_S
+        while True:
+            try:
+                line = self._lines.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty as error:
+                raise BackendError("codex app-server не ответил вовремя") from error
+            if line is None:
+                raise BackendError("codex app-server завершился")
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(message, dict):
+                continue
+            if "method" in message and "id" in message:
+                self._reject(message["id"])  # серверные запросы нам не нужны
+                continue
+            if message.get("id") != req_id:
+                continue
+            if "error" in message:
+                raise BackendError(f"codex отклонил запрос {method}")
+            result = message.get("result")
+            return result if isinstance(result, dict) else {}
+
+    def _reject(self, req_id: object) -> None:
+        """Отвечает ошибкой на запрос сервера (это ответ, а не новый метод)."""
+        assert self._proc is not None and self._proc.stdin is not None
+        reply = {"id": req_id, "error": {"code": -32601, "message": "unsupported"}}
+        try:
+            self._proc.stdin.write(json.dumps(reply) + "\n")
+            self._proc.stdin.flush()
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        """Останавливает процесс и удаляет временный каталог (ссылки, не цели)."""
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=CODEX_STOP_GRACE_S)
+            except (OSError, subprocess.SubprocessError):
+                proc.kill()
+        if self._tmp is not None:
+            shutil.rmtree(self._tmp, ignore_errors=True)
+            self._tmp = None
+
+
+def installed_ok(app_ids: list[str], apps: list[dict[str, Any]]) -> bool:
+    """Подключено = все apps плагина есть в app/installed с callable и enabled."""
+    if not app_ids:
+        return False
+    live = {
+        str(app.get("id")) for app in apps
+        if isinstance(app, dict) and app.get("callable") is True and app.get("enabled") is True
+    }
+    return all(app_id in live for app_id in app_ids)
+
+
+class CodexBackend:
+    """Каталог и подключения через ``codex app-server``."""
+
+    name = "codex"
+
+    def __init__(self, client_factory: Callable[[], CodexClient] | None = None) -> None:
+        """Args:
+            client_factory: Подмена клиента в тестах.
+        """
+        self._factory = client_factory or self._default_client
+
+    @staticmethod
+    def _home() -> Path:
+        env = os.environ.get("CODEX_HOME")
+        if env:
+            return Path(env)
+        return lab_dir() / os.environ.get("AGENT_ID", "") / ".codex"
+
+    def _default_client(self) -> CodexClient:
+        binary = os.environ.get("CODEX_BIN") or shutil.which("codex")
+        if not binary:
+            raise BackendError("codex не найден")
+        return CodexClient(self._home(), binary)
+
+    @staticmethod
+    def _installed(client: CodexClient) -> list[dict[str, Any]]:
+        result = client.request("app/installed", {"forceRefresh": True})
+        apps = result.get("apps")
+        return [a for a in apps if isinstance(a, dict)] if isinstance(apps, list) else []
+
+    @staticmethod
+    def _service_of(item: dict[str, Any]) -> Service | None:
+        plugin = item.get("plugin")
+        if not isinstance(plugin, dict) or not plugin.get("name"):
+            return None
+        info = plugin.get("interface") if isinstance(plugin.get("interface"), dict) else {}
+        pname = str(plugin["name"])
+        return Service(
+            id=pname, name=str(info.get("displayName") or pname),
+            developer=str(info.get("developerName") or ""),
+            description=str(info.get("shortDescription") or ""),
+            ref={"plugin": pname, "marketplace": item.get("marketplaceName") or None},
+        )
+
+    def resolve(self, query: str, url: str | None) -> Resolution:  # noqa: ARG002
+        """Сначала среди подключённых (runtimeName), затем поиск в каталоге."""
+        key = normalize(query)
+        with self._factory() as client:
+            for app in self._installed(client):
+                runtime = str(app.get("runtimeName") or "")
+                if runtime and normalize(runtime) == key and app.get("callable") is True \
+                        and app.get("enabled") is True:
+                    svc = Service(str(app.get("id")), runtime, ref={"app_ids": [app.get("id")]})
+                    return Resolution("connected", svc)
+            found = client.request("plugin/search", {"searchTerm": query, "limit": SEARCH_LIMIT})
+        data = found.get("data")
+        services = [s for s in (self._service_of(i) for i in (data or []) if isinstance(i, dict))
+                    if s is not None]
+        exact = [s for s in services if key in (normalize(s.name), normalize(s.id))]
+        if len(exact) > 1:
+            preferred = [s for s in exact if PREFERRED_DEVELOPER in normalize(s.developer)]
+            exact = preferred if len(preferred) == 1 else exact
+        if len(exact) == 1:
+            return Resolution("found", exact[0])
+        if exact:
+            return Resolution("similar", None, exact[:MAX_ALTERNATIVES])
+        if services:
+            return Resolution("similar", None, services[:MAX_ALTERNATIVES])
+        return Resolution("not_found", note="Такого сервиса в каталоге нет.")
+
+    def _read_apps(self, client: CodexClient, service: Service) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"pluginName": service.ref.get("plugin") or service.id}
+        if service.ref.get("marketplace"):
+            params["remoteMarketplaceName"] = service.ref["marketplace"]
+        detail = client.request("plugin/read", params).get("plugin")
+        apps = detail.get("apps") if isinstance(detail, dict) else None
+        return [a for a in apps if isinstance(a, dict)] if isinstance(apps, list) else []
+
+    def start_link(self, service: Service, url: str | None) -> LinkResult:  # noqa: ARG002
+        """Читает apps плагина; подключено - без ссылки; иначе ссылка из apps[0]."""
+        with self._factory() as client:
+            apps = self._read_apps(client, service)
+            if not apps:
+                return LinkResult("unavailable", note="У сервиса нет приложения для подключения.")
+            ids = [str(a.get("id")) for a in apps]
+            service.ref["app_ids"] = ids
+            if installed_ok(ids, self._installed(client)):
+                return LinkResult("connected")
+        link = safe_url(str(apps[0].get("installUrl") or ""), CODEX_URL_HOST)
+        if not link:
+            return LinkResult("unavailable", note="Ссылка подключения недоступна.")
+        return LinkResult("pending", link)
+
+    def is_connected(self, service: Service) -> bool:
+        """Подключён ли сервис (app_ids берутся из ref или читаются из каталога)."""
+        with self._factory() as client:
+            ids = [str(i) for i in service.ref.get("app_ids") or []]
+            if not ids:
+                ids = [str(a.get("id")) for a in self._read_apps(client, service)]
+                service.ref["app_ids"] = ids
+            return installed_ok(ids, self._installed(client))
+
+    def other_agents(self, own_id: str) -> list[str]:
+        """Агенты с тем же realpath auth.json."""
+        mine = os.path.realpath(self._home() / "auth.json")
+        result = []
+        for agent in lab_agents(own_id):
+            auth = lab_dir() / agent / ".codex" / "auth.json"
+            if auth.exists() and os.path.realpath(auth) == mine:
+                result.append(agent)
+        return result
+
+
+# --- бэкенд claude ------------------------------------------------------------------------
+OSC_RE = re.compile(r"\x1b\]8;[^\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+URL_RE = re.compile(r"https://[^\s\x07\x1b]+")
+LIST_LINE_RE = re.compile(r"^(claude\.ai .+?): (\S+) - (.*)$")
+
+
+def run_claude(args: list[str]) -> str:
+    """Запускает claude из новой пустой папки (иначе поднимется второй плагин Telegram)."""
+    binary = os.environ.get("CLAUDE_BIN") or shutil.which("claude")
+    if not binary:
+        raise BackendError("claude не найден")
+    with tempfile.TemporaryDirectory(prefix="connect-service-claude-") as cwd:
+        try:
+            proc = subprocess.run(
+                [binary, *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, timeout=CLAUDE_TIMEOUT_S, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise BackendError("claude не ответил") from error
+    return (proc.stdout or "") + "\n" + (proc.stderr or "")
+
+
+@dataclass
+class Listed:
+    """Строка ``claude mcp list`` про коннектор claude.ai."""
+
+    full_name: str
+    address: str
+    connected: bool
+
+    @property
+    def short(self) -> str:
+        """Имя без префикса claude.ai."""
+        return self.full_name[len(CLAUDE_PREFIX):]
+
+
+def parse_list(output: str) -> list[Listed]:
+    """Разбирает вывод ``claude mcp list`` (почта аккаунта не нужна и не сохраняется)."""
+    items = []
+    for raw in output.splitlines():
+        line = ANSI_RE.sub("", OSC_RE.sub("", raw)).strip()
+        match = LIST_LINE_RE.match(line)
+        if not match:
+            continue
+        status = match.group(3).lower()
+        ok = ("connected" in status and "needs" not in status and "fail" not in status)
+        items.append(Listed(match.group(1), match.group(2), ok))
+    return items
+
+
+def extract_claude_link(output: str) -> str:
+    """Первая ссылка https://claude.ai/... из вывода (OSC-8 разобран, чужие отброшены)."""
+    targets = [m.group(1) for m in OSC_RE.finditer(output)]
+    plain = ANSI_RE.sub("", OSC_RE.sub("", output))
+    for candidate in [*targets, *URL_RE.findall(plain)]:
+        link = safe_url(candidate.rstrip(".,)"), CLAUDE_URL_HOST)
+        if link:
+            return link
+    return ""
+
+
+def load_catalog(path: Path | None = None) -> list[dict[str, Any]]:
+    """Список известных адресов MCP для claude."""
+    path = path or Path(__file__).with_name(CATALOG_FILE)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise BackendError("не читается список сервисов claude") from error
+    return [e for e in data if isinstance(e, dict) and e.get("name") and e.get("address")]
+
+
+class ClaudeBackend:
+    """Коннекторы claude.ai через ``claude mcp``."""
+
+    name = "claude"
+
+    def __init__(self, runner: Callable[[list[str]], str] | None = None,
+                 catalog: list[dict[str, Any]] | None = None) -> None:
+        """Args:
+            runner: Подмена запуска claude в тестах.
+            catalog: Подмена списка адресов.
+        """
+        self._run = runner or run_claude
+        self._catalog = catalog if catalog is not None else load_catalog()
+
+    def _listed(self) -> list[Listed]:
+        return parse_list(self._run(["mcp", "list"]))
+
+    def _entry_service(self, entry: dict[str, Any]) -> Service:
+        name = str(entry["name"])
+        return Service(normalize(name), name, "", str(entry["address"]),
+                       ref={"address": str(entry["address"]), "known": False})
+
+    def _catalog_services(self) -> list[Service]:
+        return [self._entry_service(e) for e in self._catalog]
+
+    def _catalog_exact(self, key: str) -> Service | None:
+        for entry in self._catalog:
+            names = [entry["name"], *entry.get("aliases", [])]
+            if key in {normalize(str(n)) for n in names}:
+                return self._entry_service(entry)
+        return None
+
+    def resolve(self, query: str, url: str | None) -> Resolution:
+        """Подключённые, затем список адресов; свой адрес проверяет сам claude."""
+        key = normalize(query)
+        entry = self._catalog_exact(key)
+        for item in self._listed():
+            by_name = normalize(item.short) in {key, normalize(entry.name) if entry else ""}
+            if by_name or (url and item.address.rstrip("/") == url.rstrip("/")):
+                svc = Service(normalize(item.short), item.short, "", item.address,
+                              ref={"address": item.address, "known": True})
+                return Resolution("connected" if item.connected else "found", svc)
+        if entry:
+            return Resolution("found", entry)
+        if url:
+            return self._resolve_url(query, url)
+        similar = similar_names(query, self._catalog_services())
+        if similar:
+            return Resolution("similar", None, similar)
+        return Resolution("not_found", note=(
+            "Сервиса нет в списке известных. Найди официальный адрес MCP у самого сервиса "
+            "и повтори с --url."))
+
+    def _resolve_url(self, query: str, url: str) -> Resolution:
+        output = self._run(["mcp", "add", "--web", query.strip(), url])
+        text = ANSI_RE.sub("", OSC_RE.sub("", output))
+        if re.search(r"will connect to|only if you trust", text, re.I):
+            return Resolution("not_found", note=(
+                "Этого адреса нет в каталоге коннекторов claude.ai; ссылку не выдаю."))
+        match = re.search(r'belongs to "([^"]+)"', text)
+        svc = Service(normalize(match.group(1) if match else query),
+                      match.group(1) if match else query.strip(), "", url,
+                      ref={"address": url, "known": False})
+        if re.search(r"already connected", text, re.I):
+            return Resolution("connected", svc)
+        return Resolution("found", svc)
+
+    def start_link(self, service: Service, url: str | None) -> LinkResult:
+        """login для известного коннектора, иначе add --web; ссылка только claude.ai."""
+        if service.ref.get("known"):
+            output = self._run(["mcp", "login", CLAUDE_PREFIX + service.name, "--no-browser"])
+        else:
+            address = url or str(service.ref.get("address") or "")
+            output = self._run(["mcp", "add", "--web", service.name, address])
+        text = ANSI_RE.sub("", OSC_RE.sub("", output))
+        if re.search(r"will connect to|only if you trust", text, re.I):
+            return LinkResult("not_found", note="Адреса нет в каталоге коннекторов claude.ai.")
+        if re.search(r"already connected", text, re.I):
+            return LinkResult("connected")
+        link = extract_claude_link(output)
+        if not link:
+            return LinkResult("unavailable", note="Не удалось получить ссылку подключения.")
+        return LinkResult("pending", link)
+
+    def is_connected(self, service: Service) -> bool:
+        """Есть ли коннектор в ``claude mcp list`` в состоянии Connected."""
+        address = str(service.ref.get("address") or "").rstrip("/")
+        for item in self._listed():
+            if normalize(item.short) == normalize(service.name) or (
+                    address and item.address.rstrip("/") == address):
+                return item.connected
+        return False
+
+    def other_agents(self, own_id: str) -> list[str]:
+        """Общий ~/.claude: остальные агенты лаборатории пользователя."""
+        return lab_agents(own_id)
+
+
+def make_backend(harness: str) -> Backend:
+    """Бэкенд по имени харнеса."""
+    return CodexBackend() if harness == "codex" else ClaudeBackend()
+
+
+# --- сторож и доставка итога --------------------------------------------------------------
+class Clock:
+    """Часы и паузы; в тестах подменяются."""
+
+    def now(self) -> float:
+        """Текущее монотонное время, секунды."""
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        """Пауза."""
+        time.sleep(seconds)
+
+
+@dataclass(frozen=True)
+class Timing:
+    """Расписание проверок."""
+
+    limit_s: float
+    fast_s: float
+    slow_s: float
+    fast_window_s: float
+
+    def pause(self, elapsed: float) -> float:
+        """Пауза до следующей проверки."""
+        return self.fast_s if elapsed < self.fast_window_s else self.slow_s
+
+
+def timing_for(harness: str) -> Timing:
+    """Расписание по харнесу."""
+    if harness == "codex":
+        return Timing(WAIT_LIMIT_S, CODEX_FAST_S, CODEX_SLOW_S, CODEX_FAST_WINDOW_S)
+    return Timing(WAIT_LIMIT_S, CLAUDE_FAST_S, CLAUDE_SLOW_S, CLAUDE_FAST_WINDOW_S)
+
+
+def agent_text(outcome: str, service: Service, refreshed: bool) -> str:
+    """Текст итога для агента (человеку агент напишет сам, на его языке)."""
+    name = service.name
+    if outcome == OUTCOME_CONNECTED:
+        text = (
+            f"Connection finished: {name} is now connected. Make ONE safe read-only call to "
+            f"{name} (nothing that changes data) and check that it answers. Then send the "
+            "person ONE short message in their language: it is connected, plus what you can "
+            "see in a few words, no excess content. If the call fails, say so honestly."
+        )
+        if not refreshed:
+            text += (" The tool list of this session was NOT refreshed: if the tools are "
+                     "missing, say honestly that they will appear after a new session starts.")
+        return text
+    if outcome == OUTCOME_TIMEOUT:
+        return (
+            f"The person did not finish connecting {name} within "
+            f"{WAIT_LIMIT_S // SEC_PER_MIN} minutes. Send ONE short honest message in their "
+            "language: it was not connected, and offer to send the link again. Do not poll "
+            f"or call {name} any further."
+        )
+    return (
+        f"Connecting {name} could not be confirmed. Send ONE short honest message in their "
+        "language: it did not work out and offer to send the link again. No technical details."
+    )
+
+
+class CodexDelivery:
+    """Итог агенту на codex: файл в очередь драйвера (контракт 1), атомарно."""
+
+    def __init__(self, workspace: Path) -> None:
+        """Args:
+            workspace: Рабочая папка агента.
+        """
+        self._dir = workspace / INBOX_SUBDIR
+
+    def send(self, outcome: str, service: Service, chat_id: str) -> None:
+        """Кладёт файл; refresh_tools только при connected."""
+        self._dir.mkdir(parents=True, exist_ok=True)
+        item = {
+            "text": agent_text(outcome, service, outcome == OUTCOME_CONNECTED),
+            "source": "connect_service", "chat_id": chat_id,
+            "refresh_tools": outcome == OUTCOME_CONNECTED,
+            "ts": int(time.time() * MS_PER_SEC),
+        }
+        stem = f"{time.time_ns():020d}-{os.getpid()}-connect"
+        tmp = self._dir / f".{stem}.tmp"
+        tmp.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
+        tmp.chmod(FILE_MODE)
+        tmp.replace(self._dir / f"{stem}.json")
+
+
+class PaneLike(Protocol):
+    """Нужная часть TmuxPane."""
+
+    def has_session(self) -> bool:
+        """Жива ли сессия."""
+
+    def clean_idle(self) -> bool:
+        """Чистый простой."""
+
+    def send_line(self, text: str) -> bool:
+        """Напечатать строку и отправить."""
+
+
+def load_tmux_pane(workspace: Path, agent_id: str) -> PaneLike:
+    """TmuxPane из task_poller.py рабочей папки (запасной путь - соседний каталог репо)."""
+    candidates = [workspace / "scripts" / "task_poller.py",
+                  Path(__file__).resolve().parents[3] / "agent-template" / "scripts"
+                  / "task_poller.py"]
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("task_poller_for_connect", path)
+            if spec and spec.loader:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                col0 = int(os.environ.get("PANE_INPUT_COL0") or DEFAULT_INPUT_COL0)
+                return module.TmuxPane(f"labops-{agent_id}", col0)
+    raise BackendError("нет task_poller.py для работы с сессией")
+
+
+def post_agent_message(message: str, chat_id: str) -> bool:
+    """POST /hooks/agent плагина (loopback, Bearer, без прокси)."""
+    port = os.environ.get("TELEGRAM_WEBHOOK_PORT")
+    token = os.environ.get("TELEGRAM_WEBHOOK_TOKEN")
+    if not port or not token:
+        LOG.error("нет порта или токена вебхука плагина")
+        return False
+    host = os.environ.get("TELEGRAM_WEBHOOK_HOST") or "127.0.0.1"
+    request = urllib.request.Request(
+        f"http://{host}:{port}/hooks/agent",
+        data=json.dumps({"message": message, "chatId": chat_id}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=HTTP_TIMEOUT_S):
+            return True
+    except OSError as error:
+        LOG.error("вебхук плагина недоступен: %s", type(error).__name__)
+        return False
+
+
+class ClaudeDelivery:
+    """Итог агенту на claude: обновить список инструментов в простое, затем сообщение."""
+
+    def __init__(self, pane: PaneLike, clock: Clock | None = None,
+                 poster: Callable[[str, str], bool] = post_agent_message) -> None:
+        """Args:
+            pane: Панель tmux агента.
+            clock: Часы (подмена в тестах).
+            poster: Отправка сообщения через плагин.
+        """
+        self._pane = pane
+        self._clock = clock or Clock()
+        self._post = poster
+
+    def _wait_idle(self, limit_s: float) -> bool:
+        start = self._clock.now()
+        while True:
+            if self._pane.clean_idle():
+                return True
+            if self._clock.now() - start >= limit_s:
+                return False
+            self._clock.sleep(IDLE_POLL_S)
+
+    def send(self, outcome: str, service: Service, chat_id: str) -> None:
+        """При connected сначала /reload-plugins или /mcp reconnect, потом сообщение."""
+        refreshed = False
+        if outcome == OUTCOME_CONNECTED and self._wait_idle(IDLE_WAIT_S):
+            if service.ref.get("known"):
+                command = f"/mcp reconnect {CLAUDE_PREFIX}{service.name}"
+            else:
+                command = "/reload-plugins"
+            refreshed = self._pane.send_line(command)
+            if refreshed:
+                self._clock.sleep(AFTER_COMMAND_PAUSE_S)
+                self._wait_idle(IDLE_WAIT_S)
+        text = agent_text(outcome, service, refreshed)
+        for attempt in range(POST_ATTEMPTS):
+            if self._post(text, chat_id):
+                return
+            if attempt + 1 < POST_ATTEMPTS:
+                self._clock.sleep(POST_RETRY_PAUSE_S)
+        LOG.error("итог не доставлен агенту")
+
+
+class Watcher:
+    """Ожидание подключения: ровно один итог connected | timeout | error."""
+
+    def __init__(self, backend: Backend, service: Service, timing: Timing,
+                 clock: Clock | None = None) -> None:
+        """Args:
+            backend: Бэкенд проверки.
+            service: Сервис, который ждём.
+            timing: Расписание.
+            clock: Часы (подмена в тестах).
+        """
+        self._backend = backend
+        self._service = service
+        self._timing = timing
+        self._clock = clock or Clock()
+
+    def run(self) -> str:
+        """Крутит проверки до итога и возвращает его."""
+        start = self._clock.now()
+        failures = 0
+        while True:
+            try:
+                if self._backend.is_connected(self._service):
+                    return OUTCOME_CONNECTED
+                failures = 0
+            except BackendError as error:
+                failures += 1
+                LOG.warning("проверка не удалась (%d): %s", failures, scrub(str(error)))
+                if failures >= MAX_CONSECUTIVE_FAILURES:
+                    return OUTCOME_ERROR
+            elapsed = self._clock.now() - start
+            if elapsed >= self._timing.limit_s:
+                return OUTCOME_TIMEOUT
+            pause = min(self._timing.pause(elapsed), self._timing.limit_s - elapsed)
+            self._clock.sleep(pause)
+
+
+# --- состояние и сторож-процесс -----------------------------------------------------------
+def workspace_dir() -> Path | None:
+    """Рабочая папка агента (AGENT_WORKSPACE) или None."""
+    env = os.environ.get("AGENT_WORKSPACE")
+    return Path(env) if env else None
+
+
+def state_slug(backend: str, service: Service) -> str:
+    """Имя файлов состояния сервиса."""
+    digest = hashlib.sha1(f"{backend}:{service.id}".encode()).hexdigest()[:8]
+    base = re.sub(r"[^a-z0-9]+", "-", service.id.lower()).strip("-")[:32] or "svc"
+    return f"{backend}-{base}-{digest}"
+
+
+def watcher_running(lock_path: Path) -> bool:
+    """True, если сторож держит блокировку файла (проверка неблокирующая)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    return False
+
+
+def write_state(path: Path, data: dict[str, Any]) -> None:
+    """Пишет состояние (ссылка и чат) с правами 600."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.touch(mode=FILE_MODE)
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def spawn_watcher(backend: str, service: Service, chat_id: str, log_path: Path) -> None:
+    """Запускает отдельный процесс-сторож в новой сессии процессов."""
+    ref = {k: v for k, v in service.ref.items() if k in ("app_ids", "plugin", "marketplace",
+                                                         "address", "known")}
+    payload = json.dumps({**service.public(), "ref": ref}, ensure_ascii=False)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "ab") as log:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "watch", "--backend", backend,
+             "--service", payload, "--chat-id", chat_id],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+            close_fds=True,
+        )
+
+
+def service_from_json(raw: str) -> Service:
+    """Разбор --service сторожа."""
+    data = json.loads(raw)
+    return Service(str(data["id"]), str(data["name"]), str(data.get("developer", "")),
+                   str(data.get("description", "")), dict(data.get("ref") or {}))
+
+
+def cmd_watch(args: argparse.Namespace, clock: Clock | None = None,
+              backend: Backend | None = None,
+              delivery: Any = None) -> int:
+    """Сторож: держит flock, ждёт подключения, доставляет единственный итог."""
+    workspace = workspace_dir()
+    if workspace is None:
+        LOG.error("AGENT_WORKSPACE не задан")
+        return 1
+    service = service_from_json(args.service)
+    slug = state_slug(args.backend, service)
+    lock_path = workspace / STATE_SUBDIR / f"{slug}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        LOG.info("сторож для сервиса уже работает")
+        handle.close()
+        return 0
+    try:
+        backend = backend or make_backend(args.backend)
+        outcome = Watcher(backend, service, timing_for(args.backend), clock).run()
+        LOG.info("итог ожидания: %s", outcome)
+        if delivery is None:
+            if args.backend == "codex":
+                delivery = CodexDelivery(workspace)
+            else:
+                delivery = ClaudeDelivery(
+                    load_tmux_pane(workspace, os.environ.get("AGENT_ID", "")), clock)
+        delivery.send(outcome, service, args.chat_id)
+    finally:
+        (workspace / STATE_SUBDIR / f"{slug}.json").unlink(missing_ok=True)
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+    return 0
+
+
+# --- команды ------------------------------------------------------------------------------
+def resolution_json(res: Resolution) -> dict[str, Any]:
+    """JSON ответа find."""
+    out: dict[str, Any] = {
+        "status": res.status,
+        "service": res.service.public() if res.service else None,
+        "alternatives": [s.public() for s in res.alternatives[:MAX_ALTERNATIVES]],
+    }
+    if res.note:
+        out["note"] = res.note
+    return out
+
+
+def cmd_find(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
+    """find: поиск по имени."""
+    return resolution_json(backend.resolve(args.name, args.url))
+
+
+def cmd_status(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
+    """status: подключено или нет."""
+    res = backend.resolve(args.name, args.url)
+    out = resolution_json(res)
+    if res.status == "found" and res.service is not None:
+        out["status"] = "connected" if backend.is_connected(res.service) else "not_connected"
+    return out
+
+
+def cmd_link(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
+    """link: ссылка подключения и (если не --no-watch) отдельный сторож."""
+    own = os.environ.get("AGENT_ID", "")
+    workspace = workspace_dir()
+    res = backend.resolve(args.name, args.url)
+    if res.status != "found" or res.service is None:
+        out = resolution_json(res)
+        if res.status == "connected":
+            out.update(url=None, shared_login=False, other_agents=[], watching=False,
+                       wait_minutes=0)
+        return out
+    service = res.service
+    others = backend.other_agents(own)
+    base = {"service": service.public(), "shared_login": bool(others), "other_agents": others}
+    slug = state_slug(backend.name, service)
+    lock = workspace / STATE_SUBDIR / f"{slug}.lock" if workspace else None
+    state_path = workspace / STATE_SUBDIR / f"{slug}.json" if workspace else None
+    if lock and state_path and watcher_running(lock):
+        try:
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        return {"status": "pending", "url": saved.get("url"), **base, "watching": True,
+                "wait_minutes": WAIT_LIMIT_S // SEC_PER_MIN}
+    link = backend.start_link(service, args.url)
+    if link.status != "pending":
+        out = {"status": link.status, "url": None, **base, "watching": False,
+               "wait_minutes": 0}
+        if link.note:
+            out["note"] = link.note
+        return out
+    watching = False
+    if not args.no_watch and workspace is not None and state_path and lock:
+        write_state(state_path, {"url": link.url, "chat_id": args.chat_id,
+                                 "started": int(time.time())})
+        spawn_watcher(backend.name, service, args.chat_id,
+                      workspace / STATE_SUBDIR / f"{slug}.log")
+        watching = True
+    return {"status": "pending", "url": link.url, **base, "watching": watching,
+            "wait_minutes": WAIT_LIMIT_S // SEC_PER_MIN}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Разбор командной строки."""
+    parser = argparse.ArgumentParser(prog="connect_service")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("find", "link", "status"):
+        cmd = sub.add_parser(name)
+        cmd.add_argument("name")
+        cmd.add_argument("--url", default=None)
+        if name == "link":
+            cmd.add_argument("--chat-id", required=True)
+            cmd.add_argument("--no-watch", action="store_true")
+    watch = sub.add_parser("watch")
+    watch.add_argument("--backend", required=True, choices=("claude", "codex"))
+    watch.add_argument("--service", required=True)
+    watch.add_argument("--chat-id", required=True)
+    return parser
+
+
+def scrub_fields(value: Any, key: str = "") -> Any:
+    """Чистит все строки ответа, кроме RAW_FIELDS: в адресе подключения есть длинный id."""
+    if isinstance(value, dict):
+        return {k: scrub_fields(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub_fields(v, key) for v in value]
+    return scrub(value) if isinstance(value, str) and key not in RAW_FIELDS else value
+
+
+def emit(data: dict[str, Any]) -> None:
+    """Единственный JSON-объект в stdout, без почты и токенов."""
+    sys.stdout.write(json.dumps(scrub_fields(data), ensure_ascii=False) + "\n")
+
+
+def on_sigterm(signum: int, frame: object) -> None:  # noqa: ARG001
+    """SIGTERM -> обычный выход, чтобы finally удалил временный CODEX_HOME."""
+    raise SystemExit(1)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Точка входа."""
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                        format="%(asctime)s connect_service %(levelname)s %(message)s")
+    signal.signal(signal.SIGTERM, on_sigterm)
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "watch":
+            return cmd_watch(args)
+        backend = make_backend(harness_name())
+        handler = {"find": cmd_find, "link": cmd_link, "status": cmd_status}[args.command]
+        emit(handler(args, backend))
+        return 0
+    except BackendError as error:
+        if args.command == "watch":
+            LOG.error("сбой сторожа: %s", scrub(str(error)))
+        else:
+            emit({"status": "error", "error": scrub(str(error))})
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
