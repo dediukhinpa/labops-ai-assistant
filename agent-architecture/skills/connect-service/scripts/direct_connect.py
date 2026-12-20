@@ -719,6 +719,9 @@ def run_child(ctx: Ctx, deps: Deps, key: str, chat_id: str, ready_fd: int) -> in
     if handle is None:
         reporter.send({"ok": False, "reason": R_BUSY})
         return 0
+    # Состояние убитого предшественника: его ссылка мертва, а pid мог достаться другому процессу.
+    with cs.state_guard(paths):
+        paths.state.unlink(missing_ok=True)
     holder: dict[str, Any] = {}
     outcome = Outcome()
     try:

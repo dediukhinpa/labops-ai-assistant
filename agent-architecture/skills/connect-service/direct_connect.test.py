@@ -649,6 +649,24 @@ class FullPassTests(Env):
         self.assertIsNone(Store(self.ws, self.lab).get(KEY))
         self.assertEqual(self.svc.revoked, [])
 
+    def test_stale_state_of_killed_watcher_is_dropped(self) -> None:
+        """Пока новый сторож готовится, ссылки и pid убитого предшественника уже нет."""
+        paths = cs.StatePaths.of(self.ws, dc.SLUG_PREFIX + KEY)
+        paths.state.parent.mkdir(parents=True, exist_ok=True)
+        cs.write_state(paths.state, {"url": "https://dead.test/x", "chats": ["1"],
+                                     "started": 1.0, "pid": 999999, "path": "direct"})
+        seen: list[dict[str, Any]] = []
+        real = dc.prepare
+
+        def spy(*args: Any) -> Any:
+            seen.append(cs.read_state(paths.state))
+            return real(*args)
+
+        with mock.patch.object(dc, "prepare", spy):
+            out = self.link()
+        self.assertEqual(out["path"], "direct")
+        self.assertEqual(seen, [{}])
+
     def test_unverified_key_never_touches_disk(self) -> None:
         """Пока новый ключ не проверен, его нет ни в одном файле агента и роя."""
         out, leaked = self.link(), []
