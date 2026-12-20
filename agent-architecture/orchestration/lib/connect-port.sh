@@ -51,8 +51,9 @@ connect_port_swarm_users() {
 
 # connect_port_resolve_user <явный> <запустивший sudo> <каталог sudoers.d>
 # Печатает пользователя; код 1 — не найден или найдено несколько.
-# Порядок: явно заданный → запустивший sudo, если он из роя (или рой ещё не ставился) →
-# единственный пользователь роя.
+# Порядок (R10): явно заданный (работает всегда) → запустивший sudo, только если он из роя →
+# единственный пользователь роя. Если роя ещё нет, запустивший sudo администратор правом не
+# наделяется: любой, кто умеет sudo, иначе получил бы право на порт 443.
 connect_port_resolve_user() {
   local explicit="$1" invoker="$2" users
   if [ -n "$explicit" ]; then
@@ -61,7 +62,7 @@ connect_port_resolve_user() {
   fi
   users="$(connect_port_swarm_users "$3")"
   if [ -n "$invoker" ] && [ "$invoker" != "root" ]; then
-    if [ -z "$users" ] || printf '%s\n' "$users" | grep -qxF -- "$invoker"; then
+    if printf '%s\n' "$users" | grep -qxF -- "$invoker"; then
       printf '%s\n' "$invoker"
       return 0
     fi
@@ -116,6 +117,13 @@ connect_port_sudo_cmd() {
   printf '%s' "${SUDO:-}"
 }
 
+# connect_port_ensure_dir <префикс sudo> <каталог> — создаёт каталог 0755, только если его
+# нет: права готового каталога (например, /etc/sudoers.d с 0750) не меняем.
+connect_port_ensure_dir() {
+  [ -d "$2" ] && return 0
+  $1 install -d -m 755 "$2"
+}
+
 # connect_port_install_inner <пользователь> <источник> <временный файл правила> <имя временного>
 connect_port_install_inner() {
   local user="$1" src="$2" tmp_rule="$3" tmp_name="$4" visudo owner=() tmp_helper rule_file rc=0
@@ -152,7 +160,7 @@ connect_port_install_inner() {
   # 2. Помощник: рядом во временный файл, затем атомарный mv.
   CONNECT_PORT_TOUCHED=1
   tmp_helper="$(dirname "$CONNECT_PORT_HELPER")/$tmp_name"
-  if ! $sudo_cmd install -d -m 755 "$(dirname "$CONNECT_PORT_HELPER")" \
+  if ! connect_port_ensure_dir "$sudo_cmd" "$(dirname "$CONNECT_PORT_HELPER")" \
      || ! $sudo_cmd install -m 755 ${owner[@]+"${owner[@]}"} "$src" "$tmp_helper" \
      || ! $sudo_cmd mv -f "$tmp_helper" "$CONNECT_PORT_HELPER"; then
     $sudo_cmd rm -f -- "${tmp_helper:?}" 2>/dev/null || true
@@ -162,7 +170,7 @@ connect_port_install_inner() {
 
   # 3. Правило. Временное имя с точкой sudo игнорирует, пока файл не переименован.
   rule_file="$CONNECT_PORT_SUDOERS_DIR/$CONNECT_PORT_SUDOERS_PREFIX$user"
-  if ! $sudo_cmd install -d -m 755 "$CONNECT_PORT_SUDOERS_DIR" \
+  if ! connect_port_ensure_dir "$sudo_cmd" "$CONNECT_PORT_SUDOERS_DIR" \
      || ! $sudo_cmd install -m 440 ${owner[@]+"${owner[@]}"} "$tmp_rule" \
           "$CONNECT_PORT_SUDOERS_DIR/$tmp_name" \
      || ! $sudo_cmd mv -f "$CONNECT_PORT_SUDOERS_DIR/$tmp_name" "$rule_file"; then

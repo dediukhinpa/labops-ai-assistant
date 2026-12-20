@@ -49,7 +49,9 @@ check_user "чистый root, рой один"            "$AGENT_A" ""        
 check_user "sudo от root"                     "$AGENT_A" ""         "root"     "$ONE"
 check_user "явный важнее найденного"          "$AGENT_B" "$AGENT_B" ""         "$ONE"
 check_user "sudo от админа, агенты другие"    "$AGENT_A" ""         "$AGENT_B" "$ONE"
-check_user "роя ещё нет, запуск через sudo"   "$AGENT_B" ""         "$AGENT_B" "$EMPTY"
+check_user "роя ещё нет, запуск через sudo"   "-"        ""         "$AGENT_B" "$EMPTY"
+check_user "роя нет, явный аргумент работает" "$AGENT_B" "$AGENT_B" "$AGENT_A" "$EMPTY"
+check_user "роя нет, sudo от админа"          "-"        ""         "$AGENT_A" "$EMPTY"
 check_user "роёв два, запустил один из них"   "$AGENT_B" ""         "$AGENT_B" "$TWO"
 check_user "роёв два, чистый root"            "-"        ""         ""         "$TWO"
 check_user "роя нет, чистый root"             "-"        ""         ""         "$EMPTY"
@@ -87,6 +89,22 @@ connect_port_install "$AGENT_A" "$SRC_HELPER" >"$TMP/out" 2>&1 || fail "повт
 connect_port_install "$AGENT_B" "$SRC_HELPER" >/dev/null 2>&1 || fail "второй пользователь"
 [ -f "$CONNECT_PORT_SUDOERS_DIR/labops-connect-port-$AGENT_B" ] || fail "нет файла второго"
 [ -f "$RULE_FILE" ] || fail "файл первого пропал"
+
+# Готовые каталоги не меняют права (С5): sudoers.d 0750 и каталог помощника 0700 остаются.
+reset_dirs_modes() {
+  rm -rf -- "${TMP:?}/sbin" "${TMP:?}/sudoers.d"
+  mkdir -p -- "${TMP:?}/sbin" "${TMP:?}/sudoers.d"
+  chmod 750 "${TMP:?}/sudoers.d"
+  chmod 700 "${TMP:?}/sbin"
+}
+reset_dirs_modes
+connect_port_install "$AGENT_A" "$SRC_HELPER" >"$TMP/out" 2>&1 || fail "установка в готовые каталоги: $(cat "$TMP/out")"
+[ "$(stat -c %a "$TMP/sudoers.d")" = "750" ] || fail "права готового sudoers.d изменены"
+[ "$(stat -c %a "$TMP/sbin")" = "700" ] || fail "права готового каталога помощника изменены"
+# Нет каталога - создаётся с 0755.
+rm -rf -- "${TMP:?}/sbin"
+connect_port_install "$AGENT_A" "$SRC_HELPER" >/dev/null 2>&1 || fail "установка без каталога"
+[ "$(stat -c %a "$TMP/sbin")" = "755" ] || fail "созданный каталог помощника не 0755"
 
 # ── 4. Отказы: ничего не установлено ─────────────────────────────
 # reset_dirs — чистит только подкаталоги собственного временного каталога теста.
@@ -186,7 +204,8 @@ notice_fn="$(sed -n '/^connect_port_final_notice() {/,/^}/p' "$INSTALL")"
 run_notice() {  # <yes|no> — есть ли право
   bash -c '
     UI_WARN=""; UI_BOLD=""; UI_RESET=""; MODE=full; REPO_DIR=/srv/repo/agent-architecture
-    GRANTED="$1"; connect_port_granted() { [ "$GRANTED" = yes ]; }
+    GRANTED="$1"; connect_port_is_root() { return 1; }
+    connect_port_granted() { [ "$GRANTED" = yes ]; }
     '"$notice_fn"'
     connect_port_final_notice
   ' _ "$1" 2>&1
@@ -198,5 +217,34 @@ printf '%s' "$out" | grep -qF "$want" || fail "в предупреждении �
 printf '%s' "$out" | grep -q 'ChatGPT / claude.ai' || fail "нет пояснения про прежний путь"
 out="$(LABOPS_DIRECT_CONNECT=off run_notice no)"
 [ -z "$out" ] || fail "выключатель LABOPS_DIRECT_CONNECT=off не учтён"
+
+# Установка целиком от root (М3): право не выдавалось, предупреждение нужно и там.
+root_fns="$(sed -n '/^connect_port_granted_for() {/,/^}/p' "$INSTALL")"
+[ -n "$root_fns" ] || fail "нет connect_port_granted_for"
+run_root_notice() {  # <yes|no> <пользователь или пусто> — право у пользователя агентов
+  bash -c '
+    UI_WARN=""; UI_BOLD=""; UI_RESET=""; MODE=full; REPO_DIR=/srv/repo/agent-architecture
+    GRANTED="$1"; AGENT_OS_USER="$2"
+    connect_port_is_root() { return 0; }
+    connect_port_granted() { echo "проверка от root недопустима" >&2; return 0; }
+    connect_port_granted_for() { [ "$GRANTED" = yes ]; }
+    '"$notice_fn"'
+    connect_port_final_notice
+  ' _ "$1" "$2" 2>&1
+}
+out="$(run_root_notice no "$AGENT_A")"
+printf '%s' "$out" | grep -qF "connect-port-setup.sh $AGENT_A" \
+  || fail "root, пользователь известен: нет команды с ним: $out"
+out="$(run_root_notice no "")"
+printf '%s' "$out" | grep -qF "connect-port-setup.sh <пользователь-агентов>" \
+  || fail "root, пользователь неизвестен: нет подсказки: $out"
+[ -z "$(run_root_notice yes "$AGENT_A")" ] || fail "root: право есть, а предупреждение печатается"
+[ -z "$(LABOPS_DIRECT_CONNECT=off run_root_notice no "$AGENT_A")" ] \
+  || fail "root: выключатель не учтён"
+# Сама проверка от имени пользователя: не root-проход sudo и не пустое имя.
+bash -c '
+  CONNECT_PORT_HELPER=/bin/true
+  '"$root_fns"'
+  connect_port_granted_for ""' && fail "пустой пользователь признан имеющим право"
 
 echo "OK: connect-port — проверки пройдены"

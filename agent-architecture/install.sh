@@ -325,14 +325,41 @@ grant_connect_port() {
   return 1
 }
 
+# connect_port_is_root — установка идёт от root (отдельная функция, чтобы тест её подменял).
+connect_port_is_root() {
+  [ "$(id -u)" -eq 0 ]
+}
+
+# connect_port_granted_for <пользователь> — есть ли право у пользователя агентов. Из-под root
+# собственная проверка ничего не значит (root проходит sudo всегда), поэтому проверяем от
+# имени пользователя; нет пользователя или runuser — считаем, что права нет.
+connect_port_granted_for() {
+  local user="$1"
+  [ -n "$user" ] && id "$user" >/dev/null 2>&1 || return 1
+  command -v runuser >/dev/null 2>&1 || return 1
+  [ -x "$CONNECT_PORT_HELPER" ] || return 1
+  runuser -u "$user" -- sudo -k -n "$CONNECT_PORT_HELPER" check >/dev/null 2>&1
+}
+
 # connect_port_final_notice — итоговое предупреждение в САМОМ конце установки. Проверяет
-# право по факту: на root-пути install.sh перезапускается от пользователя агентов, и только
-# этот прогон знает, работает ли у него sudo -n на помощника. Печатает ничего, если право
-# есть, прямое подключение выключено или установка идёт от root.
+# право по факту: на root-пути с отдельным пользователем install.sh перезапускается от него, и
+# только тот прогон знает, работает ли у него sudo -n на помощника. Установка целиком от
+# root (пользователь агентов известен или нет) право не выдавала: предупреждаем и там, с
+# точной командой (R10). Печатает ничего, если право есть или прямое подключение выключено.
 connect_port_final_notice() {
   [ "${LABOPS_DIRECT_CONNECT:-on}" = "off" ] && return 0
   [ "$MODE" = "full" ] || return 0
-  [ "$(id -u)" -ne 0 ] || return 0
+  local target
+  if connect_port_is_root; then
+    target="${AGENT_OS_USER:-}"
+    connect_port_granted_for "$target" && return 0
+    printf "  ${UI_WARN}Прямое подключение сервисов не включено: у пользователя агентов нет права на порт 443.${UI_RESET}\n"
+    echo "  Агент продолжит подключать сервисы прежним путём (через ChatGPT / claude.ai)."
+    echo "  Чтобы включить прямое подключение, выполните от администратора сервера:"
+    printf "    ${UI_BOLD}sudo bash %s/orchestration/connect-port-setup.sh %s${UI_RESET}\n" \
+      "$REPO_DIR" "${target:-<пользователь-агентов>}"
+    return 0
+  fi
   connect_port_granted && return 0
   printf "  ${UI_WARN}Прямое подключение сервисов не включено: у %s нет права на порт 443.${UI_RESET}\n" \
     "$(id -un)"

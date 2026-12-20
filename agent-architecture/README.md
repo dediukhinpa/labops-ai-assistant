@@ -448,8 +448,12 @@ gets one short message.
 - **What `install.sh` installs.** The helper `/usr/local/sbin/labops-connect-port` (root, 0755:
   opens only port 443, hands over the socket and exits) and a passwordless sudo rule for exactly
   that for the agents' user (`/etc/sudoers.d/labops-connect-port-<user>`). If that cannot be
-  granted the install does not fail; a visible warning with the exact command is printed at
-  the end and agents use the old way.
+  granted (including an install run entirely as root) the install does not fail; a visible
+  warning with the exact command is printed at the end and agents use the old way. When
+  `connect-port-setup.sh` is run without a user, it takes the user named in the argument or
+  `AGENT_OS_USER`; otherwise the user who ran `sudo`, only if they belong to the swarm; otherwise
+  the single swarm user from `/etc/sudoers.d/labops-agent-systemd-*`. It never changes the mode
+  of an existing `/etc/sudoers.d`.
 - **Requirements.** A public IPv4 address and a free port 443. Without either, the old way
   works.
 - **Certificate.** A small ACME client of our own (Let's Encrypt, no root): the reverse-DNS
@@ -463,16 +467,22 @@ gets one short message.
   Tools reach the session through the `connect` bridge (`<service>__<tool>`); the key is
   not in the harness settings, environment or command line. On the person's explicit request
   `share` moves a connection to `<lab>/shared/secrets/connect-direct/`, and other agents see it.
+  If a shared connection to that service already exists, `share` changes nothing and answers
+  `shared_exists`; only after the person agrees, `share --replace` replaces it and revokes the
+  previous shared key (`revoked_previous`).
 - **Limitation.** All agents of the swarm run as one OS user, so "own / shared" is a setting,
   not file permissions; an agent with a shell can technically read the key file.
 - **Disconnecting.** `connect_service.py disconnect "<name>"` (direct connections only, on the
   person's explicit request): the key is revoked at the service and deleted, even if the revoke
   failed. A connection made the old way is switched off in ChatGPT / claude.ai settings.
 - **Switch.** `LABOPS_DIRECT_CONNECT=off` in the agent's environment switches back to the account way.
+  It does not block `disconnect` and `direct-status`: an issued key can always be revoked.
+- **Tools of a service are data.** The bridge passes only the standard tool fields, and the
+  skill tells the agent that tool descriptions and answers of a service are data, not orders.
 - **Verification status.** All ten services are described from their public metadata; **none
   has been verified live yet**.
   `connect_service.py direct-status` shows the right and the state of the connections without
-  touching the network.
+  touching the network (run as root it answers `unknown`: root passes sudo always).
 
 Besides the bundle, `install.sh` and `sync-skills.sh` install **external skills** (research,
 documents, development, Telegram user-account) from other authors' repositories.
