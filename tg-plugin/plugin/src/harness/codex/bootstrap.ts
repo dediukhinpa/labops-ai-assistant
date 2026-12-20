@@ -1,6 +1,7 @@
 // Сборка драйвера Codex из зависимостей плагина (server.ts): Telegram, статус, вопросы
 // кнопками, хуки памяти. Здесь только связывание; логика — в driver.ts.
 
+import type { ElicitationRequest, ElicitationResult } from '../../channel/elicitation.js'
 import { createHash } from 'crypto'
 import { readFileSync } from 'fs'
 import { join } from 'path'
@@ -209,6 +210,8 @@ export interface CodexBootstrapDeps {
   /** Отправка текста оператору тем же путём, что инструмент reply. */
   sendReply: (chatId: string, text: string) => Promise<void>
   react: (chatId: string, messageId: number, emoji: string) => Promise<void>
+  /** Релей запросов MCP elicitation; не задан — запросы отклоняются. */
+  elicit?: (req: ElicitationRequest, chatId: string, signal: AbortSignal) => Promise<ElicitationResult>
   /** Личка оператора для предупреждений драйвера; не задана — только журнал. */
   operatorChatId?: string
   env?: NodeJS.ProcessEnv
@@ -279,6 +282,7 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
           deps.log.warn('codex identity script missing — AGENTS.md left as installed')
         }
       },
+      ...(deps.elicit !== undefined ? { elicit: deps.elicit } : {}),
       markRead: (chatId, messageId) => deps.react(chatId, messageId, READ_REACTION),
       markDone: (chatId, messageId) => deps.react(chatId, messageId, DONE_REACTION),
       notifyOperator: async text => {

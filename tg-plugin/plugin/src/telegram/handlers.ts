@@ -31,6 +31,7 @@ import {
 } from './dm-routing.js'
 import { ensureSubmitted, resolveAgentSession } from '../channel/ensure-submit.js'
 import type { ChoiceDialogRelay } from '../channel/choice-dialog.js'
+import type { ElicitationRelay } from '../channel/elicitation.js'
 import { recordInboundDelivery } from '../channel/inbound-marker.js'
 import type { ClientRelay } from './client-relay.js'
 import { gateTelegramMessage, type GateInput } from './gate.js'
@@ -169,6 +170,8 @@ export interface HandlerDeps {
   // Окно выбора Claude Code, отправленное оператору: ответ цифрой выбирает пункт
   // и агенту не доставляется (choice-dialog.ts). Нет — ветка пропускается.
   choiceDialog?: ChoiceDialogRelay
+  /** Релей запросов MCP elicitation: ответ человека текстом (оба харнеса). */
+  elicitation?: ElicitationRelay
   // T11: status manager owns the "Печатает.../🔧 tool" transient. Optional
   // so older T4-T10 tests that pre-date T11 still compile against this
   // type — when absent we just skip status creation.
@@ -1176,6 +1179,17 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
   // read/done): a busy session that has the message queued shows 👀, not 👌,
   // so the receipt never lies. Both stages cover every message type and both
   // the DM and per-chat multichat sessions uniformly.
+
+  // Ответ на запрос MCP elicitation (да/нет, значение поля формы): только от разрешённого
+  // отправителя в том же чате; команды «/» и непонятный текст идут агенту.
+  if (deps.elicitation !== undefined && ctx.chat !== undefined) {
+    const consumed = await deps.elicitation.tryHandleText({
+      chatId: String(ctx.chat.id),
+      fromUserId: ctx.from?.id,
+      text,
+    })
+    if (consumed) return
+  }
 
   // Ответ цифрой на окно выбора, отправленное оператору. Съедается, только пока
   // окно открыто и пишет оператор в личку; иначе текст идёт агенту как обычно.

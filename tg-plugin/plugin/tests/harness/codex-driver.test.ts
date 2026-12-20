@@ -20,6 +20,7 @@ import {
   type MemoryHook,
   type PiiMode,
 } from '../../src/harness/codex/driver.js'
+import type { ElicitationRequest, ElicitationResult } from '../../src/channel/elicitation.js'
 import type { RequiredHook } from '../../src/harness/codex/required-hook.js'
 import type { LineTransport } from '../../src/harness/codex/rpc.js'
 
@@ -160,6 +161,8 @@ function setup(
     requiredHook?: RequiredHook
     /** Доверие хука у следующих запусков app-server (смена режима). */
     laterHookTrust?: string
+    /** Релей elicitation (effects.elicit); не задан — запросы отклоняются. */
+    elicit?: DriverEffects['elicit']
   } = {},
 ) {
   const dir = opts.dir ?? mkdtempSync(join(tmpdir(), 'codex-driver-'))
@@ -201,6 +204,7 @@ function setup(
     notifyOperator: async text => {
       rec.notices.push(text)
     },
+    ...(opts.elicit !== undefined ? { elicit: opts.elicit } : {}),
   }
   // С opts.servers каждый запуск app-server — новый поддельный сервер (смена режима pii-proxy).
   const connect = (mode: PiiMode): LineTransport => {
@@ -1596,5 +1600,360 @@ describe('тихий ход (разбор памяти)', () => {
     await driver.deliver(msg('7', 'привет', 5))
     await tick()
     expect(calls(server, 'turn/start').length).toBe(2)
+  })
+})
+
+// ───── MCP elicitation и обновление инструментов ─────
+
+type ElicitCall = { req: ElicitationRequest; chatId: string; signal: AbortSignal; resolve: (r: ElicitationResult) => void }
+
+function elicitSetup(extra: Parameters<typeof setup>[0] = {}) {
+  const calls: ElicitCall[] = []
+  const elicit: DriverEffects['elicit'] = (req, chatId, signal) =>
+    new Promise<ElicitationResult>(resolve => {
+      calls.push({ req, chatId, signal, resolve })
+      signal.addEventListener('abort', () => resolve({ action: 'decline', content: null }))
+    })
+  return { calls, ...setup({ ...extra, elicit }) }
+}
+
+const formParams = (extra: Record<string, unknown> = {}) => ({
+  threadId: 'thr-new',
+  turnId: 'turn-1',
+  serverName: 'calendar',
+  environmentId: null,
+  mode: 'form',
+  _meta: null,
+  message: 'Разрешить создание события?',
+  requestedSchema: { type: 'object', properties: {} },
+  ...extra,
+})
+
+describe('elicitation в драйвере', () => {
+  test('форма: запрос уходит релею с чатом хода, ответ человека возвращается серверу; _meta null', async () => {
+    const { driver, server, calls } = elicitSetup()
+    await driver.start()
+    await driver.deliver(msg('42', 'создай событие', 1))
+    await tick()
+    server.emit({ id: 'e1', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.chatId).toBe('42')
+    expect(calls[0]!.req).toMatchObject({ server: 'calendar', mode: 'form', message: 'Разрешить создание события?' })
+    expect(server.responseTo('e1')).toBeUndefined()
+    calls[0]!.resolve({ action: 'accept', content: {} })
+    await tick()
+    expect(server.responseTo('e1')!.result).toEqual({ action: 'accept', content: {}, _meta: null })
+  })
+
+  test('режимы: openaiForm и openai/form — форма, url — ссылка с elicitationId', async () => {
+    const { driver, server, calls } = elicitSetup()
+    await driver.start()
+    await driver.deliver(msg('42', 'x', 1))
+    await tick()
+    server.emit({ id: 'a', method: 'mcpServer/elicitation/request', params: formParams({ mode: 'openaiForm' }) })
+    server.emit({ id: 'b', method: 'mcpServer/elicitation/request', params: formParams({ mode: 'openai/form' }) })
+    server.emit({
+      id: 'c',
+      method: 'mcpServer/elicitation/request',
+      params: formParams({ mode: 'url', url: 'https://claude.ai/x', elicitationId: 'el-1' }),
+    })
+    await tick()
+    // Запросы одного чата идут по очереди: следующий — после ответа на предыдущий.
+    for (let i = 0; i < 3; i++) {
+      await waitFor(() => calls.length > i, 100)
+      calls[i]!.resolve({ action: 'decline', content: null })
+    }
+    await tick()
+    expect(calls.map(c => c.req.mode)).toEqual(['form', 'form', 'url'])
+    expect(calls[2]!.req).toMatchObject({ url: 'https://claude.ai/x', elicitationId: 'el-1' })
+  })
+
+  test('userVerification и неизвестный режим — decline, человеку ничего не уходит', async () => {
+    const { driver, server, calls, rec } = elicitSetup()
+    await driver.start()
+    await driver.deliver(msg('42', 'x', 1))
+    await tick()
+    const before = rec.finals.length
+    server.emit({ id: 'a', method: 'mcpServer/elicitation/request', params: formParams({ mode: 'openai/userVerification' }) })
+    server.emit({ id: 'b', method: 'mcpServer/elicitation/request', params: formParams({ mode: 'новый' }) })
+    await tick()
+    expect(calls).toHaveLength(0)
+    expect(server.responseTo('a')!.result).toEqual({ action: 'decline', content: null, _meta: null })
+    expect(server.responseTo('b')!.result).toEqual({ action: 'decline', content: null, _meta: null })
+    expect(rec.finals).toHaveLength(before)
+  })
+
+  test('без effects.elicit, без хода, чужая нить, тихий и фоновый ход — decline без релея', async () => {
+    const declined = { action: 'decline', content: null, _meta: null }
+    // Нет effects.elicit.
+    const a = setup()
+    await a.driver.start()
+    await a.driver.deliver(msg('42', 'x', 1))
+    await tick()
+    a.server.emit({ id: 'e', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    expect(a.server.responseTo('e')!.result).toEqual(declined)
+    // Нет активного хода.
+    const b = elicitSetup()
+    await b.driver.start()
+    b.server.emit({ id: 'e', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    expect(b.server.responseTo('e')!.result).toEqual(declined)
+    // Чужая нить.
+    const c = elicitSetup()
+    await c.driver.start()
+    await c.driver.deliver(msg('42', 'x', 1))
+    await tick()
+    c.server.emit({ id: 'e', method: 'mcpServer/elicitation/request', params: formParams({ threadId: 'other' }) })
+    await tick()
+    expect(c.server.responseTo('e')!.result).toEqual(declined)
+    // Тихий ход.
+    const d = elicitSetup()
+    await d.driver.start()
+    await d.driver.deliver(msg('7', 'разбор', undefined, { source: 'memory_consolidate', silent: 'true' }))
+    await tick()
+    d.server.emit({ id: 'e', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    expect(d.server.responseTo('e')!.result).toEqual(declined)
+    // Фоновый ход (задача agent router): человека не будим.
+    const f = elicitSetup()
+    await f.driver.start()
+    await f.driver.deliver(msg('7', 'ночная задача', undefined, { source: 'task_board' }))
+    await tick()
+    f.server.emit({ id: 'e', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    expect(f.server.responseTo('e')!.result).toEqual(declined)
+    expect(a.rec.finals.length + b.calls.length + c.calls.length + d.calls.length + f.calls.length).toBe(0)
+  })
+
+  test('ход от connect_service не фоновый; старый файл очереди без поля читается как Telegram', async () => {
+    const a = elicitSetup()
+    await a.driver.start()
+    await a.driver.deliver(msg('42', 'подключено', undefined, { source: 'connect_service' }))
+    await tick()
+    a.server.emit({ id: 'e', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    expect(a.calls).toHaveLength(1)
+
+    // Файл очереди от прошлой версии: без human. Ход его повтора — не фоновый.
+    const dir = mkdtempSync(join(tmpdir(), 'codex-driver-old-'))
+    require('fs').mkdirSync(join(dir, 'state'), { recursive: true })
+    writeFileSync(join(dir, 'state', 'codex-queue.json'), JSON.stringify({ items: [{ text: 'старое', chatId: '42' }] }))
+    const b = elicitSetup({ dir })
+    await b.driver.start()
+    await tick()
+    b.server.emit({ id: 'e', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    expect(b.calls).toHaveLength(1)
+  })
+
+  test('ожидание человека: обычные вызовы и другие запросы идут, сторож не прерывает, конец хода отменяет', async () => {
+    const { driver, server, rec, calls } = elicitSetup({ turnStallMs: 40, turnWatchMs: 5 })
+    await driver.start()
+    await driver.deliver(msg('42', 'сделай', 1))
+    await tick()
+    server.emit({ id: 'e1', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    // (б) другой запрос app-server получает ответ сразу, пока elicitation ждёт.
+    server.emit({ id: 'r1', method: 'item/commandExecution/requestApproval', params: {} })
+    await tick()
+    expect(server.responseTo('r1')!.result).toEqual({ decision: 'decline' })
+    // (а) обычный вызов инструмента идёт и завершается.
+    server.notify('item/started', {
+      threadId: 'thr-new',
+      turnId: 'turn-1',
+      item: { type: 'mcpToolCall', id: 't1', server: 'brain', tool: 'recall', status: 'inProgress' },
+    })
+    server.notify('item/completed', {
+      threadId: 'thr-new',
+      turnId: 'turn-1',
+      item: { type: 'mcpToolCall', id: 't1', server: 'brain', tool: 'recall', status: 'completed' },
+    })
+    await tick()
+    // Дольше предела молчания: ход не прерван.
+    await new Promise(r => setTimeout(r, 70))
+    expect(server.requests('turn/interrupt')).toHaveLength(0)
+    expect(server.responseTo('e1')).toBeUndefined()
+    // Ход закончился: ответ хода доставлен, ожидание отменено, серверу — decline.
+    server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: 'turn-1', status: 'completed', items: [{ type: 'agentMessage', id: 'a', text: 'Готово' }] },
+    })
+    await tick()
+    expect(rec.finals).toEqual([{ chatId: '42', text: 'Готово' }])
+    expect(calls[0]!.signal.aborted).toBe(true)
+    expect(server.responseTo('e1')!.result).toEqual({ action: 'decline', content: null, _meta: null })
+  })
+
+  test('без elicitation обычный вызов и ответ хода идут как раньше', async () => {
+    const { driver, server, rec } = setup()
+    await driver.start()
+    await driver.deliver(msg('42', 'сделай', 1))
+    await tick()
+    server.notify('item/started', {
+      threadId: 'thr-new',
+      turnId: 'turn-1',
+      item: { type: 'mcpToolCall', id: 't1', server: 'brain', tool: 'recall', status: 'inProgress' },
+    })
+    server.notify('item/completed', {
+      threadId: 'thr-new',
+      turnId: 'turn-1',
+      item: { type: 'mcpToolCall', id: 't1', server: 'brain', tool: 'recall', status: 'completed' },
+    })
+    server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: 'turn-1', status: 'completed', items: [{ type: 'agentMessage', id: 'a', text: 'Готово' }] },
+    })
+    await tick()
+    expect(rec.finals).toEqual([{ chatId: '42', text: 'Готово' }])
+    expect(driver.busy).toBe(false)
+  })
+
+  test('/stop отменяет ожидание', async () => {
+    const { driver, server, calls } = elicitSetup()
+    await driver.start()
+    await driver.deliver(msg('42', 'x', 1))
+    await tick()
+    server.emit({ id: 'e1', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    await driver.deliver(msg('42', '/stop', 2, { command: 'stop' }))
+    await tick()
+    expect(calls[0]!.signal.aborted).toBe(true)
+    expect(server.responseTo('e1')!.result).toEqual({ action: 'decline', content: null, _meta: null })
+  })
+
+  test('остановка драйвера отменяет ожидание', async () => {
+    const { driver, server, calls } = elicitSetup()
+    await driver.start()
+    await driver.deliver(msg('42', 'x', 1))
+    await tick()
+    server.emit({ id: 'e1', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    await driver.stop()
+    expect(calls[0]!.signal.aborted).toBe(true)
+  })
+
+  test('вопрос агента и elicitation не крадут ответы друг у друга: вопрос ждёт своей очереди', async () => {
+    const { driver, server, rec, calls } = elicitSetup()
+    await driver.start()
+    await driver.deliver(msg('42', 'x', 1))
+    await tick()
+    server.emit({ id: 'e1', method: 'mcpServer/elicitation/request', params: formParams() })
+    await tick()
+    server.emit({
+      id: 'q1',
+      method: 'item/tool/requestUserInput',
+      params: {
+        threadId: 'thr-new',
+        turnId: 'turn-1',
+        itemId: 'i1',
+        questions: [{ id: 'q', header: 'H', question: 'Имя?', isOther: false, isSecret: false, options: null }],
+      },
+    })
+    await tick()
+    // Пока elicitation ждёт, вопрос агента не напечатан.
+    expect(rec.finals).toEqual([])
+    calls[0]!.resolve({ action: 'accept', content: {} })
+    await tick()
+    expect(rec.finals).toEqual([{ chatId: '42', text: 'Имя?' }])
+    await driver.deliver(msg('42', 'Борис', 9))
+    await tick()
+    expect(server.responseTo('q1')!.result).toEqual({ answers: { q: { answers: ['Борис'] } } })
+    expect(server.responseTo('e1')!.result).toMatchObject({ action: 'accept' })
+  })
+})
+
+describe('обновление инструментов (refresh_tools)', () => {
+  const refresh = (text: string, extra: Record<string, string> = {}) =>
+    msg('42', text, undefined, { source: 'connect_service', refresh_tools: 'true', ...extra })
+  const forbidden = ['thread/start', 'account/logout', 'account/login/start', 'plugin/install', 'plugin/uninstall', 'config/write', 'config/batchWrite', 'config/value/write']
+
+  test('в простое: app-server перезапущен, thread/resume той же нити, thread/start нет; ход идёт в новом', async () => {
+    const servers: Array<{ mode: PiiMode; server: FakeServer }> = []
+    const { driver } = setup({ saved: 'thr-old', servers })
+    await driver.start()
+    expect(servers).toHaveLength(1)
+    await driver.deliver(refresh('Сервис подключён'))
+    for (let i = 0; i < 20 && servers.length < 2; i++) await tick()
+    await tick()
+    expect(servers).toHaveLength(2)
+    const fresh = servers[1]!.server
+    expect(fresh.requests('thread/resume').map(r => r.params!.threadId)).toEqual(['thr-old'])
+    expect(fresh.requests('thread/start')).toHaveLength(0)
+    expect(driver.thread).toBe('thr-old')
+    expect(fresh.requests('turn/start')).toHaveLength(1)
+    expect(servers[0]!.server.requests('turn/start')).toHaveLength(0)
+    const all = servers.flatMap(s => s.server.sent.map(m => m.method ?? ''))
+    for (const m of forbidden) expect(all.includes(m)).toBe(false)
+    // Служебные поля модели не показываются.
+    const text = (fresh.requests('turn/start')[0]!.params!.input as Array<{ text: string }>).map(i => i.text).join('')
+    expect(text).not.toContain('refresh_tools')
+  })
+
+  test('app-server запущен позже ts события — перезапуск не нужен', async () => {
+    const servers: Array<{ mode: PiiMode; server: FakeServer }> = []
+    let clock = 5_000
+    const { driver } = setup({ saved: 'thr-old', servers, now: () => clock })
+    await driver.start()
+    await driver.deliver(refresh('уже свежий', { refresh_ts: '1000' }))
+    await tick()
+    expect(servers).toHaveLength(1)
+    expect(servers[0]!.server.requests('turn/start')).toHaveLength(1)
+  })
+
+  test('(г) без refresh_tools app-server не перезапускается', async () => {
+    const servers: Array<{ mode: PiiMode; server: FakeServer }> = []
+    const { driver } = setup({ saved: 'thr-old', servers })
+    await driver.start()
+    await driver.deliver(msg('42', 'обычное', 1))
+    await tick()
+    await driver.deliver(msg('42', 'ещё', 2, { source: 'connect_service' }))
+    await tick()
+    expect(servers).toHaveLength(1)
+  })
+
+  test('во время хода вход не дописывается вдогонку, ждёт конца хода; порядок сообщений сохранён', async () => {
+    const servers: Array<{ mode: PiiMode; server: FakeServer }> = []
+    const { driver } = setup({ saved: 'thr-old', servers })
+    await driver.start()
+    const first = servers[0]!.server
+    await driver.deliver(msg('42', 'Первое', 1))
+    await tick()
+    await driver.deliver(refresh('Подключено'))
+    await driver.deliver(msg('42', 'Третье', 3))
+    await tick()
+    // Ни одно из двух не ушло вдогонку.
+    expect(first.requests('turn/steer')).toHaveLength(0)
+    expect(servers).toHaveLength(1)
+    first.notify('turn/completed', {
+      threadId: 'thr-old',
+      turn: { id: 'turn-1', status: 'completed', items: [] },
+    })
+    for (let i = 0; i < 20 && servers.length < 2; i++) await tick()
+    await tick()
+    expect(servers).toHaveLength(2)
+    const second = servers[1]!.server
+    const start = second.requests('turn/start')
+    expect(start).toHaveLength(1)
+    const texts = (start[0]!.params!.input as Array<{ text: string }>).map(i => i.text).join('\n')
+    expect(texts.indexOf('Подключено')).toBeGreaterThanOrEqual(0)
+    expect(texts.indexOf('Подключено')).toBeLessThan(texts.indexOf('Третье'))
+  })
+
+  test('сбой перезапуска: выход драйвера (watchdog поднимет), вход не подтверждён, thread/start не вызывался', async () => {
+    const servers: Array<{ mode: PiiMode; server: FakeServer }> = []
+    const { driver } = setup({ saved: 'thr-old', servers, laterFailResume: true })
+    let exited = false
+    driver.onExit(() => {
+      exited = true
+    })
+    await driver.start()
+    let acked = false
+    await driver.deliver(refresh('Подключено'), { ack: () => void (acked = true), release: () => {} })
+    for (let i = 0; i < 30 && !exited; i++) await tick()
+    expect(exited).toBe(true)
+    expect(acked).toBe(false)
+    expect(servers.flatMap(s => s.server.requests('thread/start'))).toHaveLength(0)
   })
 })

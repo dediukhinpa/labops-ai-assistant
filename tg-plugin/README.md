@@ -208,6 +208,20 @@ On a Codex swarm `install.sh` of this component does not install Claude Code and
 
 ---
 
+## Service connections: MCP elicitation and tool refresh
+
+When an MCP server (calendar, mail, cloud) needs the person mid-call, the plugin relays it to Telegram as **plain text, no buttons**. Works for both harnesses (Codex `mcpServer/elicitation/request`, Claude hook `Elicitation` via `POST /hooks/elicitation`).
+
+- **Link (url mode):** the link is sent as text (server and site named, a note that passwords are typed only on the page) and the request is answered `accept` ("link shown"); the server tracks completion itself. The same server+link (or elicitation id) is never sent twice within the timeout. Only `https`, no login/password in the address.
+- **Confirmation (form without fields):** "answer yes or no" with a shortened view of the call parameters (up to 500 characters). Exact words only (да/разрешаю/yes, нет/отклонить/no). An unclear reply is swallowed once with an explanation; a second unclear reply declines and that text goes to the agent.
+- **Form with fields:** one question per message (string, number, yes/no, choices, multi-choice); a wrong answer is asked again up to 2 times, `отмена` declines, `-` skips an optional field. More than 6 fields or an unknown schema is declined.
+- **Secret fields** (password, token, API key, SMS/OTP code, card number) are never asked: declined with an explanation.
+- Only a user allowed by the gate (`allowed_user_ids`, or the multichat policy) in the same chat can answer; messages starting with `/` are never swallowed. One active request per chat, the rest queue; the timeout covers the queue too. Silent and background turns (no Telegram or `connect_service` input) decline without bothering anyone.
+
+`TELEGRAM_ELICITATION_TIMEOUT_SEC` — how long to wait for the person (default 300).
+
+**Tool refresh (Codex).** A file in `state/codex-inbox/` may carry `chat_id`, `refresh_tools: true` and `ts` (ms). Before that input's turn the driver restarts `codex app-server` between turns and continues the **same thread** (`thread/resume`, never `thread/start`); it does not restart if the current app-server started after `ts`. Such an input is never steered into a running turn.
+
 ## Two-stage reactions 👀 → 👌
 
 So the user can see the agent is alive and working:
