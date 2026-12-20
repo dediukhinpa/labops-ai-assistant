@@ -1,6 +1,7 @@
 // Сборка драйвера Codex из зависимостей плагина (server.ts): Telegram, статус, вопросы
 // кнопками, хуки памяти. Здесь только связывание; логика — в driver.ts.
 
+import type { ElicitationRequest, ElicitationResult } from '../../channel/elicitation.js'
 import { createHash } from 'crypto'
 import { readFileSync } from 'fs'
 import { join } from 'path'
@@ -18,6 +19,7 @@ import {
   USAGE_LIMIT_BUFFER_ENV,
   USAGE_LIMIT_FALLBACK_ENV,
   USAGE_LIMIT_TZ_OFFSET_ENV,
+  type ElicitationMode,
   type PiiMode,
 } from './driver.js'
 import { CHANNEL_SERVER_NAME } from './events.js'
@@ -133,6 +135,15 @@ export function rotateBytesFromEnv(env: NodeJS.ProcessEnv): number | undefined {
   return nonNegIntFromEnv(env, CONTEXT_ROTATE_BYTES_ENV)
 }
 
+/** Переменная окружения: режим запросов MCP elicitation (off | on | strict). */
+export const ELICITATION_MODE_ENV = 'LABOPS_CODEX_ELICITATION'
+
+/** Режим запросов MCP elicitation из окружения; пусто или неизвестное значение — off. */
+export function elicitationModeFromEnv(env: NodeJS.ProcessEnv): ElicitationMode {
+  const raw = env[ELICITATION_MODE_ENV]?.trim()
+  return raw === 'on' || raw === 'strict' ? raw : 'off'
+}
+
 /** Рой работает на Codex. */
 export function codexHarnessEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[HARNESS_ENV] === 'codex'
@@ -209,6 +220,8 @@ export interface CodexBootstrapDeps {
   /** Отправка текста оператору тем же путём, что инструмент reply. */
   sendReply: (chatId: string, text: string) => Promise<void>
   react: (chatId: string, messageId: number, emoji: string) => Promise<void>
+  /** Релей запросов MCP elicitation; не задан — запросы отклоняются. */
+  elicit?: (req: ElicitationRequest, chatId: string, signal: AbortSignal) => Promise<ElicitationResult>
   /** Личка оператора для предупреждений драйвера; не задана — только журнал. */
   operatorChatId?: string
   env?: NodeJS.ProcessEnv
@@ -238,6 +251,7 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
     queueFile: join(deps.stateRoot, 'codex-queue.json'),
     log: deps.log,
     identityHash: () => instructionsHash(deps.workspace, codexHome),
+    elicitationMode: elicitationModeFromEnv(env),
     ...(hookCommand !== ''
       ? {
           requiredHook: {
@@ -279,6 +293,7 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
           deps.log.warn('codex identity script missing — AGENTS.md left as installed')
         }
       },
+      ...(deps.elicit !== undefined ? { elicit: deps.elicit } : {}),
       markRead: (chatId, messageId) => deps.react(chatId, messageId, READ_REACTION),
       markDone: (chatId, messageId) => deps.react(chatId, messageId, DONE_REACTION),
       notifyOperator: async text => {

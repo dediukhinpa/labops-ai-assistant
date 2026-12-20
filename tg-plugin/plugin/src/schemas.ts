@@ -59,6 +59,22 @@ export const ReplyRouteRequestSchema = z.object({
 })
 export type ReplyRouteRequest = z.infer<typeof ReplyRouteRequestSchema>
 
+// Webhook route body - POST /hooks/elicitation (хук Elicitation Claude Code -> релей
+// запросов MCP elicitation). Ответ: {action: 'accept'|'decline', content}.
+export const ElicitationRouteRequestSchema = z.object({
+  chat_id: z.string().min(1),
+  server: z.string().max(200).default(''),
+  mode: z.enum(['url', 'form']),
+  message: z.string().max(10_000).default(''),
+  url: z.string().max(4096).optional(),
+  requested_schema: z.unknown().optional(),
+  details: z.unknown().optional(),
+  elicitation_id: z.string().max(500).optional(),
+  // pid процесса хука на этой же машине: по нему видно, что хук убит и ждать человека незачем.
+  client_pid: z.number().int().gt(1).optional(),
+})
+export type ElicitationRouteRequest = z.infer<typeof ElicitationRouteRequestSchema>
+
 // Tool args - download_attachment. chat_id is required so the tool can
 // gate the download through the chat allowlist — without it, Claude could
 // be tricked into fetching an arbitrary file_id (e.g. one leaked into a

@@ -119,6 +119,18 @@
         ]
       }
     ],
+    "Elicitation": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ${HOME}/.claude-lab/{{AGENT_ID}}/.claude/hooks/elicitation-hook.sh",
+            "timeout": 320
+          }
+        ]
+      }
+    ],
     "SessionEnd": [
       {
         "matcher": "*",

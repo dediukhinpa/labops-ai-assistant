@@ -131,7 +131,8 @@ export type ChatAction =
   | 'upload_video_note'
 
 export interface TelegramApi {
-  sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<{ message_id: number }>
+  /** date — время сообщения по часам Telegram, секунды Unix. */
+  sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<{ message_id: number; date?: number }>
   editMessageText(chatId: string, messageId: number, text: string, opts: EditOpts): Promise<void>
   setMessageReaction(chatId: string, messageId: number, emoji: string): Promise<void>
   sendChatAction(chatId: string, action: ChatAction): Promise<void>
@@ -161,7 +162,7 @@ export function createTelegramApi(bot: Bot, token: string, localApi?: LocalApiCo
         other.reply_markup = opts.reply_markup
       }
       const sent = await bot.api.sendMessage(chatId, text, other)
-      return { message_id: sent.message_id }
+      return { message_id: sent.message_id, date: sent.date }
     },
     async editMessageText(chatId, messageId, text, opts) {
       const other: Record<string, unknown> = {}

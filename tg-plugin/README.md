@@ -208,6 +208,28 @@ On a Codex swarm `install.sh` of this component does not install Claude Code and
 
 ---
 
+## Service connections: MCP elicitation and tool refresh
+
+When an MCP server (calendar, mail, cloud) needs the person mid-call, the plugin relays it to Telegram as **plain text, no buttons**. Works for both harnesses (Codex `mcpServer/elicitation/request`, Claude hook `Elicitation` via `POST /hooks/elicitation`).
+
+- **Link (url mode):** the link is sent as text (server and site named, a note that passwords are typed only on the page) and the request is answered `accept` ("link shown"); the server tracks completion itself. The same server+link (or elicitation id) is never sent twice within the timeout. Only `https`, no login/password in the address.
+- **Confirmation (form without fields):** "answer yes or no" with a shortened view of the call parameters (up to 500 characters). Exact words only (да/разрешаю/yes, нет/отклонить/no). An unclear reply is swallowed once with an explanation; a second unclear reply declines and that text goes to the agent.
+- **Form with fields:** one question per message (string, number, yes/no, choices, multi-choice); a wrong answer is asked again up to 2 times, `отмена`, `cancel`, `стоп` or `не надо` declines, `-` skips an optional field. More than 6 fields or an unknown schema is declined.
+- **Secret fields** (password, token, API key, SMS/OTP code, card number) are not asked: declined with an explanation. A secret is recognised by the field name and description, so an unusually named field may be missed.
+- Answer with **text**: a voice message is not an answer (the agent gets its transcript, and the question is declined).
+- Only a user allowed by the gate (`allowed_user_ids`, or the multichat policy) in the same chat can answer; messages starting with `/` are never swallowed. One active request per chat, the rest queue; the timeout covers the queue too. Silent and background turns (no Telegram or `connect_service` input) bother no one: forms and links are declined; for confirmations on Codex see the mode below.
+
+`TELEGRAM_ELICITATION_TIMEOUT_SEC` — how long to wait for the person (default 300).
+
+**Codex: `LABOPS_CODEX_ELICITATION` mode** (agent environment). With `approval_policy = never`, codex 0.171.0 itself accepts confirmations without fields and declines forms and links, and nothing reaches the plugin. That stays the default (`off`): updating the plugin does not change the permission policy of running agents, and relaying requests to the person as described above is **disabled** on Codex. Only an explicit `on` or `strict` enables it; threads then run with the `granular` policy (`mcp_elicitations` only):
+- codex's own permission to call a tool (`codex_approval_kind: mcp_tool_call`) is always accepted without a question — shared memory and connected services behave as before;
+- confirmations, forms and links from the service itself reach the person during their turn;
+- in background and silent turns a confirmation without fields is accepted, as before, and forms and links are declined. `strict` declines background confirmations too.
+
+`off` restores `never` for the thread. The thread remembers the policy, and older plugin versions decline every request, so if the mode was `on` or `strict`, **before rolling the plugin back** start the agent once with `LABOPS_CODEX_ELICITATION=off`, otherwise every writing MCP call stops working in the old version.
+
+**Tool refresh (Codex).** A file in `state/codex-inbox/` may carry `chat_id`, `refresh_tools: true` and `ts` (ms). Before that input's turn the driver restarts `codex app-server` between turns and continues the **same thread** (`thread/resume`, never `thread/start`); it does not restart if the current app-server started after `ts`. Such an input is never steered into a running turn.
+
 ## Two-stage reactions 👀 → 👌
 
 So the user can see the agent is alive and working:

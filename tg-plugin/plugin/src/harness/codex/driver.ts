@@ -12,7 +12,8 @@
 // вызывает сам драйвер — у Claude их вызывает харнес.
 //
 // Подтверждения не ожидаются (approval_policy = never), но если придут — отклоняются и
-// пишутся в журнал. Вопрос пользователю (request_user_input) уходит обычным текстом в чат
+// пишутся в журнал. Запросы MCP elicitation при never app-server решает сам и сюда не передаёт
+// (см. ElicitationMode); человеку они показываются, только когда режим включён. Вопрос пользователю (request_user_input) уходит обычным текстом в чат
 // хода — без кнопок; ответ оператора (следующее сообщение в том же чате) драйвер возвращает
 // как результат синхронного вызова. Асинхронный вопрос (request_user_input_async) ход не
 // останавливает: драйвер шлёт его тем же обычным текстом, а ответ человека приходит обычным
@@ -32,6 +33,7 @@ import { dirname, join } from 'path'
 import type { Logger } from '../../log.js'
 import type { ChannelEvent } from '../../channel/notify.js'
 import { formatChannelInbound } from '../../channel/notify.js'
+import type { ElicitationRequest, ElicitationResult } from '../../channel/elicitation.js'
 import {
   clearHookNotice,
   findRequiredHookProblem,
@@ -222,6 +224,35 @@ export interface DeliveryHandle {
   release(): void
 }
 
+/**
+ * Что делать с запросами MCP elicitation. Проверено на codex 0.171.0: при approval_policy = never
+ * app-server сам принимает подтверждения без полей, сам отклоняет формы и ссылки и клиенту
+ * ничего не шлёт. Чтобы запросы доходили, нужна политика granular с mcp_elicitations; но с ней
+ * codex спрашивает и собственное разрешение на каждый вызов инструмента без readOnlyHint
+ * (_meta.codex_approval_kind) — его драйвер принимает всегда, иначе встали бы запись в общую
+ * память и действия подключённых сервисов.
+ *  - off (умолчание): политика never, запросы решает сам codex. Смена политики разрешений —
+ *    только явной настройкой: обновление плагина не должно менять её у работающих агентов;
+ *  - on: ссылки, формы и подтверждения сервиса показываются человеку в его ходе; в
+ *    фоновом и тихом ходе подтверждение без полей принимается, как при never (задания по
+ *    расписанию не ломаются), ссылки и формы отклоняются;
+ *  - strict: то же, но в фоновом и тихом ходе отклоняется и подтверждение без полей.
+ * Политику нить запоминает. Плагин старой версии отклоняет все запросы, поэтому перед откатом на
+ * него нужен запуск в режиме off: он возвращает нити never.
+ */
+export type ElicitationMode = 'off' | 'on' | 'strict'
+
+/** Политика для режимов on и strict: всё, кроме elicitation, отклоняется без вопроса, как при never. */
+export const ELICITATION_APPROVAL_POLICY = {
+  granular: {
+    sandbox_approval: false,
+    rules: false,
+    skill_approval: false,
+    request_permissions: false,
+    mcp_elicitations: true,
+  },
+} as const
+
 /** Вопрос request_user_input от Codex. */
 export interface UserInputQuestion {
   id: string
@@ -304,9 +335,16 @@ export interface DriverEffects {
   markDone(chatId: string, messageId: number): Promise<void>
   /** Предупредить оператора (личка) о событии, требующем внимания. */
   notifyOperator(text: string): Promise<void>
+  /**
+   * Передать человеку запрос MCP elicitation (подтверждение, ссылка, форма) и дождаться ответа.
+   * Не задано — любой запрос отклоняется, как до появления релея. Signal отменяет ожидание.
+   */
+  elicit?(req: ElicitationRequest, chatId: string, signal: AbortSignal): Promise<ElicitationResult>
 }
 
 export interface CodexDriverDeps {
+  /** Режим запросов MCP elicitation; не задан — off. */
+  elicitationMode?: ElicitationMode
   /** Запуск процесса app-server в заданном режиме pii-proxy. */
   connect: (mode: PiiMode) => LineTransport
   /** Рабочая папка агента (cwd нити). */
@@ -358,7 +396,25 @@ interface QueuedInput {
   handle?: DeliveryHandle
   /** Служебный вход (разбор памяти): его ход ничего не пишет в чат. */
   silent?: boolean
+  /**
+   * Вход от человека (Telegram) или от подключения сервиса (connect_service). Ход, где нет ни
+   * одного такого входа, фоновый: человека он не будит, запросы elicitation в нём отклоняются.
+   */
+  human: boolean
+  /** Перед ходом этого входа перезапустить app-server (новые инструменты), нить та же. */
+  refreshTools?: boolean
+  /** Время (мс эпохи), когда подключение стало известно: app-server новее — перезапуск не нужен. */
+  refreshTs?: number
 }
+
+/** Источники входа, которые считаются человеческими (не фоновыми). */
+const HUMAN_SOURCES: ReadonlySet<string> = new Set(['telegram', 'connect_service'])
+
+/** Ответ на отклонённый запрос elicitation. */
+const ELICITATION_DECLINED = { action: 'decline', content: null, _meta: null } as const
+const ELICITATION_ACCEPTED = { action: 'accept', content: {}, _meta: null } as const
+/** _meta.codex_approval_kind: codex спрашивает разрешение на вызов инструмента MCP. */
+const MCP_TOOL_APPROVAL = 'mcp_tool_call'
 
 interface ActiveTurn {
   /** Id хода; пусто, пока turn/start не ответил и turn/started не пришло. */
@@ -388,6 +444,8 @@ interface PersistedInput {
   text: string
   chatId: string
   messageId?: number
+  /** Старый файл без поля читается как «от человека» (раньше в очереди были почти только они). */
+  human?: boolean
 }
 
 /**
@@ -419,6 +477,13 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
+}
+
+/** Служебные поля входа (обновление инструментов) модели не показываются. */
+function withoutServiceMeta(event: ChannelEvent): ChannelEvent {
+  if (event.meta.refresh_tools === undefined && event.meta.refresh_ts === undefined) return event
+  const { refresh_tools: _tools, refresh_ts: _ts, ...meta } = event.meta
+  return { ...event, meta }
 }
 
 function textInput(text: string): Record<string, unknown> {
@@ -454,6 +519,16 @@ export class CodexDriver {
   private readonly asyncSeen = new Set<string>()
   /** Сколько вопросов пользователю ждут ответа: ход законно молчит, пока человек думает. */
   private waitingOnUser = 0
+  /** Запросы elicitation, ждущие человека: отменяются концом хода, /stop, остановкой. */
+  private readonly elicitAborts = new Set<AbortController>()
+  /** Те же запросы по id запроса app-server: для уведомления serverRequest/resolved. */
+  private readonly elicitByRequest = new Map<string, AbortController>()
+  /** Номер «поколения» ожиданий человека: растёт при отмене, устаревшие ожидания не начинаются. */
+  private humanEpoch = 0
+  /** Хвост очереди ожиданий человека по чатам: вопрос агента и elicitation не крадут ответы. */
+  private readonly humanTails = new Map<string, Promise<void>>()
+  /** Когда запущен текущий app-server, мс (по нему решается, нужен ли перезапуск за инструментами). */
+  private serverStartedAt = 0
   /** Ждём ответ оператора на синхронный request_user_input: следующее сообщение этого чата — ответ. */
   private pendingAsk: { chatId: string; resolve: (text: string | null) => void } | undefined
   /** Отпечаток инструкций текущей нити. */
@@ -524,7 +599,7 @@ export class CodexDriver {
     if (saved.threadId !== '') {
       try {
         const res = record(
-          await conn.request('thread/resume', { threadId: saved.threadId, excludeTurns: true }, THREAD_START_TIMEOUT_MS),
+          await conn.request('thread/resume', this.resumeParams(saved.threadId), THREAD_START_TIMEOUT_MS),
         )
         this.adoptThread(record(res.thread))
         resumed = true
@@ -719,22 +794,26 @@ export class CodexDriver {
       this.deps.log.warn('codex app-server protocol', { message }),
     )
     this.conn = conn
+    this.serverStartedAt = this.now()
     this.hookCheckedThread = undefined
     this.appliedMode = mode
     conn.onNotification((method, params) => {
       if (this.conn === conn) this.onNotification(method, params)
     })
-    conn.setServerRequestHandler((method, params) => this.onServerRequest(method, params))
+    conn.setServerRequestHandler((method, params, id) => this.onServerRequest(method, params, id))
     conn.onClose(code => {
       // Старый app-server, закрытый при смене режима, — штатно, драйвер живёт дальше.
       if (this.conn !== conn) return
       this.ready = false
+      this.cancelElicitations()
       if (this.heartbeatTimer !== undefined) clearInterval(this.heartbeatTimer)
       if (this.modeTimer !== undefined) clearInterval(this.modeTimer)
       if (!this.stopping) this.deps.log.error('codex app-server exited', { code })
       this.exit(code)
     })
-    await conn.request('initialize', { clientInfo: CLIENT_INFO, capabilities: null })
+    // granular — экспериментальное поле протокола; в режиме off оно не нужно.
+    const capabilities = this.elicitationMode === 'off' ? null : { experimentalApi: true, requestAttestation: false }
+    await conn.request('initialize', { clientInfo: CLIENT_INFO, capabilities })
     conn.notify('initialized')
     return conn
   }
@@ -774,15 +853,8 @@ export class CodexDriver {
     this.ready = false
     const from = this.appliedMode
     this.deps.log.info('codex pii mode switch', { from, to: want, thread_id: this.threadId })
-    const old = this.conn
-    this.conn = undefined
-    old?.close()
     try {
-      const conn = await this.openConnection()
-      const params = { threadId: this.threadId, excludeTurns: true }
-      const res = record(await conn.request('thread/resume', params, THREAD_START_TIMEOUT_MS))
-      this.adoptThread(record(res.thread))
-      await this.checkRequiredHook()
+      await this.reopenAppServer()
       this.ready = true
       this.deps.log.info('codex pii mode switched', {
         mode: this.appliedMode,
@@ -803,12 +875,57 @@ export class CodexDriver {
   }
 
   /**
+   * Закрыть app-server, поднять новый и продолжить ТУ ЖЕ нить (thread/resume, никогда не
+   * thread/start). Общий путь смены режима и обновления инструментов. Вызывающий держит
+   * `switching` и `ready = false` и обрабатывает ошибку.
+   */
+  private async reopenAppServer(): Promise<void> {
+    const old = this.conn
+    this.conn = undefined
+    old?.close()
+    const conn = await this.openConnection()
+    const res = record(
+      await conn.request('thread/resume', this.resumeParams(this.threadId), THREAD_START_TIMEOUT_MS),
+    )
+    this.adoptThread(record(res.thread))
+    await this.checkRequiredHook()
+  }
+
+  /**
+   * Перезапустить app-server между ходами, чтобы нить увидела инструменты только что
+   * подключённого сервиса. Нить та же (thread/resume); сбой — выход драйвера, watchdog поднимет
+   * заново, а вход остаётся неподтверждённым в файле.
+   */
+  private async refreshTools(): Promise<void> {
+    this.switching = true
+    this.ready = false
+    const turns = this.turnsSinceThreadStart
+    this.deps.log.info('codex app-server restart for new tools', { thread_id: this.threadId })
+    try {
+      await this.reopenAppServer()
+      // Ротация считает ходы нити: перезапуск сервера её не начинает заново.
+      this.turnsSinceThreadStart = turns
+      this.ready = true
+    } catch (err) {
+      this.deps.log.error('codex tools refresh failed — driver exits for a clean restart', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+      this.exit(null)
+      return
+    } finally {
+      this.switching = false
+    }
+    void this.pump()
+  }
+
+  /**
    * Прервать ход ради перехода напрямую. Его вход встаёт в начало очереди и уйдёт первым ходом
    * после смены app-server. Ход, успевший закончиться сам (turn/completed не interrupted),
    * обрабатывается как обычно и не повторяется — ответ уже был.
    */
   private async interruptForReplay(turn: ActiveTurn): Promise<void> {
     this.cancelPendingAsk()
+    this.cancelElicitations()
     this.interrupting = turn
     this.deps.log.info('codex turn interrupted for direct mode', { turn_id: turn.id })
     try {
@@ -903,14 +1020,18 @@ export class CodexDriver {
     }
     const rawId = Number.parseInt(event.meta.message_id ?? '', 10)
     const input: QueuedInput = {
-      text: formatChannelInbound(event),
+      text: formatChannelInbound(withoutServiceMeta(event)),
       chatId,
       messageId: Number.isFinite(rawId) ? rawId : undefined,
       ...(handle !== undefined ? { handle } : {}),
       ...(event.meta.silent === 'true' ? { silent: true } : {}),
+      human: HUMAN_SOURCES.has(event.meta.source ?? ''),
+      ...(event.meta.refresh_tools === 'true' ? { refreshTools: true } : {}),
     }
+    const refreshTs = Number(event.meta.refresh_ts)
+    if (input.refreshTools === true && Number.isFinite(refreshTs) && refreshTs > 0) input.refreshTs = refreshTs
     // Ждём ответ на синхронный вопрос этого чата: это сообщение — ответ, а не новый ход/вход.
-    if (input.silent !== true && this.pendingAsk !== undefined && this.pendingAsk.chatId === chatId) {
+    if (input.silent !== true && input.refreshTools !== true && this.pendingAsk !== undefined && this.pendingAsk.chatId === chatId) {
       const resolve = this.pendingAsk.resolve
       this.pendingAsk = undefined
       this.markRead(input)
@@ -918,7 +1039,13 @@ export class CodexDriver {
       resolve(event.content)
       return true
     }
-    const joinable = this.active?.silent === false && input.silent !== true
+    // Вход с обновлением инструментов вдогонку не идёт: сперва перезапуск между ходами.
+    const joinable =
+      this.active?.silent === false &&
+      input.silent !== true &&
+      input.refreshTools !== true &&
+      // За входом с обновлением инструментов сообщения не обгоняют его (порядок человека).
+      !this.queue.some(q => q.refreshTools === true)
     if (joinable && this.ready && this.active !== undefined && this.active.id !== '' && this.active.chatId === chatId) {
       if (await this.steer(this.active, input)) return true
     }
@@ -999,11 +1126,24 @@ export class CodexDriver {
     return this.deps.requiredHook === undefined || this.hookCheckedThread === this.threadId
   }
 
+  private get elicitationMode(): ElicitationMode {
+    return this.deps.elicitationMode ?? 'off'
+  }
+
+  private approvalPolicy(): 'never' | typeof ELICITATION_APPROVAL_POLICY {
+    return this.elicitationMode === 'off' ? 'never' : ELICITATION_APPROVAL_POLICY
+  }
+
+  /** Параметры thread/resume: политика передаётся всегда, потому что нить помнит прежнюю. */
+  private resumeParams(threadId: string): Record<string, unknown> {
+    return { threadId, excludeTurns: true, approvalPolicy: this.approvalPolicy() }
+  }
+
   private async startNewThread(source: 'startup' | 'clear'): Promise<void> {
     const res = record(
       await this.conn!.request(
         'thread/start',
-        { cwd: this.deps.workspace, approvalPolicy: 'never', sandbox: 'danger-full-access' },
+        { cwd: this.deps.workspace, approvalPolicy: this.approvalPolicy(), sandbox: 'danger-full-access' },
         THREAD_START_TIMEOUT_MS,
       ),
     )
@@ -1021,9 +1161,41 @@ export class CodexDriver {
     pending.resolve(null)
   }
 
+  /** Отменить все ожидания ответа на elicitation: релей получит AbortSignal и ответит decline. */
+  private cancelElicitations(): void {
+    this.humanEpoch += 1
+    for (const c of this.elicitAborts) c.abort()
+    this.elicitAborts.clear()
+    this.elicitByRequest.clear()
+  }
+
+  /**
+   * Одно ожидание человека на чат за раз: вопрос агента (request_user_input) и запрос
+   * elicitation не печатаются одновременно и не крадут ответы друг у друга. Если пока шли в
+   * очереди ожидания были отменены (смена поколения) — `fn` не вызывается, берётся `fallback`.
+   */
+  private async withHumanLock<T>(chatId: string, epoch: number, fallback: T, fn: () => Promise<T>): Promise<T> {
+    const prev = this.humanTails.get(chatId) ?? Promise.resolve()
+    let release: () => void = () => {}
+    const mine = new Promise<void>(r => {
+      release = r
+    })
+    const tail = prev.then(() => mine)
+    this.humanTails.set(chatId, tail)
+    await prev
+    try {
+      if (this.humanEpoch !== epoch) return fallback
+      return await fn()
+    } finally {
+      release()
+      if (this.humanTails.get(chatId) === tail) this.humanTails.delete(chatId)
+    }
+  }
+
   /** Прервать текущий ход (команда /stop). */
   async interrupt(): Promise<void> {
     this.cancelPendingAsk()
+    this.cancelElicitations()
     const turn = this.active
     if (turn === undefined || turn.id === '' || this.conn === undefined) return
     try {
@@ -1042,6 +1214,8 @@ export class CodexDriver {
   async stop(): Promise<void> {
     if (this.stopping) return
     this.stopping = true
+    this.cancelElicitations()
+    this.cancelPendingAsk()
     if (this.heartbeatTimer !== undefined) clearInterval(this.heartbeatTimer)
     if (this.limitRetryTimer !== undefined) clearTimeout(this.limitRetryTimer)
     await this.safeMemory('session-end', { hook_event_name: 'SessionEnd', reason: 'driver-stop' })
@@ -1089,7 +1263,12 @@ export class CodexDriver {
   private persistQueue(): void {
     const items: PersistedInput[] = this.queue
       .filter(q => q.handle === undefined)
-      .map(q => ({ text: q.text, chatId: q.chatId, ...(q.messageId !== undefined ? { messageId: q.messageId } : {}) }))
+      .map(q => ({
+        text: q.text,
+        chatId: q.chatId,
+        human: q.human,
+        ...(q.messageId !== undefined ? { messageId: q.messageId } : {}),
+      }))
     try {
       if (items.length === 0) rmSync(this.queueFile, { force: true })
       else writeJsonAtomic(this.queueFile, { items })
@@ -1119,6 +1298,8 @@ export class CodexDriver {
         text: r.text,
         chatId: r.chatId,
         messageId: typeof r.messageId === 'number' ? r.messageId : undefined,
+        // Старый файл без поля — вход от Telegram.
+        human: r.human !== false,
       })
     }
     if (this.queue.length > 0) this.deps.log.info('codex queue restored', { messages: this.queue.length })
@@ -1162,9 +1343,21 @@ export class CodexDriver {
     }
     // Служебный вход ждёт, пока в очереди есть сообщения людей и задачи, и идёт отдельным ходом.
     const first = this.queue.find(q => q.silent !== true) ?? this.queue[0]!
+    // Вход с обновлением инструментов: app-server перезапускается между ходами (нить та же).
+    // Если app-server уже новее подключения — перезапуск не нужен.
+    if (first.refreshTools === true) {
+      first.refreshTools = false
+      if (first.refreshTs === undefined || this.serverStartedAt <= first.refreshTs) {
+        await this.refreshTools()
+        return
+      }
+    }
     const silent = first.silent === true
     // В один ход идут все ожидающие сообщения того же чата: человек дописал несколько подряд.
-    const batch = this.queue.filter(q => q.chatId === first.chatId && (q.silent === true) === silent)
+    let batch = this.queue.filter(q => q.chatId === first.chatId && (q.silent === true) === silent)
+    // Вход с обновлением инструментов открывает свой ход после перезапуска: батч обрывается перед ним.
+    const cut = batch.findIndex((q, i) => i > 0 && q.refreshTools === true)
+    if (cut > 0) batch = batch.slice(0, cut)
     for (const q of batch) this.queue.splice(this.queue.indexOf(q), 1)
     this.persistQueue()
     const turn: ActiveTurn = {
@@ -1247,6 +1440,8 @@ export class CodexDriver {
       const idx = this.queue.findIndex(q => q.chatId === turn.chatId && q.silent !== true)
       if (idx < 0) return
       const next = this.queue[idx]!
+      // Вход с обновлением инструментов ждёт своего хода, и всё, что за ним, — тоже (порядок).
+      if (next.refreshTools === true) return
       if (!(await this.steer(turn, next))) return
       this.queue.splice(this.queue.indexOf(next), 1)
       this.persistQueue()
@@ -1265,6 +1460,17 @@ export class CodexDriver {
     }
     const turn = this.active
     switch (method) {
+      case 'serverRequest/resolved': {
+        // codex сам снял запрос (предел времени, конец хода): ждать человека по нему незачем.
+        // Только этот запрос по id; своё resolved после нашего ответа уже ничего не находит.
+        const key = String(p.requestId)
+        const c = this.elicitByRequest.get(key)
+        if (c !== undefined) {
+          this.elicitByRequest.delete(key)
+          c.abort()
+        }
+        return
+      }
       case 'turn/started': {
         const id = record(p.turn).id
         if (turn !== undefined && turn.id === '' && typeof id === 'string') {
@@ -1355,6 +1561,7 @@ export class CodexDriver {
     const id = typeof turnData.id === 'string' ? turnData.id : ''
     if (turn.id !== '' && id !== '' && id !== turn.id) return
     this.cancelPendingAsk()
+    this.cancelElicitations()
     this.active = undefined
     this.openItems.clear()
     const status = String(turnData.status ?? '')
@@ -1458,7 +1665,95 @@ export class CodexDriver {
     }
   }
 
-  private async onServerRequest(method: string, params: unknown): Promise<unknown> {
+  /**
+   * Запрос MCP elicitation от сервера: показать человеку и вернуть его ответ. Без активного
+   * хода, в чужой нити, в тихом или фоновом ходе — decline без сообщения человеку.
+   */
+  private async onElicitation(p: Record<string, unknown>, requestId: number | string): Promise<unknown> {
+    const isForm = p.mode === 'form' || p.mode === 'openai/form' || p.mode === 'openaiForm'
+    const emptyForm = isForm && Object.keys(record(record(p.requestedSchema).properties)).length === 0
+    // Собственное разрешение codex на вызов инструмента: при never он его не спрашивал вовсе.
+    if (emptyForm && record(p._meta).codex_approval_kind === MCP_TOOL_APPROVAL) return ELICITATION_ACCEPTED
+    const elicit = this.deps.effects.elicit
+    const turn = this.active
+    if (
+      elicit === undefined ||
+      turn === undefined ||
+      turn.silent ||
+      !turn.inputs.some(q => q.human) ||
+      p.threadId !== this.threadId
+    ) {
+      // Спросить некого. Подтверждение без полей codex принимал сам — так и остаётся.
+      if (emptyForm && this.elicitationMode !== 'strict') return ELICITATION_ACCEPTED
+      this.deps.log.info('codex elicitation declined without asking', {
+        server: String(p.serverName ?? ''),
+        mode: String(p.mode ?? ''),
+        active: turn !== undefined,
+        silent: turn?.silent === true,
+        background: turn !== undefined && !turn.inputs.some(q => q.human),
+        own_thread: p.threadId === this.threadId,
+      })
+      return ELICITATION_DECLINED
+    }
+    const server = typeof p.serverName === 'string' ? p.serverName : ''
+    const message = typeof p.message === 'string' ? p.message : ''
+    const meta = record(p._meta)
+    const details = meta.tool_params ?? meta.toolParams
+    let req: ElicitationRequest
+    switch (p.mode) {
+      case 'form':
+      case 'openai/form':
+      case 'openaiForm':
+        req = { server, mode: 'form', message, schema: p.requestedSchema, details }
+        break
+      case 'url':
+        if (typeof p.url !== 'string') return ELICITATION_DECLINED
+        req = {
+          server,
+          mode: 'url',
+          message,
+          url: p.url,
+          ...(typeof p.elicitationId === 'string' ? { elicitationId: p.elicitationId } : {}),
+        }
+        break
+      default:
+        // openai/userVerification и неизвестные режимы человеку не показываются.
+        return ELICITATION_DECLINED
+    }
+    const chatId = turn.chatId
+    const controller = new AbortController()
+    this.elicitAborts.add(controller)
+    const requestKey = String(requestId)
+    this.elicitByRequest.set(requestKey, controller)
+    const epoch = this.humanEpoch
+    this.waitingOnUser += 1
+    this.lastTurnActivity = this.now()
+    try {
+      const res = await this.withHumanLock<ElicitationResult>(
+        chatId,
+        epoch,
+        { action: 'decline', content: null },
+        () => elicit(req, chatId, controller.signal),
+      )
+      return {
+        action: res.action,
+        content: res.action === 'accept' ? res.content : null,
+        _meta: null,
+      }
+    } catch (err) {
+      this.deps.log.warn('codex elicitation relay failed — declined', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+      return ELICITATION_DECLINED
+    } finally {
+      this.elicitAborts.delete(controller)
+      if (this.elicitByRequest.get(requestKey) === controller) this.elicitByRequest.delete(requestKey)
+      this.waitingOnUser -= 1
+      this.lastTurnActivity = this.now()
+    }
+  }
+
+  private async onServerRequest(method: string, params: unknown, id: number | string): Promise<unknown> {
     const p = record(params)
     switch (method) {
       case 'item/commandExecution/requestApproval':
@@ -1470,24 +1765,29 @@ export class CodexDriver {
         this.deps.log.warn('codex legacy approval request declined', { method })
         return { decision: 'denied' }
       case 'mcpServer/elicitation/request':
-        return { action: 'decline', content: null, _meta: null }
+        return this.onElicitation(p, id)
       case 'item/tool/requestUserInput': {
         const chatId = this.active?.chatId ?? ''
         const questions = Array.isArray(p.questions) ? (p.questions as UserInputQuestion[]) : []
         if (chatId === '' || questions.length === 0 || this.active?.silent === true) return { answers: {} }
         // Вопрос — обычным текстом, без кнопок; ответ оператора вернётся следующим сообщением.
-        await this.safeDeliver(
-          chatId,
-          questionsToText('', questions.map(q => ({ title: q.question, options: q.options?.map(o => o.label) ?? null }))),
-        )
-        this.cancelPendingAsk()
+        // Одно ожидание человека на чат за раз: запрос elicitation не перехватит этот ответ.
+        const epoch = this.humanEpoch
         this.waitingOnUser += 1
+        this.lastTurnActivity = this.now()
         try {
-          const answer = await new Promise<string | null>(resolve => {
-            this.pendingAsk = { chatId, resolve }
+          return await this.withHumanLock<unknown>(chatId, epoch, { answers: {} }, async () => {
+            await this.safeDeliver(
+              chatId,
+              questionsToText('', questions.map(q => ({ title: q.question, options: q.options?.map(o => o.label) ?? null }))),
+            )
+            this.cancelPendingAsk()
+            const answer = await new Promise<string | null>(resolve => {
+              this.pendingAsk = { chatId, resolve }
+            })
+            if (answer === null || answer.trim() === '') return { answers: {} }
+            return { answers: { [questions[0]!.id]: { answers: [answer] } } }
           })
-          if (answer === null || answer.trim() === '') return { answers: {} }
-          return { answers: { [questions[0]!.id]: { answers: [answer] } } }
         } finally {
           this.waitingOnUser -= 1
           this.lastTurnActivity = this.now()

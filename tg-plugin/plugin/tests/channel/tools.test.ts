@@ -18,6 +18,7 @@ import type { AppConfig, StatePaths } from '../../src/config.js'
 import { createLogger } from '../../src/log.js'
 import { FloodGate } from '../../src/safety/flood-gate.js'
 import { createRateLimitedTelegramApi } from '../../src/safety/rate-limited-telegram-api.js'
+import { createSafeTelegramApi } from '../../src/safety/safe-telegram-api.js'
 
 // Silent logger to keep test output clean.
 const silentLog = createLogger('test', { stream: { write: () => true } as unknown as NodeJS.WritableStream })
@@ -541,5 +542,55 @@ describe('callTool', () => {
     expect(captured).not.toBeNull()
     expect(captured!.fileId).toBe('AgAD...')
     rmSync(deps.statePaths.root, { recursive: true, force: true })
+  })
+})
+
+// Ссылки в обычном тексте (кнопок у reply нет): весь путь reply — markdown → HTML → разбиение →
+// обёртка redact/safe — не должен менять адрес и видимый текст.
+describe('reply: ссылки в тексте доходят без искажений', () => {
+  const LINKS = [
+    'https://chatgpt.com/apps/icloud-calendar/connector_6a0000000000000000000000000000ff',
+    'https://claude.ai/customize/connectors?needed=gmail-gmailmcp&return=terminal',
+  ]
+
+  async function sendThroughSafeApi(text: string): Promise<string[]> {
+    const sent: string[] = []
+    const raw = makeStubApi({
+      sendMessage: async (_c, body) => {
+        sent.push(body)
+        return { message_id: sent.length }
+      },
+    })
+    const deps = makeDeps({ telegramApi: createSafeTelegramApi(raw, silentLog) })
+    const result = await callTool(callReq('reply', { chat_id: '100000001', text }), deps)
+    expect(result.isError).toBeUndefined()
+    rmSync(deps.statePaths.root, { recursive: true, force: true })
+    return sent
+  }
+
+  test('голая ссылка: href и текст целы, «_» не курсив, id не маскируется', async () => {
+    for (const link of LINKS) {
+      const sent = (await sendThroughSafeApi(`Подключите по ссылке: ${link}`)).join('')
+      const visible = sent.replace(/<[^>]+>/g, '')
+      expect(visible).toContain(link.replace(/&/g, '&amp;'))
+      expect(sent).not.toContain('<i>')
+      expect(sent).not.toContain('***')
+    }
+  })
+
+  test('[текст](url): href равен адресу, видимый текст сохранён', async () => {
+    for (const link of LINKS) {
+      const sent = (await sendThroughSafeApi(`Нажмите [подключить календарь](${link})`)).join('')
+      expect(sent).toContain(`href="${link.replace(/&/g, '&amp;')}"`)
+      expect(sent).toContain('>подключить календарь</a>')
+      expect(sent).not.toContain('<i>')
+      expect(sent).not.toContain('***')
+    }
+  })
+
+  test('ссылка в длинном тексте, разбитом на куски, цела', async () => {
+    const filler = 'слово '.repeat(900)
+    const sent = (await sendThroughSafeApi(`${filler}\n\n${LINKS[0]!}\n\n${filler}`)).join('')
+    expect(sent.replace(/<[^>]+>/g, '')).toContain(LINKS[0]!)
   })
 })

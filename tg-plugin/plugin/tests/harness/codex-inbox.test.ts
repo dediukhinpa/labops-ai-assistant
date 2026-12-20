@@ -202,3 +202,54 @@ describe('служебный вход', () => {
     expect(existsSync(join(dir, INBOX_SILENT_MARK))).toBe(true)
   })
 })
+
+describe('подключение сервиса: chat_id, refresh_tools, ts', () => {
+  const run = async (item: Record<string, unknown>, isChatAllowed?: (c: string) => boolean) => {
+    const { ws, dir } = inbox()
+    writeFileSync(join(dir, '001.json'), JSON.stringify(item))
+    const got: ChannelEvent[] = []
+    await drainInbox({
+      workspace: ws,
+      chatId: '7',
+      log: silent,
+      ...(isChatAllowed !== undefined ? { isChatAllowed } : {}),
+      deliver: async e => (got.push(e), true),
+      claimed: new Set(),
+    })
+    return { got, dir }
+  }
+
+  test('chat_id принимается только для разрешённого чата, иначе — чат оператора', async () => {
+    const ok = await run({ text: 'x', chat_id: '55' }, c => c === '55')
+    expect(ok.got[0]!.meta.chat_id).toBe('55')
+    const bad = await run({ text: 'x', chat_id: '66' }, c => c === '55')
+    expect(bad.got[0]!.meta.chat_id).toBe('7')
+    const noCheck = await run({ text: 'x', chat_id: '55' })
+    expect(noCheck.got[0]!.meta.chat_id).toBe('7')
+  })
+
+  test('refresh_tools и ts попадают в meta; connect_service остаётся источником', async () => {
+    const { got, dir } = await run({ text: 'подключено', source: 'connect_service', refresh_tools: true, ts: 1_700_000_000_000 })
+    expect(got[0]!.meta).toMatchObject({
+      source: 'connect_service',
+      refresh_tools: 'true',
+      refresh_ts: '1700000000000',
+    })
+    // Поля не теряются при записи счётчика попыток.
+    const saved = JSON.parse(readFileSync(join(dir, '001.json'), 'utf8'))
+    expect(saved).toMatchObject({ refresh_tools: true, ts: 1_700_000_000_000, attempts: 1 })
+  })
+
+  test('без полей — как раньше: refresh в meta нет', async () => {
+    const { got } = await run({ text: 'обычная' })
+    expect(got[0]!.meta.refresh_tools).toBeUndefined()
+    expect(got[0]!.meta.refresh_ts).toBeUndefined()
+    expect(got[0]!.meta.source).toBe('agent_router')
+  })
+
+  test('мусорные ts и refresh_tools игнорируются', async () => {
+    const { got } = await run({ text: 'x', refresh_tools: 'yes', ts: 'вчера' })
+    expect(got[0]!.meta.refresh_tools).toBeUndefined()
+    expect(got[0]!.meta.refresh_ts).toBeUndefined()
+  })
+})

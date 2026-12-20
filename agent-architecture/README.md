@@ -424,6 +424,13 @@ so prefer the helper where it exists. Skills you put into the shared directory y
 left alone, and so is an agent whose `skills/` you pinned with a `.labops-keep-skills` file in
 its workspace.
 
+Connecting outside services is done by the **`connect-service`** skill: the person asks in chat
+("connect my calendar"), the agent finds the service, sends one plain-text link, and a separate
+watcher process (up to 30 minutes) reports back in the same chat when the connection appears.
+It works on both harnesses and never disconnects or reconnects a working connection. On Claude
+Code the `Elicitation` hook (`agent-template/hooks/elicitation-hook.sh`) forwards a service's
+confirmation request to the person's chat instead of an unseen tmux dialog.
+
 Besides the bundle, `install.sh` and `sync-skills.sh` install **external skills** (research,
 documents, development, Telegram user-account) from other authors' repositories.
 [`skills/external-skills.manifest`](skills/external-skills.manifest) lists them, each pinned to a

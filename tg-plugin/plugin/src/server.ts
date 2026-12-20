@@ -121,6 +121,8 @@ import {
   type HandlerDeps,
 } from './telegram/handlers.js'
 import { MediaConsent } from './channel/media-consent.js'
+import { createElicitationRelay } from './channel/elicitation.js'
+import { gateTelegramMessage } from './telegram/gate.js'
 import { sendChannelNotification } from './channel/notify.js'
 import { createClientRelayFromEnv } from './telegram/client-relay.js'
 import { createSupportReplyFromEnv, registerSupportReply } from './telegram/support-reply.js'
@@ -778,6 +780,24 @@ const choiceDialog: ChoiceDialogRelay | undefined =
         autoSwitchOnSafeguard: process.env.TELEGRAM_SAFEGUARD_AUTO_SWITCH !== '0',
       })
     : undefined
+// Релей запросов MCP elicitation (подтверждение, ссылка, форма) — обычным текстом, без кнопок.
+// Отвечать вправе тот, кого пускает входной гейт (allowed_user_ids или список multichat), и
+// только в том же чате. Предел ожидания — TELEGRAM_ELICITATION_TIMEOUT_SEC (300 с).
+const elicitation = createElicitationRelay({
+  telegramApi,
+  log,
+  isAllowedSender: (userId, chatId) =>
+    gateTelegramMessage(
+      {
+        chatType: chatId.startsWith('-') ? 'supergroup' : 'private',
+        chatId,
+        senderId: String(userId),
+        isBot: false,
+      },
+      config,
+      multichatPolicy,
+    ).kind === 'allow',
+})
 const stopChoiceDialog = choiceDialog?.start(CHOICE_POLL_MS)
 if (choiceDialog !== undefined) log.info('choice-dialog relay enabled', { session: choiceSession })
 
@@ -1035,6 +1055,7 @@ const handlerDeps: HandlerDeps = {
   ...(clientRelay !== undefined ? { clientRelay } : {}),
   ...(mediaConsent !== undefined ? { mediaConsent } : {}),
   ...(choiceDialog !== undefined ? { choiceDialog } : {}),
+  elicitation,
 }
 
 // Codex + multichat: фильтр до всех обработчиков (они ставят 👀 и статус ещё до доставки).
@@ -1245,6 +1266,7 @@ try {
     reactToMessage: (chatId, messageId, emoji) =>
       telegramApi.setMessageReaction(chatId, messageId, emoji),
     sendReply: sendFinalReply,
+    elicitation,
   })
 } catch (err) {
   log.error('webhook server failed to start', {
@@ -1291,6 +1313,7 @@ if (codexMode) {
     },
     sendReply: sendFinalReply,
     react: (chatId, messageId, emoji) => telegramApi.setMessageReaction(chatId, messageId, emoji),
+    elicit: (req, chatId, signal) => elicitation.request(req, chatId, signal),
   })
   const driver = codexDriver
   driver.onExit(() => {
@@ -1312,6 +1335,8 @@ if (codexMode) {
     watchInbox({
       workspace,
       chatId: String(operatorChat),
+      // chat_id из файла (подключение сервиса) принимается, только если чат разрешён.
+      isChatAllowed: chatId => config.allowed_chat_ids.some(c => String(c) === chatId),
       deliver: (event, handle) => driver.deliver(event, handle),
       log,
     })

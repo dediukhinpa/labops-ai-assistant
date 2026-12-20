@@ -243,6 +243,29 @@ unit "reply_guard.py: ответ без reply — напоминание, зат
      "reply_guard.py: юнит-тест провален (agent-template/scripts/reply_guard.test.py)" \
      python3 agent-template/scripts/reply_guard.test.py
 
+# Хук Elicitation: вопрос MCP-сервера идёт в чат человека, фоновый ход и любой сбой - decline.
+unit "elicitation_hook.py: чат по последнему сообщению, decline при ошибке — юнит-тест зелёный" \
+     "elicitation_hook.py: юнит-тест провален (agent-template/scripts/elicitation_hook.test.py)" \
+     python3 agent-template/scripts/elicitation_hook.test.py
+if grep -q '"Elicitation"' agent-template/templates/settings.json.template \
+   && grep -q 'elicitation-hook.sh' agent-template/install.sh \
+   && grep -q 'elicitation_hook.py' agent-template/install.sh; then
+  ok "Elicitation: хук подключён в settings.json.template и копируется install.sh"
+else
+  bad "Elicitation: хук не подключён (settings.json.template / agent-template/install.sh)"
+fi
+
+# Подключение внешних сервисов по ссылке: скилл connect-service, правило в шаблоне идентичности.
+unit "connect_service.py: поиск, ссылка, сторож, доставка итога, безопасность — юнит-тест зелёный" \
+     "connect_service.py: юнит-тест провален (skills/connect-service/connect_service.test.py)" \
+     python3 skills/connect-service/connect_service.test.py
+if [ -f skills/connect-service/SKILL.md ] \
+   && grep -q '^## Connecting external services -- mandatory' agent-template/templates/CLAUDE.md.template; then
+  ok "connect-service: скилл есть, раздел «Connecting external services» в CLAUDE.md.template"
+else
+  bad "connect-service: нет скилла или раздела в CLAUDE.md.template"
+fi
+
 echo "── 7b. start-agent: проброс agent.env с placeholder-guard ──"
 # Регрессия сессии 2026-07-19: agent.env существовал, но start-agent.sh не
 # пробрасывал его в tmux-сессию → хуки не видели MCP_HOST/AGENT_BEARER даже при

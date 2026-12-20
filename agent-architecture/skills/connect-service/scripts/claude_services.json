@@ -1,0 +1,162 @@
+[
+  {
+    "name": "Notion",
+    "address": "https://mcp.notion.com/mcp",
+    "aliases": [
+      "нотион",
+      "ноушен"
+    ]
+  },
+  {
+    "name": "Gmail",
+    "address": "https://gmailmcp.googleapis.com/mcp/v1",
+    "aliases": [
+      "google mail",
+      "гугл почта",
+      "почта gmail",
+      "гмейл",
+      "джимейл",
+      "почта google"
+    ]
+  },
+  {
+    "name": "Google Calendar",
+    "address": "https://calendarmcp.googleapis.com/mcp/v1",
+    "aliases": [
+      "gcal",
+      "календарь google",
+      "google календарь",
+      "гугл календарь",
+      "календарь гугл"
+    ]
+  },
+  {
+    "name": "Google Drive",
+    "address": "https://drivemcp.googleapis.com/mcp/v1",
+    "aliases": [
+      "gdrive",
+      "гугл диск",
+      "google диск",
+      "диск google",
+      "диск гугл"
+    ]
+  },
+  {
+    "name": "Microsoft 365",
+    "address": "https://microsoft365.mcp.claude.com/mcp",
+    "aliases": [
+      "office 365",
+      "m365",
+      "майкрософт 365",
+      "офис 365",
+      "outlook",
+      "teams"
+    ]
+  },
+  {
+    "name": "Slack",
+    "address": "https://mcp.slack.com/mcp",
+    "aliases": [
+      "слак"
+    ]
+  },
+  {
+    "name": "Linear",
+    "address": "https://mcp.linear.app/mcp",
+    "aliases": [
+      "линеар"
+    ]
+  },
+  {
+    "name": "Asana",
+    "address": "https://mcp.asana.com/v2/mcp",
+    "aliases": [
+      "асана"
+    ]
+  },
+  {
+    "name": "Canva",
+    "address": "https://mcp.canva.com/mcp",
+    "aliases": [
+      "канва"
+    ]
+  },
+  {
+    "name": "Figma",
+    "address": "https://mcp.figma.com/mcp",
+    "aliases": [
+      "фигма"
+    ]
+  },
+  {
+    "name": "HubSpot",
+    "address": "https://mcp.hubspot.com/anthropic",
+    "aliases": [
+      "хабспот"
+    ]
+  },
+  {
+    "name": "Stripe",
+    "address": "https://mcp.stripe.com",
+    "aliases": [
+      "страйп"
+    ]
+  },
+  {
+    "name": "Airtable",
+    "address": "https://mcp.airtable.com/mcp",
+    "aliases": [
+      "эйртейбл"
+    ]
+  },
+  {
+    "name": "ClickUp",
+    "address": "https://mcp.clickup.com/mcp",
+    "aliases": [
+      "кликап"
+    ]
+  },
+  {
+    "name": "monday.com",
+    "address": "https://mcp.monday.com/mcp",
+    "aliases": [
+      "monday",
+      "манди"
+    ]
+  },
+  {
+    "name": "Todoist",
+    "address": "https://ai.todoist.net/mcp",
+    "aliases": [
+      "тудуист"
+    ]
+  },
+  {
+    "name": "Miro",
+    "address": "https://mcp.miro.com/",
+    "aliases": [
+      "миро"
+    ]
+  },
+  {
+    "name": "Box",
+    "address": "https://mcp.box.com",
+    "aliases": [
+      "бокс"
+    ]
+  },
+  {
+    "name": "Zapier",
+    "address": "https://mcp.zapier.com/api/v1/connect",
+    "aliases": [
+      "запиер"
+    ]
+  },
+  {
+    "name": "Intercom",
+    "address": "https://mcp.intercom.com/mcp",
+    "aliases": [
+      "интерком"
+    ]
+  }
+]

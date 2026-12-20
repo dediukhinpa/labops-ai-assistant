@@ -33,8 +33,10 @@ import {
   type AskUserQuestionRequest,
   type ClaudeHookPayload,
   type WebhookPayload,
+  ElicitationRouteRequestSchema,
 } from '../schemas.js'
 import { sendChannelNotification, normalizeMeta } from '../channel/notify.js'
+import type { ElicitationRelay } from '../channel/elicitation.js'
 import { toActivityEvent, toTodoWriteEvent } from '../hooks/claude-events.js'
 import type {
   AskUserQuestionRelay,
@@ -53,6 +55,8 @@ const BODY_LIMIT_BYTES = 256 * 1024
 // 4 questions × 4 options × ~1 KB preview ≈ 16 KB worst case, leaving
 // headroom for header/description text + question prose.
 const ASK_BODY_LIMIT_BYTES = 64 * 1024
+/** Как часто проверять, жив ли процесс хука Elicitation (client_pid), мс. */
+const ELICITATION_LIVENESS_MS = 1000
 // Read-receipt bodies are tiny ({chat_id, message_id, emoji}); 4 KB is
 // generous and keeps the route cheap to abuse-proof.
 const REACT_BODY_LIMIT_BYTES = 4 * 1024
@@ -179,6 +183,8 @@ export interface WebhookDeps {
   // Маршрут /hooks/reply: отправка тем же кодом, что у инструмента reply. Бросает ошибку,
   // если сообщение не ушло. Не передан - маршрут отвечает 503, хук повторит позже.
   sendReply?: (chatId: string, text: string) => Promise<void>
+  // Релей запросов MCP elicitation (маршрут /hooks/elicitation). Нет - маршрут отвечает 503.
+  elicitation?: ElicitationRelay
   // Харнес Codex: инструменты канала по MCP over HTTP (маршрут /mcp), см.
   // harness/codex/mcp-http.ts. Доступ проверяет сам обработчик (loopback + свой токен).
   mcpHttp?: (req: IncomingMessage, res: ServerResponse) => Promise<void>
@@ -444,6 +450,11 @@ async function handleRequest(
   // bearer + chat allowlist, then sets 👀 via deps.reactToMessage.
   if (method === 'POST' && path === '/hooks/react') {
     await handleReact(req, res, deps, webhookToken)
+    return
+  }
+
+  if (method === 'POST' && path === '/hooks/elicitation') {
+    await handleElicitation(req, res, deps, webhookToken)
     return
   }
 
@@ -849,6 +860,84 @@ async function handleReplyFallback(
     message_id: messageId,
   })
   reply(res, 200, { status: 'delivered' })
+}
+
+/**
+ * POST /hooks/elicitation: хук Elicitation Claude Code просит человека подтвердить действие,
+ * открыть ссылку или заполнить форму. Ответ приходит, когда человек ответил (или вышел предел
+ * релея). Если хук убит, запрос отменяется (decline), человек больше не ждётся. Надёжно это
+ * видно только по pid хука (client_pid, раз в секунду); событие close в Bun для сокета
+ * запроса часто не приходит, оно лишь дополнительная страховка.
+ */
+async function handleElicitation(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: WebhookDeps,
+  webhookToken: string | undefined,
+): Promise<void> {
+  const { config, log, elicitation } = deps
+
+  if (!authGate(req, res, webhookToken)) return
+  if (!elicitation) {
+    reply(res, 503, { status: 'elicitation_unavailable' })
+    return
+  }
+  const parsed = await readJsonBody(
+    req,
+    res,
+    log,
+    ASK_BODY_LIMIT_BYTES,
+    ElicitationRouteRequestSchema,
+    'elicitation',
+  )
+  if (!parsed.ok) return
+  const body = parsed.value
+  if (!chatIdAllowed(config, body.chat_id)) {
+    log.warn('elicitation chatId not in allowlist', { chat_id: body.chat_id })
+    reply(res, 403, { error: 'chatId not in allowlist' })
+    return
+  }
+  const controller = new AbortController()
+  const onClose = (): void => {
+    if (!res.writableFinished) controller.abort()
+  }
+  res.on('close', onClose)
+  req.socket.on('close', onClose)
+  // Проверка живости хука: ESRCH — процесса нет, EPERM — жив (чужой пользователь).
+  const clientPid = body.client_pid
+  const liveness = clientPid === undefined
+    ? undefined
+    : setInterval(() => {
+        try {
+          process.kill(clientPid, 0)
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ESRCH') controller.abort()
+        }
+      }, ELICITATION_LIVENESS_MS)
+  liveness?.unref?.()
+  try {
+    const result = await elicitation.request(
+      {
+        server: body.server ?? '',
+        mode: body.mode,
+        message: body.message ?? '',
+        ...(body.url !== undefined ? { url: body.url } : {}),
+        ...(body.requested_schema !== undefined ? { schema: body.requested_schema } : {}),
+        ...(body.details !== undefined ? { details: body.details } : {}),
+        ...(body.elicitation_id !== undefined ? { elicitationId: body.elicitation_id } : {}),
+      },
+      body.chat_id,
+      controller.signal,
+    )
+    if (!res.writableEnded) reply(res, 200, { action: result.action, content: result.content })
+    req.socket.off('close', onClose)
+  } catch (err) {
+    log.warn('elicitation relay failed', { error: err instanceof Error ? err.message : String(err) })
+    if (!res.writableEnded) reply(res, 200, { action: 'decline', content: null })
+  } finally {
+    // Таймер снимается всегда, иначе он переживёт запрос.
+    if (liveness !== undefined) clearInterval(liveness)
+  }
 }
 
 // fix/eyes-on-read (2026-05-28): POST /hooks/react — set the 👀 read

@@ -127,7 +127,7 @@ export function createSafeTelegramApi(
   }
 
   return {
-    async sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<{ message_id: number }> {
+    async sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<{ message_id: number; date?: number }> {
       const { text: safeText, parseMode } = sanitize(text, opts.parse_mode)
       // Rebuild opts without mutating caller's object.
       const safeOpts: SendMessageOpts = { ...opts }

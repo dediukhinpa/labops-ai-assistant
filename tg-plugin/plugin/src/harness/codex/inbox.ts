@@ -44,12 +44,20 @@ export interface InboxItem {
   attempts?: number
   /** Служебный вход: его ход ничего не пишет в чат. */
   silent?: boolean
+  /** Чат ответа (подключение сервиса); принимается, только если чат разрешён. */
+  chat_id?: string
+  /** Перед ходом перезапустить app-server (новые инструменты), нить та же. */
+  refresh_tools?: boolean
+  /** Время события, мс эпохи: app-server, запущенный позже, перезапуска не требует. */
+  ts?: number
 }
 
 export interface InboxOptions {
   workspace: string
   /** Чат, куда уйдёт ответ на задачу (личка оператора). */
   chatId: string
+  /** Разрешён ли чат из файла задачи; не задано — чат из файла не принимается. */
+  isChatAllowed?: (chatId: string) => boolean
   deliver: (event: ChannelEvent, handle: DeliveryHandle) => Promise<boolean>
   log: Logger
   pollMs?: number
@@ -70,6 +78,9 @@ function parseItem(raw: string): InboxItem | undefined {
     if (typeof rec.source === 'string') item.source = rec.source
     if (typeof rec.attempts === 'number' && Number.isFinite(rec.attempts)) item.attempts = rec.attempts
     if (rec.silent === true) item.silent = true
+    if (typeof rec.chat_id === 'string' && rec.chat_id.trim() !== '') item.chat_id = rec.chat_id.trim()
+    if (rec.refresh_tools === true) item.refresh_tools = true
+    if (typeof rec.ts === 'number' && Number.isFinite(rec.ts) && rec.ts > 0) item.ts = rec.ts
     return item
   } catch {
     return undefined
@@ -149,9 +160,17 @@ export async function drainInbox(opts: InboxOptions): Promise<number> {
           content: item.text,
           meta: {
             source: item.source ?? 'agent_router',
-            chat_id: opts.chatId,
+            chat_id: item.chat_id !== undefined && opts.isChatAllowed?.(item.chat_id) === true
+              ? item.chat_id
+              : opts.chatId,
             ts: new Date().toISOString(),
             ...(item.silent === true ? { silent: 'true' } : {}),
+            ...(item.refresh_tools === true
+              ? {
+                  refresh_tools: 'true',
+                  ...(item.ts !== undefined ? { refresh_ts: String(item.ts) } : {}),
+                }
+              : {}),
           },
         },
         handle,

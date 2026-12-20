@@ -182,6 +182,7 @@ function makeDeps(
     server?: ServerSpy['server']
     watcher?: InboundWatcher
     askUserQuestionUi?: HandlerDeps['askUserQuestionUi']
+    elicitation?: HandlerDeps['elicitation']
   } = {},
 ): { deps: HandlerDeps; statePaths: StatePaths } {
   const config = overrides.config ?? makeConfig()
@@ -202,6 +203,7 @@ function makeDeps(
     ...(overrides.permissionHooks ? { permissionHooks: overrides.permissionHooks } : {}),
     ...(overrides.watcher ? { watcher: overrides.watcher } : {}),
     ...(overrides.askUserQuestionUi ? { askUserQuestionUi: overrides.askUserQuestionUi } : {}),
+    ...(overrides.elicitation ? { elicitation: overrides.elicitation } : {}),
   }
   return { deps, statePaths }
 }
@@ -271,6 +273,28 @@ function makeMediaCtx(opts: {
 }
 
 describe('handleInboundText — permission text DM-only guard (Fix 2)', () => {
+  test('"yes <id>" разрешает запрос раньше релея elicitation (тот не получает текст)', async () => {
+    const spy = makePermissionSpy(new Set(['abcde']))
+    const seen: string[] = []
+    const { deps, statePaths } = makeDeps({
+      permissionHooks: spy.hooks,
+      elicitation: {
+        request: async () => ({ action: 'decline', content: null }),
+        tryHandleText: async input => {
+          seen.push(input.text)
+          return true
+        },
+      },
+    })
+    const ctx = makeCtx({ text: 'yes abcde', chatId: 100000001, chatType: 'private', fromId: 100000001 })
+
+    await handleInboundText(ctx, deps)
+
+    expect(spy.emitted).toEqual([{ behavior: 'allow', requestId: 'abcde' }])
+    expect(seen).toEqual([])
+    rmSync(statePaths.root, { recursive: true, force: true })
+  })
+
   test('approver "yes <id>" in private DM emits verdict', async () => {
     const pending = new Set(['abcde'])
     const spy = makePermissionSpy(pending)
