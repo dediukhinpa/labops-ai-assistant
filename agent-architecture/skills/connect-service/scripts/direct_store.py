@@ -283,6 +283,42 @@ class Store:
             _fsync_dir(self._dir(conn.shared))
         return True
 
+    def remove(self, key: str, before_delete: Callable[[Connection], bool] | None = None
+               ) -> tuple[Connection, bool] | None:
+        """Отзыв и удаление подключения под ОДНОЙ блокировкой с обновлением ключа.
+
+        Идущее обновление заканчивается до нас, поэтому отзыв видит самый свежий ключ, а
+        следующее обновление не воскресит удалённый файл.
+
+        Args:
+            key: имя подключения (свое, иначе общее).
+            before_delete: ``(Connection) -> bool`` - отзыв у сервиса; сбой не мешает удалению.
+
+        Returns:
+            ``(подключение, отозвано)`` или None, если подключения нет.
+        """
+        conn = self.get(key)
+        if conn is None:
+            return None
+        with self._lock(key, conn.shared):
+            fresh = self._load(key, conn.shared)
+            if fresh is None:
+                return None
+            revoked = False
+            if before_delete is not None:
+                try:
+                    revoked = bool(before_delete(fresh))
+                except Exception as error:  # noqa: BLE001 - файл удаляем в любом случае
+                    LOG.warning("отзыв ключа не удался: %s", type(error).__name__)
+            for path in (self._path(key, fresh.shared),
+                         self._dir(fresh.shared) / TOOLS_DIR / f"{key}.json"):
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+            _fsync_dir(self._dir(fresh.shared))
+        return fresh, revoked
+
     def share(self, key: str) -> None:
         """Переносит свое подключение в общую папку (только по явной просьбе человека)."""
         with self._lock(key, False):

@@ -259,6 +259,19 @@ fi
 unit "connect_service.py: поиск, ссылка, сторож, доставка итога, безопасность — юнит-тест зелёный" \
      "connect_service.py: юнит-тест провален (skills/connect-service/connect_service.test.py)" \
      python3 skills/connect-service/connect_service.test.py
+# Прямой путь подключения : сеть, вход OAuth, хранилище, мост, логика пути, ACME, страница.
+for direct_test in direct_http direct_store direct_oauth direct_bridge direct_connect \
+                   direct_acme direct_page; do
+  unit "${direct_test}: юнит-тест зелёный" \
+       "${direct_test}: юнит-тест провален (skills/connect-service/${direct_test}.test.py)" \
+       python3 "skills/connect-service/${direct_test}.test.py"
+done
+unit "session-exec.sh: мост подключений в сессии claude — тест зелёный" \
+     "session-exec.sh: тест провален (orchestration/session-exec.test.sh)" \
+     bash orchestration/session-exec.test.sh
+unit "connect-port: помощник порта 443 и правило sudo — тест зелёный" \
+     "connect-port: тест провален (orchestration/lib/connect-port.test.sh)" \
+     bash orchestration/lib/connect-port.test.sh
 if [ -f skills/connect-service/SKILL.md ] \
    && grep -q '^## Connecting external services -- mandatory' agent-template/templates/CLAUDE.md.template; then
   ok "connect-service: скилл есть, раздел «Connecting external services» в CLAUDE.md.template"

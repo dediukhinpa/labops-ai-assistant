@@ -431,6 +431,49 @@ It works on both harnesses and never disconnects or reconnects a working connect
 Code the `Elicitation` hook (`agent-template/hooks/elicitation-hook.sh`) forwards a service's
 confirmation request to the person's chat instead of an unseen tmux dialog.
 
+**Direct service connection.** The person first gets the service's own link
+(Notion, Linear, Canva, Stripe, Airtable, ClickUp, monday.com, Todoist, Miro, Zapier): after
+"Allow" the service sends them back to the agent's own server and the connection finishes
+without claude.ai or ChatGPT. The fallback (a ChatGPT link on Codex, claude.ai on Claude) is
+used only while the direct link has NOT been sent, i.e. when preparing it failed; the person
+always gets exactly one link. The `link` answer has `path: direct|account`, and for `account`
+a reason `direct_unavailable` (the agent may name it in plain words): `unsupported` (no direct
+way for this service), `no_bridge` (no bridge in the session), `off` (switched off),
+`no_right` (no helper or right), `requested` (the `--account` flag), `busy` (443 is waiting
+for another connection), `cert`, `service`, `timeout`, `error`. If the direct link was sent and
+the connection did not finish (30 minutes, failure), the agent says so honestly and offers the
+fallback; if the person agrees it runs `link ... --account`. A refusal on the service's page
+gets one short message.
+
+- **What `install.sh` installs.** The helper `/usr/local/sbin/labops-connect-port` (root, 0755:
+  opens only port 443, hands over the socket and exits) and a passwordless sudo rule for exactly
+  that for the agents' user (`/etc/sudoers.d/labops-connect-port-<user>`). If that cannot be
+  granted the install does not fail; a visible warning with the exact command is printed at
+  the end and agents use the old way.
+- **Requirements.** A public IPv4 address and a free port 443. Without either, the old way
+  works.
+- **Certificate.** A small ACME client of our own (Let's Encrypt, no root): the reverse-DNS
+  name first, otherwise the IP. The bot accepts the Let's Encrypt terms on behalf of the server
+  owner.
+- **Duration and port.** The port is open from preparation to the result, at most 30 minutes
+  (plus an emergency limit); it is closed after a valid return, a refusal, a failure and when
+  the process is stopped. There is no root process and no state: after a reboot or a dead waiting
+  process the port is closed.
+- **Where the keys are.** `<workspace>/secrets/connect-direct/` (folder 0700, files 0600).
+  Tools reach the session through the `connect` bridge (`<service>__<tool>`); the key is
+  not in the harness settings, environment or command line. On the person's explicit request
+  `share` moves a connection to `<lab>/shared/secrets/connect-direct/`, and other agents see it.
+- **Limitation.** All agents of the swarm run as one OS user, so "own / shared" is a setting,
+  not file permissions; an agent with a shell can technically read the key file.
+- **Disconnecting.** `connect_service.py disconnect "<name>"` (direct connections only, on the
+  person's explicit request): the key is revoked at the service and deleted, even if the revoke
+  failed. A connection made the old way is switched off in ChatGPT / claude.ai settings.
+- **Switch.** `LABOPS_DIRECT_CONNECT=off` in the agent's environment switches back to the account way.
+- **Verification status.** All ten services are described from their public metadata; **none
+  has been verified live yet**.
+  `connect_service.py direct-status` shows the right and the state of the connections without
+  touching the network.
+
 Besides the bundle, `install.sh` and `sync-skills.sh` install **external skills** (research,
 documents, development, Telegram user-account) from other authors' repositories.
 [`skills/external-skills.manifest`](skills/external-skills.manifest) lists them, each pinned to a

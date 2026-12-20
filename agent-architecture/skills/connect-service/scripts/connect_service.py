@@ -97,6 +97,13 @@ HIDDEN = "[скрыто]"
 RAW_FIELDS = frozenset({"url", "id"})
 
 OUTCOME_CONNECTED, OUTCOME_TIMEOUT, OUTCOME_ERROR = "connected", "timeout", "error"
+# Отказ человека на странице сервиса: итог только прямого пути.
+OUTCOME_DECLINED = "declined"
+# Подсказки итога прямого пути (service.ref["direct"]): как называются инструменты и запасной путь.
+DIRECT_TOOLS_HINT = (
+    " The tools of this service are exposed by the MCP server \"connect\" and are named "
+    "{key}__<tool> (for example connect / {key}__...).")
+DIRECT_FALLBACK_NAMES = {"claude": "claude.ai", "codex": "ChatGPT"}
 
 # Единственные методы app-server, которые клиент вообще согласен отправить (R8).
 ALLOWED_METHODS = frozenset({"initialize", "plugin/search", "plugin/read", "app/installed"})
@@ -771,6 +778,23 @@ def timing_for(harness: str) -> Timing:
 def agent_text(outcome: str, service: Service, refreshed: bool, remaining: int = 0) -> str:
     """Текст итога для агента (человеку агент напишет сам, на его языке)."""
     name = f'"{service.name}"'
+    direct = bool(service.ref.get("direct"))
+    if direct and outcome == OUTCOME_DECLINED:
+        return (
+            f"The person declined access to {name} on the service's page. Send ONE short "
+            "message in their language: it was not connected, as they chose. Do not offer "
+            "another way and do not send another link unless they ask.")
+    if direct and outcome in (OUTCOME_TIMEOUT, OUTCOME_ERROR):
+        way = service.ref.get("fallback") or "the account link"
+        return (
+            f"The direct link for {name} did not work out "
+            + ("(the person did not finish within "
+               f"{WAIT_LIMIT_S // SEC_PER_MIN} minutes)." if outcome == OUTCOME_TIMEOUT
+               else "(it could not be confirmed).")
+            + f" Send ONE short honest message in their language: it was not connected, and "
+            f"offer another way, through {way}. If they agree, run the connect-service link "
+            "command for the same service again with --account. Do NOT send a second link "
+            "yourself and do not poll. No technical details.")
     if outcome == OUTCOME_CONNECTED:
         if remaining > 0:
             text = (
@@ -788,6 +812,8 @@ def agent_text(outcome: str, service: Service, refreshed: bool, remaining: int =
                 "you can see in a few words, no excess content. If the call fails, say so "
                 "honestly."
             )
+        if direct:
+            text += DIRECT_TOOLS_HINT.format(key=service.ref.get("key") or service.id)
         if not refreshed:
             text += (" The tool list of this session was NOT refreshed: if the tools are "
                      "missing, say honestly that they will appear after a new session starts.")
@@ -1205,13 +1231,45 @@ def resolution_json(res: Resolution) -> dict[str, Any]:
     return out
 
 
+def load_direct_connect() -> Any:
+    """Модуль прямого пути или None, если он не загрузился (тогда всё как в пакете 1)."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    # Запуск как скрипта: direct_connect делает ``import connect_service`` и должен получить
+    # ЭТОТ модуль, а не вторую копию.
+    sys.modules.setdefault("connect_service", sys.modules[__name__])
+    try:
+        import direct_connect
+    except Exception as error:  # noqa: BLE001 - прямой путь необязателен
+        LOG.warning("прямой путь недоступен: %s", type(error).__name__)
+        return None
+    return direct_connect
+
+
 def cmd_find(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
-    """find: поиск по имени."""
-    return resolution_json(backend.resolve(args.name, args.url))
+    """find: поиск по имени (активное прямое подключение выигрывает)."""
+    direct = load_direct_connect()
+    if direct is not None:
+        return direct.overlay(args, backend, legacy_find)
+    return legacy_find(args, backend)
 
 
 def cmd_status(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
-    """status: подключено или нет (codex: подключены ВСЕ приложения плагина)."""
+    """status: подключено или нет (прямое подключение учитывается первым)."""
+    direct = load_direct_connect()
+    if direct is not None:
+        return direct.overlay(args, backend, legacy_status)
+    return legacy_status(args, backend)
+
+
+def legacy_find(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
+    """find прежним путём."""
+    return resolution_json(backend.resolve(args.name, args.url))
+
+
+def legacy_status(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
+    """status прежним путём (codex: подключены ВСЕ приложения плагина)."""
     res = backend.resolve(args.name, args.url)
     out = resolution_json(res)
     if res.status == "found" and res.service is not None:
@@ -1228,10 +1286,36 @@ def wait_for_finish(lock: Path) -> None:
 
 
 def cmd_link(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
-    """link: ссылка подключения и (если не --no-watch) отдельный сторож."""
+    """link: сначала прямая ссылка (если возможна), иначе прежний путь."""
+    direct = load_direct_connect()
+    if direct is None:
+        return direct_free_link(legacy_link(args, backend), "error")
+    return direct.link(args, backend, legacy_link)
+
+
+def direct_free_link(out: dict[str, Any], reason: str) -> dict[str, Any]:
+    """Ответ прежнего пути с полями path и direct_unavailable (запасной вариант без модуля)."""
+    if "watching" in out:
+        out["path"] = "account"
+        if out.get("status") != "connected":
+            out["direct_unavailable"] = reason
+    return out
+
+
+def legacy_link(args: argparse.Namespace, backend: Backend, res: Resolution | None = None,
+                before_start: Callable[[], None] | None = None) -> dict[str, Any]:
+    """link прежним путём: ссылка подключения и (если не --no-watch) отдельный сторож.
+
+    Args:
+        args: разобранные аргументы.
+        backend: бэкенд харнеса.
+        res: уже готовый результат поиска (чтобы не спрашивать дважды).
+        before_start: вызывается прямо перед получением ссылки (``--account``: остановить
+            прямой сторож этого сервиса).
+    """
     own = os.environ.get("AGENT_ID", "")
     workspace = workspace_dir()
-    res = backend.resolve(args.name, args.url)
+    res = res if res is not None else backend.resolve(args.name, args.url)
     if res.status == "connected" and res.service is not None:
         others = backend.other_agents(own)
         return {"status": "connected", "url": None, "service": res.service.public(),
@@ -1262,6 +1346,8 @@ def cmd_link(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
         if closed:
             wait_for_finish(paths.lock)
             running = False
+    if before_start is not None:
+        before_start()
     link = backend.start_link(service, args.url)
     if link.status != "pending":
         out = {"status": link.status, "url": None, **base, "watching": False,
@@ -1302,6 +1388,14 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "link":
             cmd.add_argument("--chat-id", required=True)
             cmd.add_argument("--no-watch", action="store_true")
+            cmd.add_argument("--account", action="store_true")
+    for name in ("disconnect", "share"):
+        sub.add_parser(name).add_argument("name")
+    sub.add_parser("direct-status")
+    direct = sub.add_parser("watch-direct")
+    direct.add_argument("--key", required=True)
+    direct.add_argument("--chat-id", required=True)
+    direct.add_argument("--ready-fd", type=int, required=True)
     watch = sub.add_parser("watch")
     watch.add_argument("--backend", required=True, choices=("claude", "codex"))
     watch.add_argument("--service", required=True)
@@ -1337,13 +1431,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "watch":
             return cmd_watch(args)
+        if args.command in ("watch-direct", "direct-status", "disconnect", "share"):
+            module = load_direct_connect()
+            if module is None:
+                raise BackendError("прямой путь недоступен")
+            if args.command == "watch-direct":
+                return module.run_child_process(args)
+            emit(module.run_command(args))
+            return 0
         backend = make_backend(harness_name())
         handler = {"find": cmd_find, "link": cmd_link, "status": cmd_status}[args.command]
         emit(handler(args, backend))
         return 0
     except Exception as error:  # noqa: BLE001 - любой сбой - JSON-ошибка, не трассировка
         text = str(error) if isinstance(error, BackendError) else type(error).__name__
-        if args.command == "watch":
+        if args.command in ("watch", "watch-direct"):
             LOG.error("сбой сторожа: %s", scrub(text))
         else:
             emit({"status": "error", "error": scrub(text)})
