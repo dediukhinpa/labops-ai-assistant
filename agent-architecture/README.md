@@ -445,22 +445,6 @@ did not work out. A service without an entry gets a similar service that connect
 the owner": `ways "<name>" --note-owner` writes the service name (no message text, no chat id) to
 `<workspace>/state/connect-service/wanted.jsonl`, once per day per name.
 
-**Services only through the person's own app (Instagram, Threads).** These services have no
-direct link and no claude.ai / ChatGPT way: sign-in works only through a developer app. The person
-registers the app themselves in their own developer account (LabOps has no apps of its own).
-`link` answers `app_setup`: limits and checked steps from
-`skills/connect-service/scripts/apps.json` with this server's exact redirect address; the agent
-gives them one at a time. After "done", `link ... --app-ready` gives a link to the agent's own
-page (port 443 from the direct path, one-time path, up to 30 minutes): the person enters the app id
-and secret there, not in chat, and goes straight to the service's "Allow" page. The secret is kept
-in `<workspace>/secrets/connect-apps/<service>.json` (0600), for this agent only; it never goes to
-chat, logs, the command line or shared memory. A Meta key lives 60 days and is renewed on its own
-(7 days before the end). The first version is read-only: profile and recent posts
-(`instagram__…`, `threads__…` in the `connect` bridge). Meta App Review is not needed for the
-person's own account. Disconnecting: `disconnect` removes the key (Meta has no revoke call; access
-is removed in Instagram / Threads settings), `disconnect --app` also removes the app. **Not tested
-live with Meta** (needs the person's developer account); tested against a training service.
-
 **Direct service connection.** The person first gets the service's own link
 (Notion, Linear, Canva, Stripe, Airtable, ClickUp, monday.com, Todoist, Miro, Zapier): after
 "Allow" the service sends them back to the agent's own server and the connection finishes

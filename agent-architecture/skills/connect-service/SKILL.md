@@ -25,8 +25,6 @@ The `link` command may take up to two minutes (it prepares the connection): give
    - `found` -> `link "<name>" --chat-id <chat_id from the message>`.
    - `similar` -> do NOT present it as the requested service. Name the options in words with
      the developer and ask which one is meant. No menus, no buttons.
-   - `app_setup` -> the service works only through the person's OWN app: see "Services through
-     the person's own app" below.
    - `other_way` -> this service connects another way on this agent: follow "Never say it
      cannot be connected" below.
    - `not_found` -> the answer has `ways`: follow "Never say it cannot be connected" below. Do not
@@ -102,35 +100,6 @@ choose between two.
 - If the person declines on the service's page (result `declined`): one short message that it
   was not connected, as they chose. Do not push the other way.
 
-## Services through the person's own app
-
-Some services (Instagram, Threads) can be connected only through an app that the person
-registers themselves in their own developer account at the service. LabOps has no app there;
-neither do you. You only guide the person with the texts from the script.
-
-1. `link "<name>" --chat-id <chat_id>` answers `app_setup` with `limits`, `steps`, `if_stuck`,
-   `done` and `redirect_uri`. First say `limits` (what will work, that the app is theirs and
-   free), ask if this suits them. Then give the `steps` ONE per message, word for word in meaning;
-   the address of this server is already inside the step that needs it - copy it exactly,
-   character for character, on its own line. Never invent other menus or buttons.
-2. When the person says they did the steps, run `link "<name>" --chat-id <chat_id> --app-ready`.
-   It answers `pending` with `path: "app"` and a link to THIS agent's own page: send it as usual
-   (one plain-text message). On that page the person enters the app id and the app secret and is
-   taken straight to the service's "Allow" page. Then end the turn; the result comes by itself.
-3. NEVER ask for the app id, the app secret, codes or keys in chat. If the person pastes a secret
-   in chat anyway, do not repeat it, do not use it, and tell them to enter it only on the page
-   (and that it is safer to create a new secret in their developer account).
-4. If the result says the service did not accept the app (wrong secret): the saved app is
-   forgotten; run `link` again (it answers `app_setup`) and ask the person to check the app id
-   and secret and enter them on the new page. The redirect address stays the same.
-5. A second connection later (expired sign-in) uses the saved app: `link` gives the "Allow" link
-   directly, no setup again.
-6. `direct_unavailable: "host_changed"` means this server's name changed: run `link` again and
-   give the person the step with the new address.
-7. `disconnect "<name>"` removes the key; `revoked` is false for these services: tell the person
-   where to remove the app's access (the `note`). `disconnect "<name>" --app` also forgets their
-   app id and secret - only if they ask to forget the app.
-
 ## Never say it cannot be connected
 
 There is always another way. Never answer "it cannot be connected", "impossible", "not supported"
@@ -197,7 +166,7 @@ example "Apple Calendar подключу через Google Календарь:",
   no menus.
 - The link is ONE message of plain text: the whole address, character for character, exactly as
   the script printed it (a direct link is long and has many parameters; any change breaks it).
-- Passwords, keys, app ids and app secrets: never ask for them in chat. If the service asks for an app password
+- Passwords and keys: never ask for them in chat. If the service asks for an app password
   (iCloud may), the person types it only on the service's own connection page.
 - `status "<name>"` tells whether it is connected now (use it when the person writes after the
   agent was restarted: a restart ends the waiting).
