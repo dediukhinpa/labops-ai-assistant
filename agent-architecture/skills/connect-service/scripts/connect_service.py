@@ -6,6 +6,7 @@
     find "<имя>" [--url <адрес MCP>]
     link "<имя или id>" --chat-id <чат> [--url <адрес MCP>] [--no-watch]
     status "<имя или id>"
+    ways "<имя>" [--note-owner]   запасные способы (шаги для человека из каталога запасных)
     watch ...            внутренняя команда: отдельный процесс-сторож
 
 Харнес берётся из LABOPS_HARNESS, иначе из shared/swarm.env (как в lib/harness.sh):
@@ -104,6 +105,29 @@ DIRECT_TOOLS_HINT = (
     " The tools of this service are exposed by the MCP server \"connect\" and are named "
     "{key}__<tool> (for example connect / {key}__...).")
 DIRECT_FALLBACK_NAMES = {"claude": "claude.ai", "codex": "ChatGPT"}
+
+# Встроенный общий способ «передать просьбу владельцу»: работает, даже если модуль запасных
+# способов (connect_fallbacks) не загрузился. Вид такой же, как у Way.to_json(None).
+BUILTIN_OWNER_WAY: dict[str, Any] = {
+    "id": "ask_owner",
+    "title": "Передать просьбу владельцу помощника",
+    "via": None,
+    "via_connected": None,
+    "access": "read_write",
+    "delay": "Зависит от владельца помощника: это не мгновенно.",
+    "limits": "Прямо сейчас подключить этот сервис я не могу, но просьба не потеряется.",
+    "steps": ["Ничего делать не нужно: я записываю вашу просьбу для владельца помощника."],
+    "if_stuck": "",
+    "done": "Владелец помощника увидит просьбу и добавит способ подключения, когда он появится.",
+}
+# Статусы ответа, к которым подмешиваются запасные способы.
+WAYS_STATUSES = frozenset({"not_found", "similar", "unavailable"})
+OTHER_WAY_STATUS = "other_way"
+# Фраза итога timeout/error: куда идти, если человек не хочет повторять ту же ссылку.
+WAYS_HINT = (
+    " If the person does not want to try the same link again, run the connect-service command "
+    "`ways \"<name>\"` for this service and offer the first way from its answer, one step at "
+    "a time, never saying it is impossible.")
 
 # Единственные методы app-server, которые клиент вообще согласен отправить (R8).
 ALLOWED_METHODS = frozenset({"initialize", "plugin/search", "plugin/read", "app/installed"})
@@ -783,7 +807,8 @@ def agent_text(outcome: str, service: Service, refreshed: bool, remaining: int =
         return (
             f"The person declined access to {name} on the service's page. Send ONE short "
             "message in their language: it was not connected, as they chose. Do not offer "
-            "another way and do not send another link unless they ask.")
+            "another way and do not send another link unless they ask. If they ask for another "
+            "way themselves, use the connect-service command `ways` for this service.")
     if direct and outcome in (OUTCOME_TIMEOUT, OUTCOME_ERROR):
         way = service.ref.get("fallback") or "the account link"
         return (
@@ -794,7 +819,7 @@ def agent_text(outcome: str, service: Service, refreshed: bool, remaining: int =
             + f" Send ONE short honest message in their language: it was not connected, and "
             f"offer another way, through {way}. If they agree, run the connect-service link "
             "command for the same service again with --account. Do NOT send a second link "
-            "yourself and do not poll. No technical details.")
+            "yourself and do not poll. No technical details." + WAYS_HINT)
     if outcome == OUTCOME_CONNECTED:
         if remaining > 0:
             text = (
@@ -823,11 +848,12 @@ def agent_text(outcome: str, service: Service, refreshed: bool, remaining: int =
             f"The person did not finish connecting {name} within "
             f"{WAIT_LIMIT_S // SEC_PER_MIN} minutes. Send ONE short honest message in their "
             "language: it was not connected, and offer to send the link again. Do not poll "
-            f"or call {name} any further."
+            f"or call {name} any further." + WAYS_HINT
         )
     return (
         f"Connecting {name} could not be confirmed. Send ONE short honest message in their "
         "language: it did not work out and offer to send the link again. No technical details."
+        + WAYS_HINT
     )
 
 
@@ -1247,20 +1273,133 @@ def load_direct_connect() -> Any:
     return direct_connect
 
 
+def load_fallbacks() -> Any:
+    """Модуль запасных способов или None, если он не загрузился (тогда встроенный способ)."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import connect_fallbacks
+    except Exception as error:  # noqa: BLE001 - запасные способы необязательны
+        LOG.warning("модуль запасных способов недоступен: %s", type(error).__name__)
+        return None
+    return connect_fallbacks
+
+
+def make_via_check(backend: Backend) -> Callable[[str], bool | None]:
+    """Проверка посредника тем же бэкендом (учитывает прямые подключения)."""
+    def via_check(via: str) -> bool | None:
+        try:
+            status = cmd_status(argparse.Namespace(name=via, url=None), backend,
+                                with_ways=False).get("status")
+        except Exception:  # noqa: BLE001 - сбой проверки = «неизвестно»
+            return None
+        if status == "connected":
+            return True
+        if status in ("not_connected", "found", "not_found"):
+            return False
+        return None
+    return via_check
+
+
+def builtin_ways() -> dict[str, Any]:
+    """Поля ответа без модуля запасных способов: только встроенный способ."""
+    return {"ways": [dict(BUILTIN_OWNER_WAY)], "connect_first": False, "known": False}
+
+
+def build_ways(query: str, backend: Backend, similar: list[str],
+               entry: Any = None, module: Any = None) -> dict[str, Any]:
+    """Поля ways/connect_first/known для имени (любой сбой модуля даёт встроенный способ)."""
+    try:
+        module = module if module is not None else load_fallbacks()
+        if module is None:
+            return builtin_ways()
+        if entry is None:
+            entry = module.load().match(query)
+        built = module.build(entry, backend.name, make_via_check(backend), similar)
+        if not built.get("ways"):
+            return builtin_ways()
+        return {"ways": built["ways"], "connect_first": built.get("connect_first"),
+                "known": bool(built.get("known"))}
+    except Exception as error:  # noqa: BLE001 - отказа «нельзя» не бывает никогда
+        LOG.warning("запасные способы не собраны: %s", type(error).__name__)
+        return builtin_ways()
+
+
+def attach_ways(out: dict[str, Any], query: str, backend: Backend) -> dict[str, Any]:
+    """Подмешивает запасные способы к ответу find/link/status (F1, F2, F9).
+
+    not_found/similar с записью каталога -> other_way; unavailable с записью остаётся
+    unavailable, но получает способы записи (codex: путь ChatGPT не вышел -> тот же путь через
+    Google); остальные not_found/unavailable получают общие способы. Прочие ответы - как есть.
+    Исключение наружу не выходит.
+    """
+    status = out.get("status")
+    if status not in WAYS_STATUSES:
+        return out
+    try:
+        module = load_fallbacks()
+        entry = None
+        if module is not None:
+            entry = module.load().match(query)
+        if entry is None and status == "similar":
+            return out
+        similar = [str(a.get("name")) for a in out.get("alternatives") or []
+                   if isinstance(a, dict) and a.get("name")][:MAX_ALTERNATIVES]
+        extra = build_ways(query, backend, similar, entry, module)
+        result = {**out, **extra}
+        if entry is not None and status != "unavailable":
+            result["status"] = OTHER_WAY_STATUS
+        return result
+    except Exception as error:  # noqa: BLE001
+        LOG.warning("запасные способы не добавлены: %s", type(error).__name__)
+        if status == "similar":
+            return out
+        return {**out, **builtin_ways()}
+
+
+def cmd_ways(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
+    """ways: запасные способы для имени; --note-owner дописывает просьбу владельцу."""
+    similar: list[str] = []
+    try:
+        res = backend.resolve(args.name, None)
+        if res.status == "similar":
+            similar = [s.name for s in res.alternatives[:MAX_ALTERNATIVES]]
+    except Exception:  # noqa: BLE001 - без списка похожих способы всё равно есть
+        similar = []
+    out: dict[str, Any] = {"status": "ways", "query": args.name,
+                           **build_ways(args.name, backend, similar)}
+    if getattr(args, "note_owner", False):
+        noted = False
+        try:
+            module = load_fallbacks()
+            if module is not None:
+                noted = bool(module.note_owner(workspace_dir(), args.name, backend.name))
+        except Exception as error:  # noqa: BLE001
+            LOG.warning("просьба владельцу не записана: %s", type(error).__name__)
+        out["noted"] = noted
+    return out
+
+
 def cmd_find(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
     """find: поиск по имени (активное прямое подключение выигрывает)."""
     direct = load_direct_connect()
     if direct is not None:
-        return direct.overlay(args, backend, legacy_find)
-    return legacy_find(args, backend)
+        out = direct.overlay(args, backend, legacy_find)
+    else:
+        out = legacy_find(args, backend)
+    return attach_ways(out, args.name, backend)
 
 
-def cmd_status(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
+def cmd_status(args: argparse.Namespace, backend: Backend,
+               with_ways: bool = True) -> dict[str, Any]:
     """status: подключено или нет (прямое подключение учитывается первым)."""
     direct = load_direct_connect()
     if direct is not None:
-        return direct.overlay(args, backend, legacy_status)
-    return legacy_status(args, backend)
+        out = direct.overlay(args, backend, legacy_status)
+    else:
+        out = legacy_status(args, backend)
+    return attach_ways(out, args.name, backend) if with_ways else out
 
 
 def legacy_find(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
@@ -1289,8 +1428,10 @@ def cmd_link(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
     """link: сначала прямая ссылка (если возможна), иначе прежний путь."""
     direct = load_direct_connect()
     if direct is None:
-        return direct_free_link(legacy_link(args, backend), "error")
-    return direct.link(args, backend, legacy_link)
+        out = direct_free_link(legacy_link(args, backend), "error")
+    else:
+        out = direct.link(args, backend, legacy_link)
+    return attach_ways(out, args.name, backend)
 
 
 def direct_free_link(out: dict[str, Any], reason: str) -> dict[str, Any]:
@@ -1389,6 +1530,9 @@ def build_parser() -> argparse.ArgumentParser:
             cmd.add_argument("--chat-id", required=True)
             cmd.add_argument("--no-watch", action="store_true")
             cmd.add_argument("--account", action="store_true")
+    ways = sub.add_parser("ways")
+    ways.add_argument("name")
+    ways.add_argument("--note-owner", action="store_true")
     for name in ("disconnect", "share"):
         cmd = sub.add_parser(name)
         cmd.add_argument("name")
@@ -1443,7 +1587,8 @@ def main(argv: list[str] | None = None) -> int:
             emit(module.run_command(args))
             return 0
         backend = make_backend(harness_name())
-        handler = {"find": cmd_find, "link": cmd_link, "status": cmd_status}[args.command]
+        handler = {"find": cmd_find, "link": cmd_link, "status": cmd_status,
+                   "ways": cmd_ways}[args.command]
         emit(handler(args, backend))
         return 0
     except Exception as error:  # noqa: BLE001 - любой сбой - JSON-ошибка, не трассировка
