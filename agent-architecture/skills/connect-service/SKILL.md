@@ -107,7 +107,7 @@ or the like, on either harness, for any service. Do not open with what does not 
 "напрямую нельзя", "не получится", "не могу подключить", "к сожалению"): start with the way, for
 example "Apple Calendar подключу через Google Календарь:", then what will work and what will not.
 
-- The ways come ONLY from the script: the `ways` field of `find` / `link` / `status`, or the
+- The ways come ONLY from the script (the one exception is the research of `own_app_api` below): the `ways` field of `find` / `link` / `status`, or the
   command `ways "<name>"` (run it when a way did not work out or the person refused it). Never
   invent steps, menus, apps or services that are not in that answer. Retell its texts in the
   person's language, simply, without technical words.
@@ -122,6 +122,21 @@ example "Apple Calendar подключу через Google Календарь:",
      check with ONE safe read-only call through the `via` service.
 - Offer only the first way. Mention the next one only if the first does not suit the person.
 - `similar_service`: name the services in `options` and ask which one fits; then `link` it.
+- `own_app_api` (and whenever the only other way left is `ask_owner`): the service may still be
+  reachable through the person's OWN developer app or their own key at the service (its official
+  API). Look it up yourself, in the service's OFFICIAL documentation only (its own developer site;
+  use web search / fetch if you have them). Then tell the person in plain words, one message:
+  - what would work (read / write, what data), if the documentation says so;
+  - what they would do in the developer account (create an app or a key, where), in short steps,
+    each taken from that documentation, with the official link;
+  - limits the documentation names: app review / business verification, test users only,
+    paid plan, rate limits; and that finishing the connection needs the owner of this assistant.
+  Say honestly what you did not check: "нашёл в документации вот это, сам не проверял". If you
+  found nothing official, say so and go to `ask_owner`. Never invent links, menus or steps, never
+  take steps from forums or other sites, never ask for keys, secrets or passwords in chat, and
+  never start the registration for them. If the person wants to go on, run `ways "<name>"
+  --note-owner --source "<the official documentation link>"` and tell them the request with
+  that link was written down for the owner of this assistant.
 - `ask_owner`: run `ways "<name>" --note-owner` and tell the person their request was written
   down for the owner of this assistant (`noted: false` -> say you will pass it on in words).
 - On Codex a service that is connected through ChatGPT stays as it is; ways are only for when

@@ -441,9 +441,13 @@ delay), the person's steps one at a time and how it ends. A service in the list 
 the iCloud calendar by link: read-only, refreshed with a delay that Google decides, the calendar
 is open to anyone with the link; or keeping new events in the Google calendar on the iPhone); on
 codex Apple Calendar still connects through ChatGPT, and the Google way is offered only if that
-did not work out. A service without an entry gets a similar service that connects, or "pass it to
-the owner": `ways "<name>" --note-owner` writes the service name (no message text, no chat id) to
-`<workspace>/state/connect-service/wanted.jsonl`, once per day per name.
+did not work out. A service without an entry gets a similar service that connects; the "person's own
+developer app" way (the agent itself looks up the service's official documentation for an API
+with the person's own app or key, and tells what would work, the steps in the developer account
+and the checks needed, with official links only and saying what it did not verify; it never asks
+for keys or secrets in chat); or "pass it to the owner": `ways "<name>" --note-owner` writes the service name (no message text, no chat id) to
+`<workspace>/state/connect-service/wanted.jsonl` (with `--source`, also the official
+documentation link found), once per day per name.
 
 **Direct service connection.** The person first gets the service's own link
 (Notion, Linear, Canva, Stripe, Airtable, ClickUp, monday.com, Todoist, Miro, Zapier): after
