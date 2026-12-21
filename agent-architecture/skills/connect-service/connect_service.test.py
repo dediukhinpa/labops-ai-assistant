@@ -295,7 +295,8 @@ class UrlTests(unittest.TestCase):
 
     def test_scrub_keeps_link_with_long_id(self) -> None:
         link = "https://chatgpt.com/apps/x/connector_" + "0a" * 16
-        out = cs.scrub_fields({"url": link, "note": MAIL, "service": {"id": "B" * 40, "name": "C" * 40}})
+        out = cs.scrub_fields({"url": link, "note": MAIL,
+                               "service": {"id": "B" * 40, "name": "C" * 40}})
         self.assertEqual(out["url"], link)
         self.assertEqual(out["service"]["id"], "B" * 40)
         self.assertNotIn("@", out["note"])
@@ -917,8 +918,8 @@ def make_way(way_id: str, via: str | None = None, via_connected: bool | None = N
 class StubEntry:
     """Запись каталога-заглушки."""
 
-    def __init__(self, name: str, ways: list[dict]) -> None:
-        self.name, self.ways = name, ways
+    def __init__(self, name: str, ways: list[dict], try_names: tuple = ()) -> None:
+        self.name, self.ways, self.try_names = name, ways, try_names
 
 
 class StubFallbacks:
@@ -927,7 +928,8 @@ class StubFallbacks:
     def __init__(self) -> None:
         self.entries = {"apple calendar": StubEntry(
             "Apple Calendar", [make_way("google_subscribe", via="Google Calendar"),
-                               make_way("google_on_iphone")])}
+                               make_way("google_on_iphone")],
+            ("iCloud Calendar", "Apple Calendar"))}
         self.noted: list[tuple] = []
         self.via_calls: list[str] = []
 
@@ -935,7 +937,10 @@ class StubFallbacks:
         return self
 
     def match(self, query: str) -> StubEntry | None:
-        return self.entries.get(query.casefold())
+        found = self.entries.get(query.casefold())
+        if found is None and query.casefold() == "icloud calendar":
+            return self.entries["apple calendar"]
+        return found
 
     def build(self, entry: StubEntry | None, harness: str, via_check, similar: list) -> dict:
         if entry is not None and entry.ways:
@@ -1058,6 +1063,7 @@ class FallbacksAttachTests(FallbacksBase):
         out = self.find("Apple Calendar")
         self.assertEqual(out["status"], "other_way")
         self.assertEqual(len(out["alternatives"]), 1)
+        # Альтернатива «Calendar» к записи не относится, поэтому other_way (Б1: см. тесты codex).
 
     def test_codex_found_apple_calendar_untouched(self) -> None:
         self.backend.name = "codex"
@@ -1065,6 +1071,30 @@ class FallbacksAttachTests(FallbacksBase):
         res = cs.Resolution("found", apple)
         self.backend.resolve.return_value = res
         self.assertEqual(self.find("Apple Calendar"), cs.resolution_json(res))
+
+    def test_builtin_owner_way_equals_module_way(self) -> None:
+        """В2: встроенный способ совпадает с тем, что отдаёт модуль, и проходит validate_way."""
+        here = str(Path(__file__).resolve().parent / "scripts")
+        sys.path.insert(0, here)
+        try:
+            import connect_fallbacks as real
+        finally:
+            sys.path.remove(here)
+        self.assertEqual(cs.BUILTIN_OWNER_WAY, real.OWNER_WAY.to_json(None))
+        self.assertIsNotNone(real.validate_way(
+            {k: v for k, v in cs.BUILTIN_OWNER_WAY.items() if k != "via_connected"}))
+
+    def test_busy_unavailable_gets_no_ways(self) -> None:
+        """В4: временная занятость порта - без способов (и по причине, и по тексту)."""
+        busy = {"status": "unavailable", "url": None, "direct_unavailable": "busy"}
+        self.assertEqual(cs.attach_ways(dict(busy), "Notion", self.backend), busy)
+        direct = mock.Mock()
+        direct.BUSY_NOTE = "порт занят"
+        noted = {"status": "unavailable", "url": None, "note": "порт занят"}
+        with mock.patch.object(cs, "load_direct_connect", return_value=direct):
+            self.assertEqual(cs.attach_ways(dict(noted), "Notion", self.backend), noted)
+        other = {"status": "unavailable", "url": None, "direct_unavailable": "error"}
+        self.assertIn("ways", cs.attach_ways(dict(other), "Notion", self.backend))
 
     def test_module_failure_gives_builtin_owner_way(self) -> None:
         self.backend.resolve.return_value = cs.Resolution("not_found")
@@ -1091,7 +1121,7 @@ class FallbacksAttachTests(FallbacksBase):
         self.assertEqual(set(cs.BUILTIN_OWNER_WAY), keys)
         self.assertEqual(cs.BUILTIN_OWNER_WAY["id"], "ask_owner")
 
-    def test_direct_path_unavailable_busy_gets_ways(self) -> None:
+    def test_direct_path_unavailable_busy_gets_no_ways(self) -> None:
         direct = mock.Mock()
         direct.link.return_value = {"status": "unavailable", "url": None,
                                     "direct_unavailable": "busy"}
@@ -1100,7 +1130,7 @@ class FallbacksAttachTests(FallbacksBase):
                                       account=False)
             out = cs.cmd_link(args, self.backend)
         self.assertEqual(out["direct_unavailable"], "busy")
-        self.assertTrue(out["ways"])
+        self.assertNotIn("ways", out)
 
     def test_via_connected_means_no_connect_first(self) -> None:
         self.backend.resolve.side_effect = lambda name, url: (
@@ -1130,6 +1160,67 @@ class FallbacksAttachTests(FallbacksBase):
                              "Whoop", self.backend)
         self.assertEqual(seen, [["Kalendar"]])
         self.assertEqual(out["ways"][0]["options"], ["Kalendar"])
+
+
+class CodexTryNamesTests(FallbacksBase):
+    """Б1: на codex плагин называется «iCloud Calendar», а просят «Apple Calendar»."""
+
+    harness = "codex"
+    ICLOUD = cs.Service("ic", "iCloud Calendar", ref={"app_ids": ["i"]})
+    LINK = "https://chatgpt.com/apps/icloud-calendar/install"
+
+    def resolver(self, status: str = "found", similar: bool = False) -> None:
+        """Бэкенд знает только «iCloud Calendar» (под именем «Apple Calendar» - not_found)."""
+        def resolve(name: str, url: object) -> cs.Resolution:
+            if name == "iCloud Calendar":
+                return cs.Resolution(status, self.ICLOUD)
+            if similar:
+                return cs.Resolution("similar", None, [self.ICLOUD])
+            return cs.Resolution("not_found")
+        self.backend.resolve.side_effect = resolve
+        self.backend.is_connected.return_value = True
+
+    def test_find_and_status_connected_via_try_name(self) -> None:
+        self.resolver("connected")
+        out = self.find("Apple Calendar")
+        self.assertEqual(out["status"], "connected")
+        self.assertEqual(out["matched_as"], "Apple Calendar")
+        self.assertEqual(out["service"]["name"], "iCloud Calendar")
+        self.assertNotIn("ways", out)
+        out = cs.cmd_status(argparse.Namespace(name="Apple Calendar", url=None), self.backend)
+        self.assertEqual(out["status"], "connected")
+        self.assertEqual(out["matched_as"], "Apple Calendar")
+
+    def test_similar_with_same_service_alternative_unchanged(self) -> None:
+        self.resolver(similar=True)
+        res = cs.Resolution("similar", None, [self.ICLOUD])
+        self.assertEqual(self.find("Apple Calendar"), cs.resolution_json(res))
+
+    def test_link_via_try_name_is_pending_with_chatgpt_link(self) -> None:
+        self.resolver("found")
+        self.backend.is_connected.return_value = False
+        self.backend.start_link.return_value = cs.LinkResult("pending", self.LINK)
+        args = argparse.Namespace(name="Apple Calendar", url=None, chat_id="1", no_watch=True,
+                                  account=False)
+        out = cs.cmd_link(args, self.backend)
+        self.assertEqual(out["status"], "pending")
+        self.assertEqual(out["url"], self.LINK)
+        self.assertEqual(out["matched_as"], "Apple Calendar")
+        self.assertNotIn("ways", out)
+
+    def test_nothing_found_gives_other_way(self) -> None:
+        self.backend.resolve.return_value = cs.Resolution("not_found")
+        out = self.find("Apple Calendar")
+        self.assertEqual(out["status"], "other_way")
+        self.assertNotIn("matched_as", out)
+
+    def test_retry_failure_is_ignored(self) -> None:
+        def boom(name: str, url: object) -> cs.Resolution:
+            if name == "iCloud Calendar":
+                raise cs.BackendError("сбой")
+            return cs.Resolution("not_found")
+        self.backend.resolve.side_effect = boom
+        self.assertEqual(self.find("Apple Calendar")["status"], "other_way")
 
 
 class FallbacksWaysCommandTests(FallbacksBase):

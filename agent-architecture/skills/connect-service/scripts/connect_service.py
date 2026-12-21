@@ -4,9 +4,11 @@
 Команды (в stdout всегда один JSON-объект; код 0 для штатных ответов, 1 при сбое):
 
     find "<имя>" [--url <адрес MCP>]
-    link "<имя или id>" --chat-id <чат> [--url <адрес MCP>] [--no-watch]
+    link "<имя или id>" --chat-id <чат> [--url <адрес MCP>]
+         [--no-watch]
     status "<имя или id>"
-    ways "<имя>" [--note-owner [--source <ссылка>]]   запасные способы (шаги для человека из каталога запасных)
+    ways "<имя>" [--note-owner [--source <ссылка>]]
+         запасные способы (шаги для человека из каталога запасных)
     watch ...            внутренняя команда: отдельный процесс-сторож
 
 Харнес берётся из LABOPS_HARNESS, иначе из shared/swarm.env (как в lib/harness.sh):
@@ -115,11 +117,15 @@ BUILTIN_OWNER_WAY: dict[str, Any] = {
     "via_connected": None,
     "access": "read_write",
     "delay": "Зависит от владельца помощника: это не мгновенно.",
-    "limits": "Прямо сейчас подключить этот сервис я не могу, но просьба не потеряется.",
+    "limits": "Это не сразу: способ подключения добавит владелец помощника, просьба не потеряется.",
     "steps": ["Ничего делать не нужно: я записываю вашу просьбу для владельца помощника."],
     "if_stuck": "",
     "done": "Владелец помощника увидит просьбу и добавит способ подключения, когда он появится.",
 }
+# Причина прямого пути «порт занят»: временная, способы не подмешиваем.
+DIRECT_BUSY_REASON = "busy"
+# Итоги повтора под другим именем, которые значат «сервис настоящий».
+RETRY_OK_STATUSES = frozenset({"found", "connected", "pending", "not_connected"})
 # Статусы ответа, к которым подмешиваются запасные способы.
 WAYS_STATUSES = frozenset({"not_found", "similar", "unavailable"})
 OTHER_WAY_STATUS = "other_way"
@@ -1326,24 +1332,87 @@ def build_ways(query: str, backend: Backend, similar: list[str],
         return builtin_ways()
 
 
-def attach_ways(out: dict[str, Any], query: str, backend: Backend) -> dict[str, Any]:
+def is_busy_answer(out: dict[str, Any]) -> bool:
+    """Временная занятость порта прямого пути: способы к такому ответу не нужны."""
+    if out.get("direct_unavailable") == DIRECT_BUSY_REASON:
+        return True
+    note = out.get("note")
+    if not note:
+        return False
+    direct = load_direct_connect()
+    return direct is not None and note == getattr(direct, "BUSY_NOTE", None)
+
+
+def same_service_alternative(catalog: Any, entry: Any, out: dict[str, Any]) -> bool:
+    """Есть ли среди похожих сервис, который относится к той же записи каталога."""
+    own = {normalize(n) for n in getattr(entry, "try_names", ())}
+    for alt in out.get("alternatives") or []:
+        name = str(alt.get("name") or "") if isinstance(alt, dict) else ""
+        if not name:
+            continue
+        if normalize(name) in own:
+            return True
+        found = catalog.match(name)
+        if found is not None and getattr(found, "name", None) == entry.name:
+            return True
+    return False
+
+
+def retry_try_names(out: dict[str, Any], query: str, entry: Any, catalog: Any,
+                    retry: Callable[[str], dict[str, Any]]) -> dict[str, Any] | None:
+    """Повтор команды под другими именами записи; ответ настоящего сервиса или None."""
+    asked = normalize(query)
+    for name in getattr(entry, "try_names", ()):
+        if normalize(name) == asked:
+            continue
+        try:
+            again = retry(name)
+        except Exception as error:  # noqa: BLE001 - сбой повтора не мешает остальным
+            LOG.warning("повтор под другим именем не удался: %s", type(error).__name__)
+            continue
+        if again.get("status") in RETRY_OK_STATUSES:
+            return {**again, "matched_as": query}
+    return None
+
+
+def attach_ways(out: dict[str, Any], query: str, backend: Backend,
+                retry: Callable[[str], dict[str, Any]] | None = None) -> dict[str, Any]:
     """Подмешивает запасные способы к ответу find/link/status (F1, F2, F9).
 
-    not_found/similar с записью каталога -> other_way; unavailable с записью остаётся
-    unavailable, но получает способы записи (codex: путь ChatGPT не вышел -> тот же путь через
-    Google); остальные not_found/unavailable получают общие способы. Прочие ответы - как есть.
+    not_found/similar с записью каталога: сначала повтор под другими именами записи
+    (try_names; на codex плагин может называться иначе), и только если ничего не нашлось,
+    -> other_way. Похожий сервис той же записи -> ответ без изменений (агент спросит, тот ли).
+    unavailable с записью остаётся unavailable, но получает способы записи; временная занятость
+    порта способов не получает. Остальные not_found/unavailable получают общие способы.
     Исключение наружу не выходит.
+
+    Args:
+        out: ответ команды.
+        query: имя из запроса.
+        backend: бэкенд харнеса.
+        retry: повтор той же команды под другим именем (без способов); None - без повтора.
     """
     status = out.get("status")
     if status not in WAYS_STATUSES:
         return out
+    if status == "unavailable" and is_busy_answer(out):
+        return out
     try:
         module = load_fallbacks()
         entry = None
+        catalog = None
         if module is not None:
-            entry = module.load().match(query)
+            catalog = module.load()
+            entry = catalog.match(query)
         if entry is None and status == "similar":
             return out
+        if entry is not None and status in ("not_found", "similar"):
+            if status == "similar" and same_service_alternative(catalog, entry, out):
+                return out
+            if retry is not None:
+                again = retry_try_names(out, query, entry, catalog, retry)
+                if again is not None:
+                    return again
         similar = [str(a.get("name")) for a in out.get("alternatives") or []
                    if isinstance(a, dict) and a.get("name")][:MAX_ALTERNATIVES]
         extra = build_ways(query, backend, similar, entry, module)
@@ -1356,6 +1425,11 @@ def attach_ways(out: dict[str, Any], query: str, backend: Backend) -> dict[str, 
         if status == "similar":
             return out
         return {**out, **builtin_ways()}
+
+
+def renamed(args: argparse.Namespace, name: str) -> argparse.Namespace:
+    """Копия аргументов с другим именем сервиса."""
+    return argparse.Namespace(**{**vars(args), "name": name})
 
 
 def cmd_ways(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
@@ -1382,14 +1456,18 @@ def cmd_ways(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
     return out
 
 
-def cmd_find(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
+def cmd_find(args: argparse.Namespace, backend: Backend,
+             with_ways: bool = True) -> dict[str, Any]:
     """find: поиск по имени (активное прямое подключение выигрывает)."""
     direct = load_direct_connect()
     if direct is not None:
         out = direct.overlay(args, backend, legacy_find)
     else:
         out = legacy_find(args, backend)
-    return attach_ways(out, args.name, backend)
+    if not with_ways:
+        return out
+    return attach_ways(out, args.name, backend,
+                       lambda n: cmd_find(renamed(args, n), backend, with_ways=False))
 
 
 def cmd_status(args: argparse.Namespace, backend: Backend,
@@ -1400,7 +1478,10 @@ def cmd_status(args: argparse.Namespace, backend: Backend,
         out = direct.overlay(args, backend, legacy_status)
     else:
         out = legacy_status(args, backend)
-    return attach_ways(out, args.name, backend) if with_ways else out
+    if not with_ways:
+        return out
+    return attach_ways(out, args.name, backend,
+                       lambda n: cmd_status(renamed(args, n), backend, with_ways=False))
 
 
 def legacy_find(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
@@ -1425,14 +1506,19 @@ def wait_for_finish(lock: Path) -> None:
         time.sleep(LOCK_RETRY_PAUSE_S)
 
 
-def cmd_link(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
+def cmd_link(args: argparse.Namespace, backend: Backend,
+             with_ways: bool = True) -> dict[str, Any]:
     """link: сначала прямая ссылка (если возможна), иначе прежний путь."""
     direct = load_direct_connect()
     if direct is None:
         out = direct_free_link(legacy_link(args, backend), "error")
     else:
         out = direct.link(args, backend, legacy_link)
-    return attach_ways(out, args.name, backend)
+    if not with_ways:
+        return out
+    # В повторе link может запустить сторожа: это обычная ссылка на настоящий сервис.
+    return attach_ways(out, args.name, backend,
+                       lambda n: cmd_link(renamed(args, n), backend, with_ways=False))
 
 
 def direct_free_link(out: dict[str, Any], reason: str) -> dict[str, Any]:
