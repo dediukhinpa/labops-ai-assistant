@@ -954,8 +954,8 @@ class StubFallbacks:
         ways.append(make_way("ask_owner"))
         return {"service": None, "known": False, "ways": ways, "connect_first": False}
 
-    def note_owner(self, workspace, name: str, harness: str) -> bool:
-        self.noted.append((workspace, name, harness))
+    def note_owner(self, workspace, name: str, harness: str, source: str = "") -> bool:
+        self.noted.append((workspace, name, harness) + ((source,) if source else ()))
         return True
 
 
@@ -1156,6 +1156,20 @@ class FallbacksWaysCommandTests(FallbacksBase):
         self.assertEqual(self.stub.noted, [(self.ws, "Whoop", "claude")])
         self.stub.note_owner = mock.Mock(side_effect=OSError("x"))
         self.assertIs(cs.cmd_ways(self.args("Whoop", True), self.backend)["noted"], False)
+
+    def test_ways_note_owner_with_source(self) -> None:
+        """Ссылка на официальную документацию, найденную агентом, уходит в заметку."""
+        self.backend.resolve.return_value = cs.Resolution("not_found")
+        args = argparse.Namespace(name="Whoop", note_owner=True,
+                                  source="https://developer.whoop.com/docs")
+        self.assertIs(cs.cmd_ways(args, self.backend)["noted"], True)
+        self.assertEqual(self.stub.noted,
+                         [(self.ws, "Whoop", "claude", "https://developer.whoop.com/docs")])
+
+    def test_parser_ways_source(self) -> None:
+        args = cs.build_parser().parse_args(["ways", "Whoop", "--note-owner", "--source",
+                                             "https://example.test/api"])
+        self.assertEqual((args.note_owner, args.source), (True, "https://example.test/api"))
 
     def test_ways_known_entry_and_resolve_failure(self) -> None:
         self.backend.resolve.side_effect = cs.BackendError("down")

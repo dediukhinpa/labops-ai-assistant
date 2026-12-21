@@ -44,6 +44,9 @@ _DOMAIN_RE = re.compile(
     r"(?<![\w.-])((?:[\w-]+\.)+(?:com|ru|net|org|io|app))(?![\w-])", re.IGNORECASE
 )
 _HTTP_RE = re.compile(r"https?://([^\s/«»]*)", re.IGNORECASE)
+# Ссылка на официальную документацию, найденную агентом (способ own_app_api): только https.
+MAX_SOURCE = 300
+_SOURCE_RE = re.compile(r"https://[A-Za-z0-9.-]+(?:/[^\s\x00-\x1f\x7f]*)?\Z")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 # Встроенный способ «передать владельцу»: работает, даже если файл данных пропал.
@@ -297,10 +300,25 @@ def _recent_keys(fd: int, since: float) -> set[str]:
     return keys
 
 
+def clean_source(source: str) -> str:
+    """Ссылка на документацию: https, без пробелов и управляющих символов, иначе пусто."""
+    source = (source or "").strip()
+    return source if len(source) <= MAX_SOURCE and _SOURCE_RE.match(source) else ""
+
+
 def note_owner(
-    workspace: Path | None, name: str, harness: str, now: float | None = None
+    workspace: Path | None, name: str, harness: str, now: float | None = None,
+    source: str = "",
 ) -> bool:
-    """Записывает просьбу владельцу в wanted.jsonl; повтор за 24 часа не дописывается."""
+    """Записывает просьбу владельцу в wanted.jsonl; повтор за 24 часа не дописывается.
+
+    Args:
+        workspace: рабочая папка агента (None - записать некуда).
+        name: имя сервиса.
+        harness: харнес.
+        now: время (подмена в тестах).
+        source: ссылка на официальную документацию, найденную агентом (необязательно).
+    """
     if workspace is None:
         return False
     now = time.time() if now is None else now
@@ -320,10 +338,11 @@ def note_owner(
             fcntl.flock(fd, fcntl.LOCK_EX)
             if normalize(clean) in _recent_keys(fd, now - NOTE_DEDUP_S):
                 return True
-            line = json.dumps(
-                {"name": clean, "harness": str(harness)[:MAX_NAME], "time": now},
-                ensure_ascii=False,
-            ) + "\n"
+            record: dict[str, Any] = {"name": clean, "harness": str(harness)[:MAX_NAME],
+                                      "time": now}
+            if clean_source(source):
+                record["source"] = clean_source(source)
+            line = json.dumps(record, ensure_ascii=False) + "\n"
             os.write(fd, line.encode("utf-8"))
             os.fsync(fd)
             return True

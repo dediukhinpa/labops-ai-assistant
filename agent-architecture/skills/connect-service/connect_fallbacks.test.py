@@ -261,7 +261,8 @@ class BuildTests(unittest.TestCase):
 
     def test_generic_similar(self) -> None:
         out = self.build(None, similar=["Notion", "Todoist"])
-        self.assertEqual([w["id"] for w in out["ways"]], ["similar_service", "ask_owner"])
+        self.assertEqual([w["id"] for w in out["ways"]],
+                         ["similar_service", "own_app_api", "ask_owner"])
         self.assertEqual(out["ways"][0]["options"], ["Notion", "Todoist"])
         self.assertNotIn("options", out["ways"][1])
         self.assertIsNone(out["ways"][0]["via_connected"])
@@ -272,16 +273,17 @@ class BuildTests(unittest.TestCase):
 
     def test_no_similar(self) -> None:
         out = self.build(None, similar=[])
-        self.assertEqual([w["id"] for w in out["ways"]], ["ask_owner"])
+        self.assertEqual([w["id"] for w in out["ways"]], ["own_app_api", "ask_owner"])
 
     def test_app_only_goes_generic(self) -> None:
         insta = self.cat.match("Instagram")
         out = self.build(None, similar=["X"], entry=insta)
-        self.assertEqual([w["id"] for w in out["ways"]], ["similar_service", "ask_owner"])
+        self.assertEqual([w["id"] for w in out["ways"]],
+                         ["similar_service", "own_app_api", "ask_owner"])
         self.assertEqual(out["service"], "Instagram")
         self.assertTrue(out["known"])
         out = self.build(None, entry=insta)
-        self.assertEqual([w["id"] for w in out["ways"]], ["ask_owner"])
+        self.assertEqual([w["id"] for w in out["ways"]], ["own_app_api", "ask_owner"])
 
     def test_ask_owner_last(self) -> None:
         for sim in ([], ["A"]):
@@ -317,6 +319,28 @@ class NoteOwnerTests(unittest.TestCase):
         self.assertTrue(cf.note_owner(self.ws, "Notion", "claude", now=T0))
         self.assertEqual(stat.S_IMODE((self.ws / "state").stat().st_mode), 0o755)
         self.assertEqual(stat.S_IMODE(self.file.parent.stat().st_mode), 0o700)
+
+    def test_source_kept_only_if_https(self) -> None:
+        self.assertTrue(cf.note_owner(self.ws, "Whoop", "claude", now=T0,
+                                      source="https://developer.whoop.com/docs/oauth"))
+        self.assertTrue(cf.note_owner(self.ws, "Bitrix", "claude", now=T0,
+                                      source="javascript:alert(1)"))
+        self.assertTrue(cf.note_owner(self.ws, "Yandex", "claude", now=T0,
+                                      source="https://x.test/a b"))
+        recs = self.lines()
+        self.assertEqual(recs[0]["source"], "https://developer.whoop.com/docs/oauth")
+        self.assertNotIn("source", recs[1])
+        self.assertNotIn("source", recs[2])
+
+    def test_generic_order_own_app_before_owner(self) -> None:
+        catalog = cf.load()
+        ids = [w["id"] for w in cf.build(None, "codex", lambda _v: None, ["Notion"],
+                                         catalog)["ways"]]
+        self.assertEqual(ids, ["similar_service", "own_app_api", "ask_owner"])
+        app_only = catalog.match("Instagram")
+        ids = [w["id"] for w in cf.build(app_only, "claude", lambda _v: None, [],
+                                         catalog)["ways"]]
+        self.assertEqual(ids, ["own_app_api", "ask_owner"])
 
     def test_build_uses_given_catalog(self) -> None:
         catalog = cf.Catalog([], [cf.OWNER_WAY])

@@ -6,7 +6,7 @@
     find "<имя>" [--url <адрес MCP>]
     link "<имя или id>" --chat-id <чат> [--url <адрес MCP>] [--no-watch]
     status "<имя или id>"
-    ways "<имя>" [--note-owner]   запасные способы (шаги для человека из каталога запасных)
+    ways "<имя>" [--note-owner [--source <ссылка>]]   запасные способы (шаги для человека из каталога запасных)
     watch ...            внутренняя команда: отдельный процесс-сторож
 
 Харнес берётся из LABOPS_HARNESS, иначе из shared/swarm.env (как в lib/harness.sh):
@@ -1374,7 +1374,8 @@ def cmd_ways(args: argparse.Namespace, backend: Backend) -> dict[str, Any]:
         try:
             module = load_fallbacks()
             if module is not None:
-                noted = bool(module.note_owner(workspace_dir(), args.name, backend.name))
+                noted = bool(module.note_owner(workspace_dir(), args.name, backend.name,
+                                               source=getattr(args, "source", "") or ""))
         except Exception as error:  # noqa: BLE001
             LOG.warning("просьба владельцу не записана: %s", type(error).__name__)
         out["noted"] = noted
@@ -1533,6 +1534,7 @@ def build_parser() -> argparse.ArgumentParser:
     ways = sub.add_parser("ways")
     ways.add_argument("name")
     ways.add_argument("--note-owner", action="store_true")
+    ways.add_argument("--source", default="")
     for name in ("disconnect", "share"):
         cmd = sub.add_parser(name)
         cmd.add_argument("name")
