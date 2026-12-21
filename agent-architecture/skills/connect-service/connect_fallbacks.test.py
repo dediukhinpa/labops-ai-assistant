@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("scripts") / "connect_fallbacks.py"
@@ -137,6 +138,13 @@ class ValidateTests(unittest.TestCase):
         w = cf.validate_way(GOOD)
         self.assertIsNotNone(w)
         self.assertEqual(w.steps, ("Откройте «Добавить по URL».",))
+
+    def test_any_foreign_zone_and_invisible_chars(self) -> None:
+        # Чужой домен в любой зоне и невидимые символы (нулевая ширина, смена направления).
+        self.bad(title="Откройте evil.dev")
+        self.bad(title="Откройте www.evil.co")
+        self.bad(title="Готово\u200b")
+        self.bad(done="Готово\u202e")
 
     def test_not_dict_and_missing_field(self) -> None:
         self.assertIsNone(cf.validate_way(None))
@@ -319,6 +327,24 @@ class NoteOwnerTests(unittest.TestCase):
         self.assertTrue(cf.note_owner(self.ws, "Notion", "claude", now=T0))
         self.assertEqual(stat.S_IMODE((self.ws / "state").stat().st_mode), 0o755)
         self.assertEqual(stat.S_IMODE(self.file.parent.stat().st_mode), 0o700)
+
+    def test_symlinked_folder_not_written(self) -> None:
+        other = Path(self._tmp.name) / "other"
+        other.mkdir()
+        (self.ws / "state").mkdir()
+        (self.ws / "state" / "connect-service").symlink_to(other)
+        self.assertFalse(cf.note_owner(self.ws, "Whoop", "claude", now=T0))
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_size_cap(self) -> None:
+        self.assertTrue(cf.note_owner(self.ws, "A", "claude", now=T0))
+        with mock.patch.object(cf, "MAX_NOTES_BYTES", 1):
+            self.assertFalse(cf.note_owner(self.ws, "B", "claude", now=T0))
+        self.assertEqual([r["name"] for r in self.lines()], ["A"])
+
+    def test_source_query_and_fragment_dropped(self) -> None:
+        self.assertEqual(cf.clean_source("https://x.test/docs?token=abc#k"), "https://x.test/docs")
+        self.assertEqual(cf.clean_source("https://x.test/d\u202eoc"), "")
 
     def test_source_kept_only_if_https(self) -> None:
         self.assertTrue(cf.note_owner(self.ws, "Whoop", "claude", now=T0,

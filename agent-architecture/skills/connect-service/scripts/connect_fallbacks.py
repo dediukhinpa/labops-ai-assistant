@@ -40,14 +40,20 @@ _FORBIDDEN_RE = re.compile(
     r"(?<!\w)(?:" + "|".join(re.escape(w) for w in FORBIDDEN_WORDS) + r")(?!\w)", re.IGNORECASE
 )
 _QUOTED_RE = re.compile(r"«[^»]*»")
+# Любое имя вида «слово.зона» (зона из букв, от двух): чужой домен в любой зоне отвергается.
 _DOMAIN_RE = re.compile(
-    r"(?<![\w.-])((?:[\w-]+\.)+(?:com|ru|net|org|io|app))(?![\w-])", re.IGNORECASE
+    r"(?<![\w.-])((?:[\w-]+\.)+[a-z]{2,})(?![\w-])", re.IGNORECASE
 )
 _HTTP_RE = re.compile(r"https?://([^\s/«»]*)", re.IGNORECASE)
 # Ссылка на официальную документацию, найденную агентом (способ own_app_api): только https.
 MAX_SOURCE = 300
-_SOURCE_RE = re.compile(r"https://[A-Za-z0-9.-]+(?:/[^\s\x00-\x1f\x7f]*)?\Z")
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+# Без строки запроса и фрагмента (там бывают ключи), только видимые ASCII-символы пути.
+_SOURCE_RE = re.compile(r"https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~%/+-]*)?\Z")
+# Предел файла просьб: дальше не дописываем (разных имён может быть много).
+MAX_NOTES_BYTES = 256 * 1024
+# Управляющие и невидимые символы (в том числе нулевой ширины и смены направления текста).
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2028\u2029"
+                         r"\u2060-\u2064\u2066-\u2069\ufeff]")
 
 # Встроенный способ «передать владельцу»: работает, даже если файл данных пропал.
 OWNER_WAY_RAW: dict[str, Any] = {
@@ -101,6 +107,9 @@ class Entry:
     aliases: tuple[str, ...]
     ways: tuple[Way, ...]
     app_only: bool
+    # Имена, под которыми этот же сервис может быть у харнеса (codex: плагин ChatGPT
+    # «iCloud Calendar»): их пробуют ДО запасных способов, чтобы не увести от работающего пути.
+    try_names: tuple[str, ...] = ()
 
 
 @dataclass
@@ -197,9 +206,13 @@ def _entry(raw: object) -> Entry | None:
     app_only = raw.get("app_only") is True
     if not ways and not app_only:
         return None
+    try_names = raw.get("try_names", [])
+    if not isinstance(try_names, list):
+        try_names = []
     return Entry(
         name=raw["name"], aliases=tuple(a for a in aliases if isinstance(a, str)),
         ways=tuple(ways), app_only=app_only,
+        try_names=tuple(t for t in try_names[:MAX_OPTIONS] if _text_ok(t, 1, MAX_NAME)),
     )
 
 
@@ -251,7 +264,7 @@ def build(
                 seen[via] = None
         return seen[via]
 
-    out = []
+    out: list[dict[str, Any]] = []
     for way in ways:
         item = way.to_json(check(way.via) if way.via else None)
         if way.id == SIMILAR_ID:
@@ -301,8 +314,8 @@ def _recent_keys(fd: int, since: float) -> set[str]:
 
 
 def clean_source(source: str) -> str:
-    """Ссылка на документацию: https, без пробелов и управляющих символов, иначе пусто."""
-    source = (source or "").strip()
+    """Ссылка на документацию: https; строка запроса и фрагмент отбрасываются; иначе пусто."""
+    source = (source or "").strip().split("#", 1)[0].split("?", 1)[0]
     return source if len(source) <= MAX_SOURCE and _SOURCE_RE.match(source) else ""
 
 
@@ -330,14 +343,20 @@ def note_owner(
         # Права уже существующих папок не меняем (state/ общая для других частей агента):
         # новые папки создаются сразу 0700, своя папка навыка приводится к 0700.
         folder.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
-        if not folder.is_symlink():
-            os.chmod(folder, DIR_MODE)
+        if folder.is_symlink() or not folder.is_dir():
+            # Папка-ссылка увела бы запись в чужое место (O_NOFOLLOW защищает только файл).
+            LOG.warning("fallbacks: папка просьб - символьная ссылка, не пишу")
+            return False
+        os.chmod(folder, DIR_MODE)
         flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
         fd = os.open(folder / NOTE_REL.name, flags, FILE_MODE)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             if normalize(clean) in _recent_keys(fd, now - NOTE_DEDUP_S):
                 return True
+            if os.fstat(fd).st_size >= MAX_NOTES_BYTES:
+                LOG.warning("fallbacks: файл просьб достиг предела, не пишу")
+                return False
             record: dict[str, Any] = {"name": clean, "harness": str(harness)[:MAX_NAME],
                                       "time": now}
             if clean_source(source):
