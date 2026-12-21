@@ -264,7 +264,7 @@ unit "connect_service.py: поиск, ссылка, сторож, доставк
      python3 skills/connect-service/connect_service.test.py
 # Прямой путь подключения : сеть, вход OAuth, хранилище, мост, логика пути, ACME, страница.
 for direct_test in direct_http direct_store direct_oauth direct_bridge direct_connect \
-                   direct_acme direct_page; do
+                   direct_acme direct_page direct_apps; do
   unit "${direct_test}: юнит-тест зелёный" \
        "${direct_test}: юнит-тест провален (skills/connect-service/${direct_test}.test.py)" \
        python3 "skills/connect-service/${direct_test}.test.py"

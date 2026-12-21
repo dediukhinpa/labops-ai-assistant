@@ -23,6 +23,7 @@ sys.path.insert(0, str(HERE))
 import direct_bridge as br  # noqa: E402
 import direct_store as ds  # noqa: E402
 import direct_testkit as tk  # noqa: E402
+import direct_apps_stub as stub  # noqa: E402
 
 WAIT_S = 10.0
 PROC = """
@@ -399,6 +400,129 @@ class CallTests(Base):
         self.store.delete("testsvc")
         result = client.call("testsvc__echo")
         self.assertTrue("error" in result or result["result"]["isError"])
+
+
+class AppBridgeTests(unittest.TestCase):
+    """Подключения через своё приложение: инструменты из кода, вызовы через direct_apps."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.apps = stub.StubApps()
+        # Сети нет вообще: любое обращение транспорта - ошибка теста.
+        self.store = ds.Store(self.root / "ws", self.root / "lab", apps=self.apps,
+                              transport=mock.Mock(side_effect=AssertionError("сеть")))
+        self.catcher = LogCatcher()
+        logging.getLogger().addHandler(self.catcher)
+        self.addCleanup(logging.getLogger().removeHandler, self.catcher)
+        now = time.time()
+        self.conn = ds.Connection(
+            key="instasvc", issuer="https://www.graph.insta.test/oauth/authorize",
+            resource="https://graph.insta.test", address="https://graph.insta.test",
+            hosts=["graph.insta.test"], token_endpoint="https://graph.insta.test/refresh",
+            client_id="1234567890", client_secret=self.apps.new_secret("sec"),
+            access_token=self.apps.new_secret("tok"), kind="app", flavor="meta_instagram",
+            expires_at=now + 50 * 86400.0, created_at=now)
+        self.store.save(self.conn)
+
+    def client(self) -> Client:
+        pipe = Pipe()
+        self.pipe = pipe
+        client = Client(br.Bridge(self.store, None, pipe, poll_s=0.1, apps=self.apps), pipe)
+        self.addCleanup(client.close)
+        client.start()
+        return client
+
+    def test_tools_come_from_code_without_network_or_cache(self) -> None:
+        client = self.client()
+        names = [t["name"] for t in client.ask("tools/list")["result"]["tools"]]
+        self.assertEqual(names, ["instasvc__profile", "instasvc__recent_media"])
+
+    def test_call_uses_store_key_and_returns_result(self) -> None:
+        client = self.client()
+        client.ask("tools/list")
+        reply = client.call("instasvc__recent_media", limit=3)
+        self.assertEqual(reply["result"]["content"][0]["type"], "text")
+        self.assertEqual(self.apps.calls, [("recent_media", {"limit": 3},
+                                            self.conn.access_token)])
+
+    def test_unauthorized_retries_once_with_new_key(self) -> None:
+        client = self.client()
+        client.ask("tools/list")
+        self.apps.call_script = [stub.Unauthorized("401")]
+        # Сервис отверг ключ: хранилище выдаёт новый (продлевает), вызов повторяется ровно раз.
+        reply = client.call("instasvc__profile")["result"]
+        self.assertEqual(self.apps.refresh_calls, 1)
+        self.assertNotEqual(self.store.get("instasvc").access_token, self.conn.access_token)
+        self.assertFalse(reply.get("isError"))
+        self.assertEqual(len(self.apps.calls), 2)
+        self.assertNotEqual(self.apps.calls[1][2], self.apps.calls[0][2])
+
+    def test_second_unauthorized_is_not_repeated(self) -> None:
+        client = self.client()
+        client.ask("tools/list")
+        self.apps.call_script = [stub.Unauthorized("401"), stub.Unauthorized("401")]
+        reply = client.call("instasvc__profile")["result"]
+        self.assertTrue(reply["isError"])
+        self.assertEqual(len(self.apps.calls), 2)
+
+    def test_rejected_key_that_cannot_be_renewed_gives_expired_text_once(self) -> None:
+        client = self.client()
+        client.ask("tools/list")
+        self.apps.call_script = [stub.Unauthorized("401")]
+        self.apps.refresh_error = stub.rejected()
+        first = client.call("instasvc__profile")["result"]
+        self.assertTrue(first["isError"])
+        self.assertIn("ONCE", first["content"][0]["text"])
+        second = client.call("instasvc__profile")["result"]
+        self.assertIn("already been told", second["content"][0]["text"])
+        self.assertEqual(self.store.get("instasvc").state, "expired")
+
+    def test_network_failure_is_not_repeated(self) -> None:
+        client = self.client()
+        client.ask("tools/list")
+        self.apps.call_script = [stub.net_error()]
+        reply = client.call("instasvc__profile")["result"]
+        self.assertTrue(reply["isError"])
+        self.assertIn("could not be reached", reply["content"][0]["text"])
+        self.assertEqual(len(self.apps.calls), 1)
+
+    def test_app_and_mcp_connections_side_by_side(self) -> None:
+        self.store.save(ds.Connection(
+            key="plain", issuer="https://mcp.test", resource="https://mcp.test/mcp",
+            hosts=["mcp.test"], token_endpoint="https://mcp.test/token", client_id="c",
+            access_token="at-" + "z" * 10))
+        self.store.save_tools("plain", [{"name": "echo", "inputSchema": {"type": "object"}}])
+        client = self.client()
+        names = [t["name"] for t in client.ask("tools/list")["result"]["tools"]]
+        self.assertEqual(sorted(names), ["instasvc__profile", "instasvc__recent_media",
+                                         "plain__echo"])
+
+    def test_missing_apps_module_hides_only_app_tools(self) -> None:
+        self.store.save(ds.Connection(
+            key="plain", issuer="https://mcp.test", resource="https://mcp.test/mcp",
+            hosts=["mcp.test"], token_endpoint="https://mcp.test/token", client_id="c",
+            access_token="at-" + "z" * 10))
+        self.store.save_tools("plain", [{"name": "echo", "inputSchema": {"type": "object"}}])
+        pipe = Pipe()
+        with mock.patch.dict(sys.modules, {"direct_apps": None}):
+            bridge = br.Bridge(self.store, None, pipe, poll_s=0.1)
+            client = Client(bridge, pipe)
+            self.addCleanup(client.close)
+            client.start()
+            names = [t["name"] for t in client.ask("tools/list")["result"]["tools"]]
+        self.assertEqual(names, ["plain__echo"])
+
+    def test_no_secrets_in_output_or_log(self) -> None:
+        client = self.client()
+        outputs = [json.dumps(client.ask("tools/list")),
+                   json.dumps(client.call("instasvc__profile"))]
+        self.apps.call_script = [stub.Unauthorized("401")]
+        outputs.append(json.dumps(client.call("instasvc__profile")))
+        blob = "\n".join(self.pipe.raw + self.catcher.texts + outputs)
+        for secret in self.apps.issued + [self.conn.access_token, self.conn.client_secret]:
+            self.assertNotIn(secret, blob)
 
 
 class SseCallTests(CallTests):

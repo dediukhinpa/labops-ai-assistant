@@ -35,7 +35,9 @@ import direct_bridge  # noqa: E402
 import direct_connect as dc  # noqa: E402
 import direct_http  # noqa: E402
 import direct_testkit as kit  # noqa: E402
-from direct_store import Store  # noqa: E402
+import direct_apps_stub as stub  # noqa: E402
+import direct_oauth  # noqa: E402
+from direct_store import Connection, Store  # noqa: E402
 
 KEY = "testsvc"
 NAME = "Test Service"
@@ -1320,6 +1322,464 @@ class OutputTests(Env):
         self.assertEqual(errors, [])
         self.assertEqual(self.port.open, set())
         self.assertFalse(cs.StatePaths.of(self.ws, dc.SLUG_PREFIX + KEY).state.exists())
+
+
+# --- сервисы «через своё приложение человека» -----------------------------------------------
+APP_KEY = "instasvc"
+APP_NAME = "Insta Test"
+APP_ID = "1234567890"
+APP_SECRET = "AbCdEf0123456789AbCdEf0123456789"   # учебный секрет приложения: нигде не светится
+BAD_SECRET = "ZzZzZz0123456789ZzZzZz0123456789"
+
+
+def make_app_conn(apps: stub.StubApps, **extra: Any) -> Connection:
+    """Долгий ключ приложения (учебный) без обращения к сети."""
+    now = time.time()
+    fields: dict[str, Any] = dict(
+        key=APP_KEY, issuer=apps.app.authorize_url, resource=apps.app.api_base,
+        address=apps.app.api_base, hosts=list(apps.app.hosts),
+        token_endpoint=apps.app.refresh_url, client_id=APP_ID,
+        client_secret=APP_SECRET, access_token=apps.new_secret("tok"), kind="app",
+        flavor="meta_instagram", expires_at=now + 60 * 86400.0, created_at=now)
+    fields.update(extra)
+    return Connection(**fields)
+
+
+class FormPage(FakePage):
+    """Страница возврата с формой: запоминает FormRoute, который ей передали."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.form: Any = None
+        self.form_arg_seen = False
+        self.started = threading.Event()
+
+    def serve_once(self, listener: Any, cert: Any, path: str, handler: Any, deadline: float,
+                   form: Any = None) -> str:
+        """Как direct_page.serve_once с необязательной формой."""
+        self.form = form
+        self.form_arg_seen = form is not None
+        self.started.set()
+        return super().serve_once(listener, cert, path, handler, deadline)
+
+
+class AppEnv(Env):
+    """Окружение с заглушкой direct_apps и хостом agent.test."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.apps = stub.StubApps()
+        self.page = FormPage()
+        self.ctx = self.make_app_ctx()
+        self.app_store = self.apps.AppStore(self.ws)
+
+    def make_app_ctx(self, **kw: Any) -> dc.Ctx:
+        """Окружение: каталог пуст, приложение одно, хост agent.test."""
+        opts: dict[str, Any] = {"apps": self.apps, "app_list": [self.apps.app],
+                                "host_finder": lambda: "agent.test", "catalog": []}
+        opts.update(kw)
+        return self.make_ctx(**opts)
+
+    def app_link(self, **kw: Any) -> dict[str, Any]:
+        """link приложения; сервис в прежнем бэкенде не нужен."""
+        kw.setdefault("name", APP_NAME)
+        kw.setdefault("app_ready", False)
+        return dc.link(make_args(**kw), FakeBackend(self.harness), cs.legacy_link, self.ctx)
+
+    def enter_form(self, form: Any, secret: str = APP_SECRET, app_id: str = APP_ID) -> Any:
+        """Человек заполнил форму: ответ ``submit`` (адрес «Разрешить» или None)."""
+        return form.submit({"client_id": [app_id], "client_secret": [secret]})
+
+    def go_ready(self) -> dict[str, Any]:
+        """Шаги сделаны: link с --app-ready, ждём пока страница откроется."""
+        self.app_link()
+        out = self.app_link(app_ready=True)
+        self.assertTrue(self.page.started.wait(JOIN_S))
+        return out
+
+    def human_allows(self, url: str) -> None:
+        """Человек нажал «Разрешить»: возврат со state из ссылки и кодом."""
+        state = parse_qs(urlsplit(url).query)["state"][0]
+        self.page.requests.put({"code": ["code-" + "x" * 8], "state": [state]})
+
+    def scan(self, outputs: list[str]) -> None:
+        """Учебные секреты не встречаются в выводах, журнале и файлах рабочих папок."""
+        secrets = [*self.apps.issued, APP_SECRET, BAD_SECRET]
+        blobs = [*outputs, "\n".join(self.catcher.texts)]
+        for base in (self.ws, self.lab):
+            for path in base.rglob("*"):
+                if path.is_file() and path.parent.name != "connect-direct":
+                    blobs.append(path.read_text(errors="replace"))
+        for text in blobs:
+            for secret in secrets:
+                self.assertNotIn(secret, text)
+
+
+class AppSetupTests(AppEnv):
+    def test_no_app_gives_setup_without_port(self) -> None:
+        out = self.app_link()
+        self.assertEqual((out["status"], out["path"], out["watching"], out["url"]),
+                         ("app_setup", "app", False, None))
+        self.assertEqual(out["redirect_uri"], "https://agent.test/connect/callback")
+        self.assertIn(out["redirect_uri"], out["steps"][0])
+        self.assertTrue(out["limits"] and out["if_stuck"] and out["done"])
+        self.assertEqual(out["service"]["name"], APP_NAME)
+        self.assertEqual(self.port.made, [])      # порт не открывался
+        self.assertEqual(self.threads, [])        # сторож не запускался
+        rec = self.app_store.get(APP_KEY)
+        self.assertEqual((rec.redirect_uri, rec.ready), (out["redirect_uri"], False))
+
+    def test_remembered_host_is_reused_even_if_finder_changes(self) -> None:
+        first = self.app_link()
+        self.ctx = self.make_app_ctx(host_finder=lambda: "other.test")
+        again = self.app_link()
+        self.assertEqual(again["redirect_uri"], first["redirect_uri"])
+
+    def test_app_ready_without_any_record_is_still_setup(self) -> None:
+        out = self.app_link(app_ready=True)
+        self.assertEqual(out["status"], "app_setup")
+        self.assertEqual(self.port.made, [])
+
+    def test_alias_finds_the_service(self) -> None:
+        out = self.app_link(name="инста тест")
+        self.assertEqual(out["status"], "app_setup")
+
+    def test_unavailable_reasons_give_other_way(self) -> None:
+        cases = {
+            "no_bridge": self.make_app_ctx(env={}),
+            "off": self.make_app_ctx(env={dc.ENV_BRIDGE: "1", dc.ENV_SWITCH: "off"}),
+            "no_right": self.make_app_ctx(helper=self.tmp / "missing"),
+        }
+        for reason, ctx in cases.items():
+            self.ctx = ctx
+            out = self.app_link()
+            self.assertEqual((out["status"], out["url"], out["direct_unavailable"]),
+                             ("other_way", None, reason))
+            self.assertFalse(out["watching"])
+        self.assertEqual(self.port.made, [])
+        self.assertIsNone(self.app_store.get(APP_KEY))
+
+    def test_account_flag_and_no_watch_are_other_way(self) -> None:
+        self.assertEqual(self.app_link(account=True)["direct_unavailable"], "requested")
+        self.assertEqual(self.app_link(no_watch=True)["direct_unavailable"], "unsupported")
+
+    def test_host_lookup_failure_is_other_way(self) -> None:
+        def boom() -> str:
+            raise RuntimeError("нет имени")
+        self.ctx = self.make_app_ctx(host_finder=boom)
+        out = self.app_link()
+        self.assertEqual((out["status"], out["direct_unavailable"]), ("other_way", "error"))
+
+    def test_url_flag_skips_app(self) -> None:
+        plan = dc.make_plan(APP_NAME, "https://x.test/mcp", False, False, self.ctx)
+        self.assertIsNone(plan.app)
+
+
+class AppFlowTests(AppEnv):
+    def test_full_pass_form_then_allow_then_connected(self) -> None:
+        outputs: list[str] = []
+        self.app_link()
+        out = self.go_ready()
+        outputs.append(json.dumps(out))
+        self.assertEqual((out["status"], out["path"], out["watching"]), ("pending", "app", True))
+        parts = urlsplit(out["url"])
+        self.assertEqual((parts.scheme, parts.hostname), ("https", "agent.test"))
+        self.assertTrue(parts.path.startswith("/connect/app/"))
+        self.assertGreaterEqual(len(parts.path.rsplit("/", 1)[1]), 22)   # >= 128 бит
+        self.assertNotIn("direct_unavailable", out)
+        form = self.page.form
+        self.assertEqual(form.path, parts.path)
+        self.assertIn(b"agent.test", form.page(False))
+        # Неверный вид: форма с ошибкой, ничего не сохранено.
+        self.assertIsNone(self.enter_form(form, secret="короткий"))
+        self.assertIsNone(self.enter_form(form, app_id="abc"))
+        self.assertFalse(self.app_store.get(APP_KEY).ready)
+        allow = self.enter_form(form)
+        self.assertTrue(self.app_store.get(APP_KEY).ready)
+        self.assertTrue(dc.url_allowed(allow, self.apps.app.hosts))
+        self.human_allows(allow)
+        self.assert_closed()
+        conn = Store(self.ws, self.lab).get(APP_KEY)
+        self.assertEqual((conn.kind, conn.flavor, conn.state, conn.shared),
+                         ("app", "meta_instagram", "active", False))
+        self.assertEqual([t["name"] for t in Store(self.ws, self.lab).load_tools(APP_KEY)],
+                         ["profile", "recent_media"])
+        self.assertEqual([c[0] for c in self.apps.calls], ["profile"])   # одна проверка
+        mode = (self.ws / "secrets" / "connect-direct" / f"{APP_KEY}.json").stat().st_mode
+        self.assertEqual(mode & 0o777, 0o600)
+        item = self.inbox()[0]
+        self.assertIn("is now connected", item["text"])
+        self.assertIn(f"{APP_KEY}__", item["text"])
+        outputs.append(json.dumps(item))
+        self.scan(outputs)
+
+    def test_second_link_with_saved_app_goes_straight_to_allow(self) -> None:
+        self.app_link()
+        rec = self.app_store.get(APP_KEY)
+        self.app_store.save_creds(APP_KEY, APP_ID, APP_SECRET)
+        out = self.app_link()
+        self.assertTrue(self.page.started.wait(JOIN_S))
+        self.assertEqual((out["status"], out["path"]), ("pending", "app"))
+        self.assertTrue(dc.url_allowed(out["url"], self.apps.app.hosts))
+        query = parse_qs(urlsplit(out["url"]).query)
+        self.assertEqual((query["client_id"], query["redirect_uri"]),
+                         ([APP_ID], [rec.redirect_uri]))
+        self.assertNotIn(APP_SECRET, out["url"])
+        self.assertIsNone(self.page.form)          # форма только в режиме ввода
+        self.assertFalse(self.page.form_arg_seen)
+        self.human_allows(out["url"])
+        self.assert_closed()
+        self.assertEqual(Store(self.ws, self.lab).get(APP_KEY).state, "active")
+
+    def test_connected_app_answers_connected_without_port(self) -> None:
+        Store(self.ws, self.lab).save(make_app_conn(self.apps))
+        out = self.app_link()
+        self.assertEqual((out["status"], out["path"], out["watching"]),
+                         ("connected", "app", False))
+        self.assertEqual(self.port.made, [])
+
+    def test_host_changed_gives_other_way_and_closes_port(self) -> None:
+        self.app_link()
+        def cert(listener: Any, tls_dir: Path, require_hostname: bool = False) -> Any:
+            return SimpleNamespace(host="new.test", cert="c", key="k")
+        deps = self.deps
+        self.deps = lambda: dc.Deps(self.port.open_port, cert, self.page.serve_once,
+                                    self.alarms.append, lambda: self.alarms.append("disarm"),
+                                    self.harness, self.delivery_override)
+        out = self.app_link(app_ready=True)
+        self.deps = deps
+        self.assertEqual((out["status"], out["direct_unavailable"], out["url"]),
+                         ("other_way", "host_changed", None))
+        self.assert_closed()
+
+    def test_busy_port_gives_other_way(self) -> None:
+        self.app_link()
+        self.port.fail = PortBusy()
+        out = self.app_link(app_ready=True)
+        self.assertEqual((out["status"], out["direct_unavailable"]), ("other_way", "busy"))
+
+    def test_foreign_state_is_ignored_and_wait_continues(self) -> None:
+        out = self.go_ready()
+        allow = self.enter_form(self.page.form)
+        self.page.requests.put({"code": ["c"], "state": ["not-ours"]})
+        self.human_allows(allow)
+        self.assert_closed()
+        self.assertEqual(Store(self.ws, self.lab).get(APP_KEY).state, "active")
+        self.assertEqual(out["status"], "pending")
+
+    def test_declined_keeps_app_and_does_not_connect(self) -> None:
+        self.go_ready()
+        allow = self.enter_form(self.page.form)
+        state = parse_qs(urlsplit(allow).query)["state"][0]
+        self.page.requests.put({"error": ["access_denied"], "state": [state]})
+        self.assert_closed()
+        self.assertIsNone(Store(self.ws, self.lab).get(APP_KEY))
+        self.assertTrue(self.app_store.get(APP_KEY).ready)
+        self.assertIn("declined", self.inbox()[0]["text"])
+
+    def test_rejected_exchange_resets_credentials_and_says_check_secret(self) -> None:
+        self.go_ready()
+        allow = self.enter_form(self.page.form, secret=BAD_SECRET)
+        self.apps.exchange_error = stub.rejected()
+        self.human_allows(allow)
+        self.assert_closed()
+        rec = self.app_store.get(APP_KEY)
+        self.assertEqual((rec.ready, rec.redirect_uri),
+                         (False, "https://agent.test/connect/callback"))
+        self.assertIsNone(Store(self.ws, self.lab).get(APP_KEY))
+        text = self.inbox()[0]["text"]
+        self.assertIn("app secret", text)
+        self.assertNotIn("--account", text)
+        self.assertEqual(self.app_link()["status"], "app_setup")   # новая попытка - заново
+        self.scan([text])
+
+    def test_network_failure_on_exchange_keeps_credentials(self) -> None:
+        self.go_ready()
+        allow = self.enter_form(self.page.form)
+        self.apps.exchange_error = stub.net_error()
+        self.human_allows(allow)
+        self.assert_closed()
+        self.assertTrue(self.app_store.get(APP_KEY).ready)
+        self.assertIsNone(Store(self.ws, self.lab).get(APP_KEY))
+
+    def test_profile_check_failure_saves_nothing(self) -> None:
+        self.go_ready()
+        allow = self.enter_form(self.page.form)
+        self.apps.call_script = [{"isError": True, "content": [{"type": "text", "text": "x"}]}]
+        self.human_allows(allow)
+        self.assert_closed()
+        self.assertIsNone(Store(self.ws, self.lab).get(APP_KEY))
+        self.assertIn("did not work out", self.inbox()[0]["text"])
+
+    def test_timeout_keeps_saved_app(self) -> None:
+        self.go_ready()
+        self.enter_form(self.page.form)
+        self.page.timeout.set()
+        self.assert_closed()
+        self.assertTrue(self.app_store.get(APP_KEY).ready)
+        self.assertIn("did not finish", self.inbox()[0]["text"])
+
+    def test_form_only_when_not_ready_and_submit_failure_is_error_form(self) -> None:
+        self.go_ready()
+        with mock.patch.object(self.apps, "authorize_url", side_effect=RuntimeError("x")):
+            self.assertIsNone(self.enter_form(self.page.form))
+        self.page.abort.set()
+        self.join_threads()
+
+    def test_ready_line_for_app_checks_form_host(self) -> None:
+        plan = dc.make_plan(APP_NAME, None, False, False, self.ctx)
+        plan.form_host = "agent.test"
+        good = json.dumps({"ok": True, "url": "https://agent.test/connect/app/" + "t" * 32,
+                           "started": 1.0})
+        self.assertIsNotNone(dc.parse_ready(good, plan))
+        for url in ("https://evil.test/connect/app/abc", "http://agent.test/connect/app/abc",
+                    "https://agent.test/other", "https://agent.test/connect/app/a?x=1"):
+            bad = json.dumps({"ok": True, "url": url, "started": 1.0})
+            self.assertIsNone(dc.parse_ready(bad, plan), url)
+        self.assertEqual(dc.parse_ready(json.dumps({"ok": False, "reason": "host_changed"}),
+                                        plan), {"reason": "host_changed"})
+        plan.form_host = ""
+        allow = json.dumps({"ok": True, "url": "https://agent.test/connect/app/x", "started": 1})
+        self.assertIsNone(dc.parse_ready(allow, plan))   # режим «Разрешить»: только домены сервиса
+
+    def test_unknown_reason_for_ordinary_service_does_not_accept_host_changed(self) -> None:
+        plan = dc.make_plan(NAME, None, False, False, self.make_ctx())
+        self.assertEqual(dc.parse_ready(json.dumps({"ok": False, "reason": "host_changed"}),
+                                        plan), {"reason": "error"})
+
+
+class AppCommandTests(AppEnv):
+    def run_cmd(self, command: str, name: str = APP_NAME, **kw: Any) -> Any:
+        args = argparse.Namespace(command=command, name=name, **kw)
+        return dc.run_command(args, self.ctx)
+
+    def connect_app(self) -> Store:
+        store = Store(self.ws, self.lab)
+        store.save(make_app_conn(self.apps))
+        store.save_tools(APP_KEY, self.apps.tools("meta_instagram"))
+        return store
+
+    def test_disconnect_app_removes_key_and_explains(self) -> None:
+        store = self.connect_app()
+        self.app_store.begin(APP_KEY, "https://agent.test/connect/callback")
+        out = self.run_cmd("disconnect")
+        self.assertEqual((out["status"], out["revoked"], out["scope"]),
+                         ("disconnected", False, "own"))
+        self.assertIn("Instagram", out["note"])
+        self.assertNotIn("app_forgotten", out)
+        self.assertIsNone(store.get(APP_KEY))
+        self.assertIsNone(store.load_tools(APP_KEY))
+        self.assertIsNotNone(self.app_store.get(APP_KEY))     # приложение остаётся
+
+    def test_disconnect_threads_note(self) -> None:
+        store = self.connect_app()
+        conn = store.get(APP_KEY)
+        conn.flavor = "meta_threads"
+        store.save(conn)
+        self.assertIn("веб-сайтов", self.run_cmd("disconnect")["note"])
+
+    def test_disconnect_app_flag_forgets_application_too(self) -> None:
+        self.connect_app()
+        self.app_store.begin(APP_KEY, "https://agent.test/connect/callback")
+        out = self.run_cmd("disconnect", app=True)
+        self.assertIs(out["app_forgotten"], True)
+        self.assertIsNone(self.app_store.get(APP_KEY))
+
+    def test_disconnect_app_flag_without_connection(self) -> None:
+        self.app_store.begin(APP_KEY, "https://agent.test/connect/callback")
+        out = self.run_cmd("disconnect", app=True)
+        self.assertEqual(out["status"], "app_forgotten")
+        self.assertIsNone(self.app_store.get(APP_KEY))
+        self.assertEqual(self.run_cmd("disconnect", app=True)["status"], "not_direct")
+        self.assertEqual(self.run_cmd("disconnect")["status"], "not_direct")
+
+    def test_revoke_is_never_called_for_app(self) -> None:
+        self.connect_app()
+        with mock.patch.object(direct_oauth, "revoke", side_effect=AssertionError("отзыв")):
+            self.assertEqual(self.run_cmd("disconnect")["status"], "disconnected")
+
+    def test_share_of_app_connection_is_refused(self) -> None:
+        store = self.connect_app()
+        out = self.run_cmd("share")
+        self.assertEqual(out["status"], "not_direct")
+        self.assertFalse(store.has_shared(APP_KEY))
+
+    def test_direct_status_lists_kind_and_apps_without_secrets(self) -> None:
+        self.connect_app()
+        self.app_store.begin(APP_KEY, "https://agent.test/connect/callback")
+        self.app_store.save_creds(APP_KEY, APP_ID, APP_SECRET)
+        ctx = self.make_app_ctx(right_runner=lambda *a, **k: SimpleNamespace(returncode=0))
+        out = dc.run_command(argparse.Namespace(command="direct-status"), ctx)
+        self.assertEqual(out["connections"], [{"key": APP_KEY, "name": APP_NAME,
+                                               "state": "active", "shared": False,
+                                               "kind": "app"}])
+        self.assertEqual(out["apps"], [{"key": APP_KEY, "ready": True}])
+        text = json.dumps(out)
+        self.assertNotIn(APP_SECRET, text)
+        self.assertNotIn(APP_ID, text)
+
+    def test_direct_status_without_apps_lists_nothing_and_ordinary_items_unchanged(self) -> None:
+        ctx = self.make_app_ctx(app_list=[], catalog=[self.svc.entry(KEY)])
+        kit.make_connection(self.svc, Store(self.ws, self.lab), KEY)
+        out = dc.run_command(argparse.Namespace(command="direct-status"), ctx)
+        self.assertEqual(out["apps"], [])
+        self.assertEqual(out["connections"], [{"key": KEY, "name": NAME, "state": "active",
+                                               "shared": False}])
+
+    def test_find_and_status_overlay(self) -> None:
+        args = argparse.Namespace(name=APP_NAME, url=None)
+        legacy = mock.Mock(return_value={"status": "not_found"})
+        out = dc.overlay(args, FakeBackend(), legacy, self.ctx)
+        self.assertEqual((out["status"], out["path"]), ("not_connected", "app"))
+        self.connect_app()
+        out = dc.overlay(args, FakeBackend(), legacy, self.ctx)
+        self.assertEqual((out["status"], out["path"]), ("connected", "app"))
+
+    def test_expired_app_connection_is_not_connected(self) -> None:
+        store = self.connect_app()
+        conn = store.get(APP_KEY)
+        conn.state, conn.access_token = "expired", ""
+        store.save(conn)
+        legacy = mock.Mock(return_value={"status": "not_found"})
+        out = dc.overlay(argparse.Namespace(name=APP_NAME, url=None), FakeBackend(), legacy,
+                         self.ctx)
+        self.assertEqual(out["status"], "not_connected")
+
+
+class AppDoesNotBreakOthersTests(Env):
+    """Приложения не мешают прежним путям: сбой модуля, одинаковые имена, пустой список."""
+
+    def test_broken_apps_module_keeps_ordinary_link_working(self) -> None:
+        apps = stub.StubApps()
+        apps.broken = True
+        ctx = self.make_ctx(apps=apps)
+        out = self.link(ctx=ctx)
+        self.assertEqual((out["status"], out["path"]), ("pending", "direct"))
+        self.page.abort.set()
+        self.join_threads()
+
+    def test_missing_module_keeps_ordinary_link_working(self) -> None:
+        with mock.patch.dict(sys.modules, {"direct_apps": None}):
+            out = self.link()
+            self.assertEqual((out["status"], out["path"]), ("pending", "direct"))
+            plan = dc.make_plan("Instagram", None, False, False, self.ctx)
+            self.assertIsNone(plan.app)
+            self.assertEqual(plan.reason, dc.R_UNSUPPORTED)
+        self.page.abort.set()
+        self.join_threads()
+
+    def test_catalog_entry_wins_over_app_with_same_name(self) -> None:
+        apps = stub.StubApps(stub.StubApp(name=NAME, aliases=()))
+        ctx = self.make_ctx(apps=apps, app_list=[apps.app])
+        plan = dc.make_plan(NAME, None, False, False, ctx)
+        self.assertIsNone(plan.app)
+        self.assertIsNotNone(plan.svc)
+
+    def test_ordinary_unknown_name_without_apps_equals_legacy(self) -> None:
+        ctx = self.make_ctx(apps=stub.StubApps(), app_list=[])
+        out = self.link(backend=FakeBackend(status="not_found"), ctx=ctx, name="Whoop")
+        self.assertEqual(out["status"], "not_found")
+        self.assertNotIn("direct_unavailable", out)
 
 
 class SubprocessSmokeTests(unittest.TestCase):

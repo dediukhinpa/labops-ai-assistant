@@ -1132,6 +1132,67 @@ class FallbacksAttachTests(FallbacksBase):
         self.assertEqual(out["ways"][0]["options"], ["Kalendar"])
 
 
+class AppServiceWaysTests(FallbacksBase):
+    """Сервисы «через своё приложение»: разбор команд, способы к other_way, тексты."""
+
+    def test_parser_has_app_flags_only_where_needed(self) -> None:
+        parser = cs.build_parser()
+        link = parser.parse_args(["link", "Instagram", "--chat-id", "1"])
+        self.assertFalse(link.app_ready)
+        self.assertTrue(parser.parse_args(["link", "X", "--chat-id", "1", "--app-ready"]).app_ready)
+        self.assertFalse(parser.parse_args(["disconnect", "X"]).app)
+        self.assertTrue(parser.parse_args(["disconnect", "X", "--app"]).app)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["share", "X", "--app"])
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["find", "X", "--app-ready"])
+
+    def test_other_way_without_ways_gets_generic_ways(self) -> None:
+        direct = mock.Mock()
+        direct.link.return_value = {"status": "other_way", "url": None, "watching": False,
+                                    "direct_unavailable": "no_bridge"}
+        with mock.patch.object(cs, "load_direct_connect", return_value=direct):
+            args = argparse.Namespace(name="Instagram", url=None, chat_id="1", no_watch=False,
+                                      account=False, app_ready=False)
+            out = cs.cmd_link(args, self.backend)
+        self.assertEqual((out["status"], out["direct_unavailable"]),
+                         ("other_way", "no_bridge"))
+        self.assertEqual(out["ways"][-1]["id"], "ask_owner")
+        self.assertIsNone(out["url"])
+
+    def test_other_way_with_ways_is_left_alone(self) -> None:
+        before = {"status": "other_way", "ways": [{"id": "x"}], "known": True}
+        self.assertEqual(cs.attach_ways(dict(before), "Apple Calendar", self.backend), before)
+
+    def test_app_setup_is_not_touched(self) -> None:
+        before = {"status": "app_setup", "steps": ["a"], "url": None}
+        self.assertEqual(cs.attach_ways(dict(before), "Instagram", self.backend), before)
+
+    def test_other_way_ways_failure_gives_builtin(self) -> None:
+        broken = mock.Mock()
+        broken.load.side_effect = RuntimeError("boom")
+        with mock.patch.object(cs, "load_fallbacks", return_value=broken):
+            out = cs.attach_ways({"status": "other_way", "url": None}, "Instagram", self.backend)
+        self.assertEqual(out["status"], "other_way")
+        self.assertEqual(out["ways"], [cs.BUILTIN_OWNER_WAY])
+
+    def test_builtin_owner_way_limits_wording(self) -> None:
+        self.assertEqual(cs.BUILTIN_OWNER_WAY["limits"],
+                         "Это не сразу: способ подключения добавит владелец помощника, "
+                         "просьба не потеряется.")
+
+    def test_app_failure_text_has_no_account_fallback_and_no_secret_in_chat(self) -> None:
+        service = cs.Service("instasvc", "Insta", ref={"direct": True, "key": "instasvc",
+                                                      "app": True})
+        for outcome in (cs.OUTCOME_ERROR, cs.OUTCOME_TIMEOUT):
+            text = cs.agent_text(outcome, service, True)
+            self.assertNotIn("--account", text)
+            self.assertIn("app secret", text)
+            self.assertIn("ways", text)
+        plain = cs.Service("k", "N", ref={"direct": True, "key": "k", "fallback": "claude.ai"})
+        self.assertIn("--account", cs.agent_text(cs.OUTCOME_ERROR, plain, True))
+
+
 class FallbacksWaysCommandTests(FallbacksBase):
     def args(self, name: str, note: bool = False) -> argparse.Namespace:
         return argparse.Namespace(name=name, note_owner=note)
