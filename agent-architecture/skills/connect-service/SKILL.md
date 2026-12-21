@@ -1,12 +1,6 @@
 ---
 name: connect-service
-description: Use when a person asks to connect an external service to the agent - calendar, mail,
-notes, chat, tasks, files, CRM - for example "подключи календарь", "подключи Notion", "подключи
-почту Gmail", "добавь мой Google Drive", "connect my calendar", "connect Notion", "link my Gmail",
-"hook up Slack". Finds the service, gets a connection link for the person, waits for the connection
-in a separate process and reports the result in the same chat. Also disconnects or shares a direct
-connection, but only when the person explicitly asks for it in this conversation; never reconnects a
-working connection on its own.
+description: Use when a person asks to connect an external service to the agent - calendar, mail, notes, chat, tasks, files, CRM - for example "подключи календарь", "подключи Notion", "подключи почту Gmail", "добавь мой Google Drive", "connect my calendar", "connect Notion", "link my Gmail", "hook up Slack". Finds the service, gets a connection link for the person, waits for the connection in a separate process and reports the result in the same chat. Also disconnects or shares a direct connection, but only when the person explicitly asks for it in this conversation; never reconnects a working connection on its own.
 ---
 
 # Connecting an external service by link

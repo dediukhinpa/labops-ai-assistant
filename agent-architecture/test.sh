@@ -1248,6 +1248,52 @@ else
   bad "бренд просочился в системный промпт агента через описание скилла:$brand"
 fi
 
+# 19b. Регрессия 21.12.2026: перенос длинной строки description сломал YAML заголовка навыка
+# (строки продолжения без отступа). Загрузчик навыков разбирает заголовок как YAML: навык
+# с битым заголовком агент может не увидеть вовсе. Без PyYAML - проверка отступов.
+# meeting-summarizer: «output: protocol» в description - строгий YAML его не принимает (было до
+# 21.12, не исправлено: отдельное решение владельца); пока предупреждение, а не провал.
+FM_KNOWN_BAD=" skills/meeting-summarizer/SKILL.md "
+fm_bad=""
+fm_known=""
+for f in skills/*/SKILL.md; do
+  [ -f "$f" ] || continue
+  if ! python3 - "$f" <<'PY'
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+if not text.startswith("---\n"):
+    sys.exit(1)
+head = text.split("---\n", 2)[1]
+try:
+    import yaml
+except ImportError:
+    lines = head.splitlines()
+    sys.exit(0 if all(l.startswith((" ", "\t")) or ":" in l.split(" ", 1)[0] or not l
+                      for l in lines) else 1)
+try:
+    data = yaml.safe_load(head)
+except yaml.YAMLError:
+    sys.exit(1)
+ok = isinstance(data, dict) and all(isinstance(data.get(k), str) and data[k]
+                                    for k in ("name", "description"))
+sys.exit(0 if ok else 1)
+PY
+  then
+    case "$FM_KNOWN_BAD" in
+      *" $f "*) fm_known="$fm_known $f" ;;
+      *) fm_bad="$fm_bad $f" ;;
+    esac
+  fi
+done
+if [ -n "$fm_known" ]; then
+  printf "  предупреждение: заголовок не строгий YAML (известно):%s\n" "$fm_known"
+fi
+if [ -z "$fm_bad" ]; then
+  ok "заголовки скиллов (frontmatter) разбираются: name и description на месте"
+else
+  bad "заголовок скилла не разбирается как YAML:$fm_bad"
+fi
+
 echo "── 20. Шаблоны не обещают агенту несуществующих скиллов ──"
 
 # 20a. Регрессия 09.09.2026: в глобальном CLAUDE.md, в rules.md и в TOOLS.md
