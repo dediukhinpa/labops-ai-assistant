@@ -115,7 +115,7 @@ BUILTIN_OWNER_WAY: dict[str, Any] = {
     "via_connected": None,
     "access": "read_write",
     "delay": "Зависит от владельца помощника: это не мгновенно.",
-    "limits": "Это не сразу: способ подключения добавит владелец помощника, просьба не потеряется.",
+    "limits": "Прямо сейчас подключить этот сервис я не могу, но просьба не потеряется.",
     "steps": ["Ничего делать не нужно: я записываю вашу просьбу для владельца помощника."],
     "if_stuck": "",
     "done": "Владелец помощника увидит просьбу и добавит способ подключения, когда он появится.",
@@ -809,19 +809,6 @@ def agent_text(outcome: str, service: Service, refreshed: bool, remaining: int =
             "message in their language: it was not connected, as they chose. Do not offer "
             "another way and do not send another link unless they ask. If they ask for another "
             "way themselves, use the connect-service command `ways` for this service.")
-    if service.ref.get("app") and outcome in (OUTCOME_TIMEOUT, OUTCOME_ERROR):
-        return (
-            f"Connecting {name} through the person's own app did not work out "
-            + ("(the person did not finish within "
-               f"{WAIT_LIMIT_S // SEC_PER_MIN} minutes)." if outcome == OUTCOME_TIMEOUT
-               else "(the service did not accept the app details or the sign-in).")
-            + " Send ONE short honest message in their language: it was not connected; ask "
-            "them to check the app ID and the app secret they typed on the page and the "
-            "return address in their app settings, and offer to start again if they agree "
-            "(run the connect-service link command for the same service, then walk them "
-            "through the steps once more). Never ask them to send the secret in the chat. Do "
-            "NOT send a second link yourself and do not poll. No technical details."
-            + WAYS_HINT)
     if direct and outcome in (OUTCOME_TIMEOUT, OUTCOME_ERROR):
         way = service.ref.get("fallback") or "the account link"
         return (
@@ -1348,9 +1335,7 @@ def attach_ways(out: dict[str, Any], query: str, backend: Backend) -> dict[str, 
     Исключение наружу не выходит.
     """
     status = out.get("status")
-    if status == OTHER_WAY_STATUS and not out.get("ways"):
-        pass  # other_way прямого пути (сервис «через своё приложение») ещё без способов
-    elif status not in WAYS_STATUSES:
+    if status not in WAYS_STATUSES:
         return out
     try:
         module = load_fallbacks()
@@ -1545,7 +1530,6 @@ def build_parser() -> argparse.ArgumentParser:
             cmd.add_argument("--chat-id", required=True)
             cmd.add_argument("--no-watch", action="store_true")
             cmd.add_argument("--account", action="store_true")
-            cmd.add_argument("--app-ready", action="store_true")
     ways = sub.add_parser("ways")
     ways.add_argument("name")
     ways.add_argument("--note-owner", action="store_true")
@@ -1554,8 +1538,6 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("name")
         if name == "share":
             cmd.add_argument("--replace", action="store_true")
-        else:
-            cmd.add_argument("--app", action="store_true")
     sub.add_parser("direct-status")
     direct = sub.add_parser("watch-direct")
     direct.add_argument("--key", required=True)

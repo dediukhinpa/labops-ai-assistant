@@ -17,9 +17,6 @@ MCP через ``direct_http``. Ключи читаются из файлов х
   сессии (404, одна новая сессия) - в обоих случаях сервис явно отказал до выполнения;
 * описания инструментов сервиса - недоверенные данные: белый список полей, пределы размера,
   удаление управляющих и невидимых символов (``sanitize_tool``); ответы вызовов не меняются;
-* подключения через своё приложение человека (``kind == "app"``): у Meta нет MCP-сервера, поэтому
-  инструменты берутся из ``direct_apps.tools`` (без сети), а ``tools/call`` - это один GET через
-  ``direct_apps.call``; при 401 (``Unauthorized``) ровно один повтор с новым ключом;
 * умершее подключение: агент получает ``isError`` с просьбой сообщить человеку ОДИН раз.
 """
 
@@ -38,13 +35,12 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterable
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, TextIO
 
 import direct_http
 from direct_http import NetError, Transport
-from direct_store import KIND_APP, Expired, NotConnected, Store
+from direct_store import Expired, NotConnected, Store
 
 LOG = logging.getLogger("direct_bridge")
 
@@ -516,9 +512,8 @@ class Bridge:
 
     def __init__(self, store: Store, transport: Transport | None = None,
                  out: TextIO | None = None, poll_s: float = POLL_S,
-                 refresh_every_s: float = REFRESH_EVERY_S, apps: Any = None) -> None:
+                 refresh_every_s: float = REFRESH_EVERY_S) -> None:
         self.store, self.transport = store, transport
-        self._apps_mod = apps
         self.out = out or sys.stdout
         self.poll_s, self.refresh_every_s = poll_s, refresh_every_s
         self._out_lock = threading.Lock()
@@ -567,66 +562,6 @@ class Bridge:
         else:
             self._pending_changed = True
 
-    # --- приложения человека ---------------------------------------------------------------
-    def _apps(self) -> Any:
-        """Модуль direct_apps или None (его сбой не должен ломать остальные подключения)."""
-        if self._apps_mod is not None:
-            return self._apps_mod
-        try:
-            import direct_apps
-        except Exception as error:  # noqa: BLE001
-            LOG.warning("модуль приложений недоступен: %s", type(error).__name__)
-            return None
-        return direct_apps
-
-    def _app_tools(self, flavor: str, key: str) -> list[dict[str, Any]]:
-        """Инструменты приложения из кода (без сети), очищенные как любые чужие."""
-        apps = self._apps()
-        if apps is None:
-            return []
-        try:
-            return sanitize_tools(list(apps.tools(flavor)), key)
-        except Exception as error:  # noqa: BLE001
-            LOG.warning("инструменты приложения не получены: %s", type(error).__name__)
-            return []
-
-    def _call_app(self, conn_key: str, tool: str, params: dict[str, Any]) -> dict[str, Any]:
-        """tools/call для приложения: GET через direct_apps, 401 - один повтор с новым ключом."""
-        apps = self._apps()
-        if apps is None:
-            return text_result(UPSTREAM_FAILED.format(key=conn_key))
-        args = params.get("arguments")
-        args = args if isinstance(args, dict) else {}
-        rejected: str | None = None
-        unauthorized = getattr(apps, "Unauthorized", None)
-        for attempt in range(2):
-            token = ""
-            try:
-                token = self.store.access_token(conn_key, rejected)
-                conn = self.store.get(conn_key)
-                if conn is None:
-                    return text_result(REMOVED.format(key=conn_key))
-                result = apps.call(replace(conn, access_token=token), tool, args,
-                                   self.transport)
-            except Expired:
-                first = self.store.claim_expired_notice(conn_key)
-                return text_result((EXPIRED_FIRST if first else EXPIRED_AGAIN)
-                                   .format(key=conn_key))
-            except NotConnected:
-                return text_result(REMOVED.format(key=conn_key))
-            except NetError:
-                return text_result(UNREACHABLE.format(key=conn_key))
-            except Exception as error:  # noqa: BLE001
-                is_401 = (isinstance(error, unauthorized) if isinstance(unauthorized, type)
-                          else type(error).__name__ == "Unauthorized")
-                if is_401 and attempt == 0 and token:
-                    rejected = token
-                    continue
-                LOG.warning("вызов приложения не удался: %s", type(error).__name__)
-                return text_result(UPSTREAM_FAILED.format(key=conn_key))
-            return result if isinstance(result, dict) else {}
-        return text_result(UPSTREAM_FAILED.format(key=conn_key))
-
     # --- инструменты ---------------------------------------------------------------------
     def build_tools(self) -> list[dict[str, Any]]:
         """Список инструментов всех подключений из кэша на диске; обновляет карту имён.
@@ -638,9 +573,7 @@ class Bridge:
         names: dict[str, tuple[str, dict[str, Any]]] = {}
         tools: list[dict[str, Any]] = []
         for conn in self.store.list():
-            cached = (self._app_tools(conn.flavor, conn.key) if conn.kind == KIND_APP
-                      else self.store.load_tools(conn.key))
-            for tool in cached or []:
+            for tool in self.store.load_tools(conn.key) or []:
                 name = public_name(conn.key, tool["name"], used)
                 names[name] = (conn.key, {"name": tool["name"]})
                 tools.append({**tool, "name": name})
@@ -667,12 +600,6 @@ class Bridge:
 
     def refresh_tools(self, key: str) -> bool:
         """Спрашивает у сервиса список инструментов; True, если кэш изменился."""
-        conn = self.store.get(key)
-        if conn is not None and conn.kind == KIND_APP:
-            tools = self._app_tools(conn.flavor, key)  # без сети: список из кода
-            changed = self.store.load_tools(key) != tools
-            self.store.save_tools(key, tools)
-            return changed
         upstream = self._upstream(key)
         raw: list[Any] = []
         cursor: str | None = None
@@ -761,9 +688,6 @@ class Bridge:
             return {"__error__": error_obj(ERR_INVALID_PARAMS, "unknown tool")}
         key, tool = found
         state.key = key
-        conn = self.store.get(key)
-        if conn is not None and conn.kind == KIND_APP:
-            return self._call_app(key, tool["name"], params)
         upstream = self._upstream(key)
         body = {**params, "name": tool["name"]}
         # tools/call не повторяется никогда: сервис мог выполнить запрос до обрыва.

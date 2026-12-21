@@ -51,9 +51,6 @@ CLIENT_LOCK = ".client"      # отдельная блокировка файл�
 RESERVE_FACTOR, RESERVE_MIN_BYTES = 4, 16 * 1024
 # Секрет клиента, истекающий раньше, чем через сутки, считается негодным (И3).
 SECRET_EXPIRY_MARGIN_S = 86400.0
-# Вид подключения: обычное (MCP-сервер сервиса) и через собственное приложение человека.
-KIND_MCP, KIND_APP = "mcp", "app"
-KINDS = (KIND_MCP, KIND_APP)
 
 
 class StoreError(Exception):
@@ -94,9 +91,6 @@ class Connection:
     state: str = STATE_ACTIVE
     expired_notified: bool = False
     created_at: float = field(default_factory=time.time)
-    # Вид и разновидность: у старых файлов их нет - читаются как "mcp" без разновидности.
-    kind: str = KIND_MCP
-    flavor: str = ""
     shared: bool = False  # где лежит; в файл не пишется
 
     @property
@@ -114,10 +108,6 @@ class Connection:
         """Словарь для файла (без ``shared``)."""
         data = asdict(self)
         data.pop("shared")
-        # Обычное подключение пишется побайтно как раньше: без новых полей.
-        if self.kind == KIND_MCP and not self.flavor:
-            data.pop("kind")
-            data.pop("flavor")
         return data
 
     @classmethod
@@ -127,8 +117,6 @@ class Connection:
         clean = {k: v for k, v in data.items() if k in names}
         conn = cls(**clean)
         if not KEY_RE.match(str(conn.key)) or not isinstance(conn.hosts, list):
-            raise ValueError("bad record")
-        if conn.kind not in KINDS or not isinstance(conn.flavor, str):
             raise ValueError("bad record")
         conn.shared = shared
         return conn
@@ -264,18 +252,16 @@ class Store:
         transport: подмена сети для тестов (передаётся обновлению ключа).
         refresher: ``(Connection, transport) -> Connection``; по умолчанию direct_oauth.refresh.
         clock: источник времени.
-        apps: модуль ``direct_apps`` (подмена в тестах); по умолчанию импортируется лениво.
     """
 
     def __init__(self, workspace: Path, lab: Path, transport: Transport | None = None,
                  refresher: Callable[[Connection, Transport | None], Connection] | None = None,
-                 clock: Callable[[], float] = time.time, apps: Any = None) -> None:
+                 clock: Callable[[], float] = time.time) -> None:
         self.own_dir = Path(workspace) / SUBDIR
         self.shared_dir = Path(lab) / "shared" / SUBDIR
         self.transport = transport
         self._refresher = refresher
         self._clock = clock
-        self._apps_mod = apps
 
     # --- пути и блокировки ---------------------------------------------------------------
     def _dir(self, shared: bool) -> Path:
@@ -482,53 +468,17 @@ class Store:
         return previous
 
     # --- ключ доступа --------------------------------------------------------------------
-    def _apps(self) -> Any:
-        """Модуль приложений или None, если он не загрузился (прежние пути он не трогает)."""
-        if self._apps_mod is not None:
-            return self._apps_mod
-        try:
-            import direct_apps
-        except Exception as error:  # noqa: BLE001 - модуль необязателен
-            LOG.warning("модуль приложений недоступен: %s", type(error).__name__)
-            return None
-        return direct_apps
-
-    def _alive(self, conn: Connection, rejected: str | None) -> bool:
-        """Токен не отвергнут сервером и не истекает в ближайшие 60 с."""
+    def _usable(self, conn: Connection, rejected: str | None) -> bool:
+        """Токен годится: не отвергнут сервером и не истекает в ближайшие 60 с."""
         if not conn.access_token or (rejected and conn.access_token == rejected):
             return False
         return conn.expires_at is None or conn.expires_at - self._clock() > EXPIRY_MARGIN_S
 
-    def _usable(self, conn: Connection, rejected: str | None) -> bool:
-        """Токен годится; у ключа приложения - ещё и продлевать пока не пора."""
-        if not self._alive(conn, rejected):
-            return False
-        if conn.kind != KIND_APP:
-            return True
-        return not self._app_due(conn)
-
-    def _app_due(self, conn: Connection) -> bool:
-        """Пора ли продлевать долгий ключ приложения (нет модуля - не пора)."""
-        apps = self._apps()
-        if apps is None:
-            return False
-        try:
-            return bool(apps.needs_refresh(conn, self._clock()))
-        except Exception as error:  # noqa: BLE001 - сбой проверки не должен ронять вызов
-            LOG.warning("проверка продления не удалась: %s", type(error).__name__)
-            return False
-
     def _refresh(self, conn: Connection) -> Connection:
         refresher = self._refresher
         if refresher is None:
-            if conn.kind == KIND_APP:
-                apps = self._apps()
-                if apps is None:
-                    raise NetError("модуль приложений недоступен")
-                refresher = apps.refresh
-            else:
-                import direct_oauth
-                refresher = direct_oauth.refresh
+            import direct_oauth
+            refresher = direct_oauth.refresh
         return refresher(conn, self.transport)
 
     def _mark_expired(self, conn: Connection) -> None:
@@ -564,8 +514,7 @@ class Store:
                 raise Expired("подключение истекло")
             if self._usable(conn, rejected):
                 return conn.access_token  # другой процесс уже обновил: сети не нужно
-            # У ключа приложения refresh token нет: он продлевается самим собой.
-            if not conn.refresh_token and conn.kind != KIND_APP:
+            if not conn.refresh_token:
                 self._mark_expired(conn)
                 raise Expired("подключение истекло")
             path = self._path(key, conn.shared)
@@ -580,15 +529,11 @@ class Store:
                 try:
                     fresh = self._refresh(conn)
                 except NetError:
-                    # Сбой сети ключ не портит: у приложения ещё живой ключ отдаём как есть.
-                    if conn.kind == KIND_APP and self._alive(conn, rejected):
-                        return conn.access_token
                     raise
                 except Exception as error:  # noqa: BLE001
                     from direct_oauth import ClientRejected, TokenRejected
                     if isinstance(error, TokenRejected):
-                        if (isinstance(error, ClientRejected) and conn.redirect_uri
-                                and conn.kind != KIND_APP):
+                        if isinstance(error, ClientRejected) and conn.redirect_uri:
                             self.drop_client(key, conn.redirect_uri)
                         self._mark_expired(conn)
                         raise Expired("подключение истекло") from None
