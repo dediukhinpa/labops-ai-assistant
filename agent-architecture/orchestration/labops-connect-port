@@ -1,0 +1,131 @@
+#!/usr/bin/python3 -I
+"""Помощник root: открывает порт 443 и отдаёт слушающий сокет вызвавшему.
+
+install.sh кладёт файл в /usr/local/sbin/labops-connect-port (root:root 0755) и выдаёт
+пользователю агентов NOPASSWD ровно на него. Помощник делает одно: открывает слушающий
+сокет на порту 443, передаёт его дескриптор через SCM_RIGHTS по сокету, который стоит на
+его stdin, и выходит. Процесса от root и состояния после выхода нет: умер процесс,
+получивший сокет, или перезагрузился сервер — порт закрыт сам.
+
+Принимает ровно один аргумент: «443» или «check».
+  check — только подтверждает, что право на запуск есть (код 0).
+  443   — открывает порт и отдаёт сокет.
+
+Окружению не верим: ни переменных, ни путей, ни портов из них не читается (запуск с -I
+отключает и PYTHON*-переменные), других портов помощник открыть не может.
+
+Коды выхода: 0 — готово; 2 — неверный вызов или stdin не unix-сокет;
+3 — порт 443 занят; 4 — прочий сбой. Код 1 помощник не возвращает никогда:
+им отвечает sudo, когда отказывает в праве, и по нему вызывающий отличает отказ.
+"""
+
+import errno
+import os
+import socket
+import sys
+from typing import NoReturn
+
+# Единственный порт, который помощник умеет открывать.
+PORT = 443
+# Очередь ожидающих соединений слушающего сокета.
+BACKLOG = 64
+# Коды выхода (см. docstring модуля).
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_BUSY = 3
+EXIT_FAIL = 4
+# Дескриптор stdin и однобайтовая полезная нагрузка сообщения с дескриптором.
+STDIN_FD = 0
+PAYLOAD = b"L"
+
+
+def fail(code: int, text: str) -> NoReturn:
+    """Печатает короткое сообщение в stderr и завершает процесс.
+
+    Args:
+        code: код выхода.
+        text: текст без секретов и без данных из окружения.
+    """
+    print(f"labops-connect-port: {text}", file=sys.stderr)
+    sys.exit(code)
+
+
+def open_listener() -> socket.socket:
+    """Открывает слушающий сокет на [::]:443 (оба стека), без IPv6 — на 0.0.0.0:443.
+
+    Returns:
+        Слушающий сокет без SO_REUSEPORT: второй слушатель на том же порту невозможен.
+
+    Raises:
+        OSError: порт занят (EADDRINUSE) или открыть не удалось.
+    """
+    last_error: OSError = OSError(errno.EAFNOSUPPORT, "нет ни IPv6, ни IPv4")
+    for family, address in ((socket.AF_INET6, "::"), (socket.AF_INET, "0.0.0.0")):
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+        except OSError as exc:  # IPv6 не поддержан ядром
+            last_error = exc
+            continue
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                # V6ONLY=0: один сокет принимает и IPv6, и IPv4.
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            sock.bind((address, PORT))
+            sock.listen(BACKLOG)
+            return sock
+        except OSError as exc:
+            sock.close()
+            if exc.errno in (errno.EADDRINUSE, errno.EACCES, errno.EPERM):
+                raise
+            last_error = exc  # IPv6 отключён — пробуем IPv4
+    raise last_error
+
+
+def stdin_unix_socket() -> socket.socket:
+    """Возвращает stdin как unix-сокет; иначе завершает процесс отказом.
+
+    Returns:
+        Копия дескриптора stdin, обёрнутая в сокет.
+    """
+    try:
+        sock = socket.socket(fileno=os.dup(STDIN_FD))
+    except OSError:
+        fail(EXIT_USAGE, "stdin не сокет")
+    if sock.family != socket.AF_UNIX or sock.type != socket.SOCK_STREAM:
+        fail(EXIT_USAGE, "stdin не unix-сокет")
+    return sock
+
+
+def main(argv: list[str]) -> int:
+    """Точка входа.
+
+    Args:
+        argv: аргументы без имени программы; допустим ровно один.
+
+    Returns:
+        Код выхода.
+    """
+    if len(argv) != 1 or argv[0] not in ("443", "check"):
+        fail(EXIT_USAGE, "нужен ровно один аргумент: 443 или check")
+    if argv[0] == "check":
+        return EXIT_OK
+    channel = stdin_unix_socket()
+    try:
+        listener = open_listener()
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            fail(EXIT_BUSY, "порт 443 занят")
+        fail(EXIT_FAIL, f"не удалось открыть порт 443: {errno.errorcode.get(exc.errno or 0, '?')}")
+    try:
+        socket.send_fds(channel, [PAYLOAD], [listener.fileno()])
+    except OSError:
+        fail(EXIT_FAIL, "не удалось передать сокет")
+    finally:
+        listener.close()
+        channel.close()
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

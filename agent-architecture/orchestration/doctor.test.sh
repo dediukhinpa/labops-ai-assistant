@@ -9,7 +9,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOCTOR="$HERE/doctor.sh"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf -- "${TMP:?}"' EXIT
 # Настоящий /etc/needrestart машины, где идёт тест, вердикт не трогает: по умолчанию
 # needrestart «не установлен», сценарии защиты задают свой каталог.
 export NEEDRESTART_CONF_DIR="$TMP/no-needrestart"
@@ -504,6 +504,98 @@ if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qF "AGENTS.md"; then
   ok "claude: проверка размера AGENTS.md не включается"
 else
   bad "claude: появилась проверка AGENTS.md (код $rc)"; echo "    $out"
+fi
+
+# ── Прямые подключения сервисов (R11) ────────────────────────────────────────
+# Статус даёт connect_service.py direct-status (подставной скрипт ниже). Нет права — это
+# предупреждение с точной командой, а не поломка: код возврата прежний.
+DC_DIR="$TMP/lab/developer/.claude/skills/connect-service/scripts"
+DC_SCRIPT="$DC_DIR/connect_service.py"
+mkdir -p "$DC_DIR"
+dc_stub() {   # <тело python-скрипта>
+  printf '%s\n' "$1" > "$DC_SCRIPT"
+}
+dc_json() {   # <json> — скрипт печатает его при direct-status
+  dc_stub "import sys
+if sys.argv[1:] != ['direct-status']: sys.exit(2)
+print(r'''$1''')"
+}
+dc_run() { run env CLAUDE_CREDENTIALS_FILE="$CREDS_OK" MOCK_PANE="$IDLE" "$@"; }
+
+dc_json '{"enabled":true,"right":"missing","bridge":false,"connections":[]}'
+out="$(dc_run)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -qF "sudo bash $HERE/connect-port-setup.sh " \
+   && printf '%s' "$out" | grep -qF "прежним путём" && printf '%s' "$out" | grep -qF "не поломка"; then
+  ok "direct: нет права — предупреждение с командой, код 0"
+else
+  bad "direct: нет права (код $rc)"; echo "    $out"
+fi
+
+dc_json '{"enabled":true,"right":"ok","bridge":true,"connections":[
+{"key":"SECRETKEY123","name":"Notion","state":"active","shared":false},
+{"key":"k2","name":"Linear","state":"expired","shared":true}]}'
+out="$(dc_run)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] \
+   && printf '%s' "$out" | grep -qF "Linear: вход истёк, попросите агента прислать новую ссылку" \
+   && printf '%s' "$out" | grep -qF "Notion" && ! printf '%s' "$out" | grep -qF "SECRETKEY123" \
+   && ! printf '%s' "$out" | grep -qF "sudo bash"; then
+  ok "direct: истёкшее — предупреждение, активное — заметка, ключ не выводится"
+else
+  bad "direct: истёкшее/активное (код $rc)"; echo "    $out"
+fi
+
+LONG="$(printf 'x%.0s' $(seq 1 200))"
+dc_json '{"enabled":true,"right":"ok","bridge":true,"connections":[
+{"name":"Evil\u001b[31m\u0007Name'"$LONG"'","state":"active","shared":false}]}'
+out="$(dc_run)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -qF "Evil" \
+   && ! printf '%s' "$out" | grep -q $'\033' && ! printf '%s' "$out" | grep -q $'\a' \
+   && ! printf '%s' "$out" | grep -qE 'x{80}'; then
+  ok "direct: имя очищено от управляющих символов и ограничено"
+else
+  bad "direct: имя не очищено (код $rc)"; echo "    $out"
+fi
+
+dc_json '{"enabled":false,"right":"missing","bridge":false,"connections":[]}'
+out="$(dc_run)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qF "sudo bash"; then
+  ok "direct: выключено — без предупреждения про право"
+else
+  bad "direct: выключено, а предупреждение есть (код $rc)"; echo "    $out"
+fi
+
+dc_stub 'print("не json {")'
+out="$(dc_run)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -qF "не разобран"; then
+  ok "direct: битый JSON — заметка, без падения"
+else
+  bad "direct: битый JSON (код $rc)"; echo "    $out"
+fi
+
+dc_stub 'import sys; sys.exit(2)'
+out="$(dc_run)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -qF "статус недоступен"; then
+  ok "direct: старый скрипт без команды — заметка, без падения"
+else
+  bad "direct: старый скрипт (код $rc)"; echo "    $out"
+fi
+
+dc_stub 'import time; time.sleep(30)'
+start="$(date +%s)"
+out="$(dc_run DIRECT_STATUS_TIMEOUT=1)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && [ $(( $(date +%s) - start )) -lt 15 ] \
+   && printf '%s' "$out" | grep -qF "статус недоступен"; then
+  ok "direct: предел времени — заметка, без зависания"
+else
+  bad "direct: предел времени (код $rc)"; echo "    $out"
+fi
+
+rm -rf -- "${TMP:?}/lab/developer/.claude/skills"
+out="$(dc_run)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -qF "навык не установлен"; then
+  ok "direct: нет скрипта — заметка, без падения"
+else
+  bad "direct: нет скрипта (код $rc)"; echo "    $out"
 fi
 
 # ── Форма вывода ─────────────────────────────────────────────────────────────

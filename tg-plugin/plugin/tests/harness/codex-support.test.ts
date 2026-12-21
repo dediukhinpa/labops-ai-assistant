@@ -15,6 +15,8 @@ import {
   appServerArgs,
   codexChildEnv,
   codexHarnessEnabled,
+  directBridgeAvailable,
+  directBridgeSpec,
   instructionsHash,
   itemStallFromEnv,
   piiModeReader,
@@ -109,6 +111,67 @@ describe('запуск codex', () => {
       '-c',
       'model_providers.labops-pii.base_url="https://chatgpt.com/backend-api/codex"',
     ])
+  })
+
+  describe('мост прямого подключения', () => {
+    function makeLab(): { lab: string; ws: string } {
+      const lab = mkdtempSync(join(tmpdir(), 'bridge-lab-'))
+      const ws = join(lab, 'agent', '.claude')
+      mkdirSync(join(ws, 'skills', 'connect-service', 'scripts'), { recursive: true })
+      writeFileSync(join(ws, 'skills', 'connect-service', 'scripts', 'direct_bridge.py'), '#\n')
+      return { lab, ws }
+    }
+    const base = appServerArgs('127.0.0.1', 6003)
+
+    test('нет подключений — аргументы побайтно прежние, но метка есть: иначе первое не начать', () => {
+      const { ws } = makeLab()
+      const env = codexChildEnv({}, 't', directBridgeAvailable(ws, {}))
+      expect(env.LABOPS_DIRECT_BRIDGE).toBe('1')
+      expect(directBridgeAvailable(ws, { LABOPS_DIRECT_CONNECT: 'off' })).toBe(false)
+      expect(directBridgeAvailable(join(ws, 'nope'), {})).toBe(false)
+      expect(directBridgeSpec(ws, {})).toBeUndefined()
+      expect(appServerArgs('127.0.0.1', 6003, 'proxy', undefined)).toEqual(base)
+      expect(codexChildEnv({ LABOPS_DIRECT_BRIDGE: '1' }, 't').LABOPS_DIRECT_BRIDGE).toBeUndefined()
+    })
+
+    test('личное подключение (в том числе истёкшее) — мост и метка; lab из пути', () => {
+      const { lab, ws } = makeLab()
+      mkdirSync(join(ws, 'secrets', 'connect-direct'), { recursive: true })
+      writeFileSync(join(ws, 'secrets', 'connect-direct', 'notion.json'), '{}')
+      const spec = directBridgeSpec(ws, {})
+      expect(spec).toEqual({
+        command: 'python3',
+        args: [join(ws, 'skills/connect-service/scripts/direct_bridge.py'), '--workspace', ws, '--lab', lab],
+      })
+      const args = appServerArgs('127.0.0.1', 6003, 'proxy', spec)
+      expect(args.slice(0, base.length)).toEqual(base)
+      expect(args.slice(base.length)).toEqual([
+        '-c',
+        'mcp_servers.connect.command="python3"',
+        '-c',
+        `mcp_servers.connect.args=${JSON.stringify(spec?.args)}`,
+      ])
+    })
+
+    test('общее подключение в CLAUDE_LAB; создаётся уже после старта — виден при следующей проверке', () => {
+      const { lab, ws } = makeLab()
+      const env = { CLAUDE_LAB: lab }
+      expect(directBridgeSpec(ws, env)).toBeUndefined()
+      mkdirSync(join(lab, 'shared', 'secrets', 'connect-direct'), { recursive: true })
+      writeFileSync(join(lab, 'shared', 'secrets', 'connect-direct', 'x.json'), '{}')
+      expect(directBridgeSpec(ws, env)?.args.slice(-1)).toEqual([lab])
+    })
+
+    test('выключатель off, нет файла моста, не json — моста нет', () => {
+      const { ws } = makeLab()
+      mkdirSync(join(ws, 'secrets', 'connect-direct'), { recursive: true })
+      writeFileSync(join(ws, 'secrets', 'connect-direct', 'notion.json.tmp'), '{}')
+      expect(directBridgeSpec(ws, {})).toBeUndefined()
+      writeFileSync(join(ws, 'secrets', 'connect-direct', 'notion.json'), '{}')
+      expect(directBridgeSpec(ws, {})).toBeDefined()
+      expect(directBridgeSpec(ws, { LABOPS_DIRECT_CONNECT: 'off' })).toBeUndefined()
+      expect(directBridgeSpec(join(ws, 'nope'), {})).toBeUndefined()
+    })
   })
 
   test('файл режима: direct — напрямую; нет файла или другое значение — через прокси', () => {

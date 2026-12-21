@@ -833,6 +833,76 @@ class CatalogTextTests(unittest.TestCase):
             run("error: unknown option '--web'")
 
 
+class DirectFieldsTests(unittest.TestCase):
+    """Пакет 2: прежний вывод плюс поля path и direct_unavailable, остальное без изменений."""
+
+    def setUp(self) -> None:
+        self.ws = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.ws, True)
+        patcher = mock.patch.dict(os.environ, {"AGENT_WORKSPACE": str(self.ws), "AGENT_ID": "me",
+                                               "CLAUDE_LAB": str(self.ws / "lab")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("LABOPS_DIRECT_BRIDGE", None)
+        os.environ.pop("LABOPS_DIRECT_CONNECT", None)
+        self.backend = mock.Mock(spec=cs.CodexBackend)
+        self.backend.name = "codex"
+        self.backend.other_agents.return_value = []
+
+    def args(self, **kw: object) -> argparse.Namespace:
+        base = {"name": "Calendar", "url": None, "chat_id": "7", "no_watch": False,
+                "account": False}
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def test_pending_is_pack1_plus_two_fields(self) -> None:
+        self.backend.resolve.return_value = cs.Resolution("found", SERVICE)
+        self.backend.start_link.return_value = cs.LinkResult("pending", INSTALL_URL)
+        with mock.patch.object(cs, "spawn_watcher"):
+            out = cs.cmd_link(self.args(), self.backend)
+        self.assertEqual(out["path"], "account")
+        self.assertEqual(out["direct_unavailable"], "unsupported")
+        rest = {k: v for k, v in out.items() if k not in ("path", "direct_unavailable")}
+        self.assertEqual(rest, {
+            "status": "pending", "url": INSTALL_URL, "service": SERVICE.public(),
+            "shared_login": False, "other_agents": [], "watching": True,
+            "wait_minutes": 30})
+
+    def test_no_bridge_reason_for_catalog_service(self) -> None:
+        self.backend.resolve.return_value = cs.Resolution("found", SERVICE)
+        self.backend.start_link.return_value = cs.LinkResult("pending", INSTALL_URL)
+        with mock.patch.object(cs, "spawn_watcher"):
+            out = cs.cmd_link(self.args(name="Notion"), self.backend)
+        self.assertEqual(out["direct_unavailable"], "no_bridge")
+
+    def test_connected_gets_only_path(self) -> None:
+        self.backend.resolve.return_value = cs.Resolution("connected", SERVICE)
+        out = cs.cmd_link(self.args(), self.backend)
+        self.assertEqual(out["path"], "account")
+        self.assertNotIn("direct_unavailable", out)
+        self.assertEqual(out["status"], "connected")
+
+    def test_not_found_and_similar_untouched(self) -> None:
+        self.backend.resolve.return_value = cs.Resolution("not_found", note="нет")
+        out = cs.cmd_link(self.args(), self.backend)
+        self.assertEqual(out, cs.resolution_json(cs.Resolution("not_found", note="нет")))
+
+    def test_find_and_status_equal_pack1(self) -> None:
+        res = cs.Resolution("found", SERVICE)
+        self.backend.resolve.return_value = res
+        self.backend.is_connected.return_value = False
+        find = argparse.Namespace(name="Calendar", url=None)
+        self.assertEqual(cs.cmd_find(find, self.backend), cs.resolution_json(res))
+        out = cs.cmd_status(find, self.backend)
+        self.assertEqual(out["status"], "not_connected")
+        self.assertNotIn("path", out)
+
+    def test_account_flag_parsed(self) -> None:
+        parsed = cs.build_parser().parse_args(["link", "X", "--chat-id", "1", "--account"])
+        self.assertTrue(parsed.account)
+        self.assertFalse(cs.build_parser().parse_args(["link", "X", "--chat-id", "1"]).account)
+
+
 class HarnessTests(unittest.TestCase):
     def test_harness_resolution(self) -> None:
         lab = Path(tempfile.mkdtemp())

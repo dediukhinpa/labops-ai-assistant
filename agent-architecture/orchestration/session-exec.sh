@@ -129,6 +129,33 @@ if [ -f "$AGENT_WORKSPACE/.mcp.json" ]; then
   MCP_ARGS=(--mcp-config "$AGENT_WORKSPACE/.mcp.json")
 fi
 
+# Мост прямого подключения сервисов (MCP `connect`): запущен в сессии ВСЕГДА, если файл моста
+# есть и не выставлен LABOPS_DIRECT_CONNECT=off. Именно «всегда», а не «когда есть подключения»:
+# claude 2.1.353 не умеет добавлять сервер на лету, а мост сам отдаёт новые инструменты через
+# tools/list_changed после подключения. Второй --mcp-config дополняет первый (проверено: оба
+# сервера видны в /mcp). JSON собирает python3, чтобы пробелы и кавычки в путях не ломали его;
+# в нём только пути, ключей нет. Любой сбой — запуск как раньше, без моста и без метки.
+BRIDGE_PY="$AGENT_WORKSPACE/skills/connect-service/scripts/direct_bridge.py"
+BRIDGE_ARGS=()
+unset LABOPS_DIRECT_BRIDGE
+if [ "${LABOPS_DIRECT_CONNECT:-}" != "off" ] && [ -f "$BRIDGE_PY" ]; then
+  # lab — как в плагине: CLAUDE_LAB, иначе два уровня вверх от рабочей папки.
+  BRIDGE_LAB="${CLAUDE_LAB:-$(dirname "$(dirname "$AGENT_WORKSPACE")")}"
+  if BRIDGE_JSON="$(python3 -I - "$BRIDGE_PY" "$AGENT_WORKSPACE" "$BRIDGE_LAB" <<'PY' 2>/dev/null
+import json, sys
+bridge, workspace, lab = sys.argv[1:4]
+cfg = {"mcpServers": {"connect": {
+    "command": "python3",
+    "args": [bridge, "--workspace", workspace, "--lab", lab],
+}}}
+print(json.dumps(cfg))
+PY
+)" && [ -n "$BRIDGE_JSON" ]; then
+    BRIDGE_ARGS=(--mcp-config "$BRIDGE_JSON")
+    export LABOPS_DIRECT_BRIDGE=1
+  fi
+fi
+
 # exec, а не запуск дочерним: панель должна БЫТЬ процессом claude. Иначе
 # pane_pid указывал бы на эту обёртку, и всё, что смотрит на процесс панели —
 # детектор дрейфа версии (lib/cli-version.sh) и снятие агента (stop-agent.sh) —
@@ -136,6 +163,7 @@ fi
 exec "$CLAUDE_BIN" \
   --settings "$SETTINGS_FILE" \
   ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} \
+  ${BRIDGE_ARGS[@]+"${BRIDGE_ARGS[@]}"} \
   --dangerously-skip-permissions \
   --dangerously-load-development-channels server:labops-channel \
   "${RESUME_ARGS[@]}"
