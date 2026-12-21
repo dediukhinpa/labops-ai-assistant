@@ -431,6 +431,20 @@ It works on both harnesses and never disconnects or reconnects a working connect
 Code the `Elicitation` hook (`agent-template/hooks/elicitation-hook.sh`) forwards a service's
 confirmation request to the person's chat instead of an unseen tmux dialog.
 
+**Fallback ways: the agent never answers "it cannot be connected".** When a service has no
+direct link and no claude.ai / ChatGPT way on this harness (or that way did not work out, or the
+person refused it), the `find` / `link` / `status` answers carry `ways`, and the command
+`ways "<name>"` returns them on its own. The ways come only from the checked list
+`skills/connect-service/scripts/fallbacks.json`: for each, what the person gets (read or write,
+delay), the person's steps one at a time and how it ends. A service in the list answers
+`other_way`. The list now holds Apple Calendar: on claude through Google Calendar (subscribing to
+the iCloud calendar by link: read-only, refreshed with a delay that Google decides, the calendar
+is open to anyone with the link; or keeping new events in the Google calendar on the iPhone); on
+codex Apple Calendar still connects through ChatGPT, and the Google way is offered only if that
+did not work out. A service without an entry gets a similar service that connects, or "pass it to
+the owner": `ways "<name>" --note-owner` writes the service name (no message text, no chat id) to
+`<workspace>/state/connect-service/wanted.jsonl`, once per day per name.
+
 **Direct service connection.** The person first gets the service's own link
 (Notion, Linear, Canva, Stripe, Airtable, ClickUp, monday.com, Todoist, Miro, Zapier): after
 "Allow" the service sends them back to the agent's own server and the connection finishes

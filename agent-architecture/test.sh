@@ -256,6 +256,9 @@ else
 fi
 
 # Подключение внешних сервисов по ссылке: скилл connect-service, правило в шаблоне идентичности.
+unit "connect_fallbacks.py: запасные способы, проверка текстов, просьба владельцу — юнит-тест зелёный" \
+     "connect_fallbacks.py: юнит-тест провален (skills/connect-service/connect_fallbacks.test.py)" \
+     python3 skills/connect-service/connect_fallbacks.test.py
 unit "connect_service.py: поиск, ссылка, сторож, доставка итога, безопасность — юнит-тест зелёный" \
      "connect_service.py: юнит-тест провален (skills/connect-service/connect_service.test.py)" \
      python3 skills/connect-service/connect_service.test.py
