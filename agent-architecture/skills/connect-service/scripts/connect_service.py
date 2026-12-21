@@ -1358,12 +1358,28 @@ def same_service_alternative(catalog: Any, entry: Any, out: dict[str, Any]) -> b
     return False
 
 
+def claude_known_names() -> set[str]:
+    """Имена и псевдонимы каталога claude (normalize); сбой чтения - пусто."""
+    try:
+        entries = load_catalog()
+    except BackendError:
+        return set()
+    return {normalize(str(n)) for e in entries for n in [e["name"], *e.get("aliases", [])]}
+
+
 def retry_try_names(out: dict[str, Any], query: str, entry: Any, catalog: Any,
-                    retry: Callable[[str], dict[str, Any]]) -> dict[str, Any] | None:
-    """Повтор команды под другими именами записи; ответ настоящего сервиса или None."""
+                    retry: Callable[[str], dict[str, Any]],
+                    backend: Backend | None = None) -> dict[str, Any] | None:
+    """Повтор команды под другими именами записи; ответ настоящего сервиса или None.
+
+    На claude повторяются только имена из каталога claude: остальные заведомо дают similar
+    или not_found, а каждый повтор - ещё один ``claude mcp list`` (до 30 с) в пределах 180 с
+    у ``link``.
+    """
     asked = normalize(query)
+    known = claude_known_names() if backend is not None and backend.name == "claude" else None
     for name in getattr(entry, "try_names", ()):
-        if normalize(name) == asked:
+        if normalize(name) == asked or (known is not None and normalize(name) not in known):
             continue
         try:
             again = retry(name)
@@ -1407,12 +1423,14 @@ def attach_ways(out: dict[str, Any], query: str, backend: Backend,
         if entry is None and status == "similar":
             return out
         if entry is not None and status in ("not_found", "similar"):
-            if status == "similar" and same_service_alternative(catalog, entry, out):
-                return out
+            # Сначала повтор под именами харнеса: подключённый «iCloud Calendar» сразу даёт
+            # connected; только потом похожий сервис той же записи возвращается как есть.
             if retry is not None:
-                again = retry_try_names(out, query, entry, catalog, retry)
+                again = retry_try_names(out, query, entry, catalog, retry, backend)
                 if again is not None:
                     return again
+            if status == "similar" and same_service_alternative(catalog, entry, out):
+                return out
         similar = [str(a.get("name")) for a in out.get("alternatives") or []
                    if isinstance(a, dict) and a.get("name")][:MAX_ALTERNATIVES]
         extra = build_ways(query, backend, similar, entry, module)

@@ -18,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 LOG = logging.getLogger("connect_fallbacks")
 
@@ -316,6 +317,12 @@ def _recent_keys(fd: int, since: float) -> set[str]:
 def clean_source(source: str) -> str:
     """Ссылка на документацию: https; строка запроса и фрагмент отбрасываются; иначе пусто."""
     source = (source or "").strip().split("#", 1)[0].split("?", 1)[0]
+    if _CONTROL_RE.search(source) or any(c.isspace() for c in source):
+        return ""
+    # Не-ASCII в пути (например, «/путь») кодируется, а не отбрасывается.
+    head, sep, path = source.partition("://")
+    host, slash, rest = path.partition("/")
+    source = head + sep + host + slash + quote(rest, safe="/%._~+-")
     return source if len(source) <= MAX_SOURCE and _SOURCE_RE.match(source) else ""
 
 

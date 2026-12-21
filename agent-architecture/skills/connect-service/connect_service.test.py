@@ -1191,10 +1191,26 @@ class CodexTryNamesTests(FallbacksBase):
         self.assertEqual(out["status"], "connected")
         self.assertEqual(out["matched_as"], "Apple Calendar")
 
+    def test_similar_same_service_retried_first(self) -> None:
+        """similar [iCloud Calendar]: сначала повтор под этим именем -> настоящий ответ."""
+        self.resolver("connected", similar=True)
+        out = self.find("Apple Calendar")
+        self.assertEqual((out["status"], out["matched_as"]), ("connected", "Apple Calendar"))
+
     def test_similar_with_same_service_alternative_unchanged(self) -> None:
-        self.resolver(similar=True)
+        """Повтор ничего не дал -> похожий той же записи возвращается как есть."""
+        self.resolver("not_found", similar=True)
         res = cs.Resolution("similar", None, [self.ICLOUD])
         self.assertEqual(self.find("Apple Calendar"), cs.resolution_json(res))
+
+    def test_claude_skips_try_names_outside_its_catalog(self) -> None:
+        """claude: «iCloud Calendar» нет в каталоге claude -> повтора (и mcp list) нет."""
+        self.backend.name = "claude"
+        self.resolver("connected")
+        out = self.find("Apple Calendar")
+        self.assertEqual(out["status"], "other_way")
+        asked = [c.args[0] for c in self.backend.resolve.call_args_list]
+        self.assertNotIn("iCloud Calendar", asked)
 
     def test_link_via_try_name_is_pending_with_chatgpt_link(self) -> None:
         self.resolver("found")

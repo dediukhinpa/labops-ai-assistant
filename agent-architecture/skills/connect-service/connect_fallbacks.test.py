@@ -345,6 +345,9 @@ class NoteOwnerTests(unittest.TestCase):
     def test_source_query_and_fragment_dropped(self) -> None:
         self.assertEqual(cf.clean_source("https://x.test/docs?token=abc#k"), "https://x.test/docs")
         self.assertEqual(cf.clean_source("https://x.test/d\u202eoc"), "")
+        self.assertEqual(cf.clean_source("https://x.test/путь"),
+                         "https://x.test/%D0%BF%D1%83%D1%82%D1%8C")
+        self.assertEqual(cf.clean_source("https://пример.рф/a"), "")
 
     def test_source_kept_only_if_https(self) -> None:
         self.assertTrue(cf.note_owner(self.ws, "Whoop", "claude", now=T0,
