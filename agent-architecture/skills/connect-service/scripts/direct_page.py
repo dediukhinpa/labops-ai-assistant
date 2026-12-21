@@ -19,7 +19,6 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
-import re
 import signal
 import socket
 import ssl
@@ -27,7 +26,6 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -98,42 +96,6 @@ PAGE_FAIL = PAGE_TEMPLATE.format(
 PAGE_NOT_FOUND = b"Not found\n"
 
 Handler = Callable[[dict[str, list[str]]], tuple[bool, bool]]
-
-# Форма ввода данных приложения (часть 2): только точный путь, тело до 4 КБ, один успешный POST.
-MAX_FORM_BODY = 4096
-FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
-# form-action Chrome применяет и к переходу 303 после отправки формы: домены страницы
-# «Разрешить» сервиса должны быть в нём, иначе браузер оборвёт переход (см. FormRoute).
-FORM_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'{extra}"
-HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
-FORM_SECURITY_HEADERS = (
-    ("Cache-Control", "no-store"),
-    ("Referrer-Policy", "no-referrer"),
-    ("X-Frame-Options", "DENY"),
-    ("X-Content-Type-Options", "nosniff"),
-    ("Connection", "close"),
-)
-STATUS_SEE_OTHER = "303 See Other"
-RECV_STEP = 4096
-
-
-@dataclass
-class FormRoute:
-    """Форма на одноразовом пути (рядом с обычным возвратом).
-
-    Attributes:
-        path: точный путь, например ``/connect/app/<токен>``; после успешного POST сгорает.
-        page: ``page(error) -> HTML`` страницы формы.
-        submit: ``submit(поля) -> адрес для 303`` либо None, если значения неверного вида.
-            Адрес обязан быть https; проверку домена делает вызывающий.
-        redirect_hosts: домены, куда ведёт 303 (попадают в ``form-action``); негодные
-            имена отбрасываются.
-    """
-
-    path: str
-    page: Callable[[bool], bytes]
-    submit: Callable[[dict[str, list[str]]], str | None]
-    redirect_hosts: tuple[str, ...] = ()
 
 
 class PortError(Exception):
@@ -227,14 +189,10 @@ def address_key(host: str) -> str:
 class _Server:
     """Состояние одного прогона serve_once: счётчики, реестр соединений, итог."""
 
-    def __init__(self, ctx: ssl.SSLContext, path: str, handler: Handler,
-                 form: FormRoute | None = None) -> None:
+    def __init__(self, ctx: ssl.SSLContext, path: str, handler: Handler) -> None:
         self.ctx = ctx
         self.path = path
         self.handler = handler
-        self.form = form
-        self.form_lock = threading.Lock()     # submit не вызывается параллельно
-        self.form_burned = False              # успешный POST был: путь формы сгорел
         self.lock = threading.Lock()          # реестр соединений и счётчик
         self.handler_lock = threading.Lock()  # handler не вызывается параллельно
         self.active: dict[int, _Conn] = {}
@@ -454,157 +412,6 @@ def _decide(srv: _Server, conn_id: int, params: dict[str, list[str]]) -> bytes |
         srv.handler_lock.release()
 
 
-def form_csp(hosts: tuple[str, ...] = ()) -> str:
-    """Content-Security-Policy формы: ``form-action`` - своя страница и https-домены сервиса."""
-    good = [h for h in hosts if isinstance(h, str) and HOST_RE.fullmatch(h)]
-    return FORM_CSP.format(extra="".join(f" https://{h}" for h in good))
-
-
-def _form_response(status: str, body: bytes, content_type: str = "text/html; charset=utf-8",
-                   location: str = "", hosts: tuple[str, ...] = ()) -> bytes:
-    """Ответ формы: заголовки из контракта (и ``Location`` для 303)."""
-    head = [f"HTTP/1.1 {status}", f"Content-Type: {content_type}",
-            f"Content-Length: {len(body)}"]
-    if location:
-        head.append(f"Location: {location}")
-    head.append(f"Content-Security-Policy: {form_csp(hosts)}")
-    head += [f"{name}: {value}" for name, value in FORM_SECURITY_HEADERS]
-    return ("\r\n".join(head) + "\r\n\r\n").encode("ascii") + body
-
-
-def _form_status(status: str) -> bytes:
-    """Короткий текстовый ответ формы (ошибка запроса)."""
-    return _form_response(status, f"{status}\n".encode("ascii"), "text/plain; charset=utf-8")
-
-
-def _split_head(data: bytes) -> tuple[bytes, bytes]:
-    """Делит прочитанное на заголовки и уже пришедшее начало тела."""
-    for sep in (b"\r\n\r\n", b"\n\n"):
-        idx = data.find(sep)
-        if idx >= 0:
-            return data[:idx], data[idx + len(sep):]
-    return data, b""
-
-
-def _request_line(head: bytes) -> tuple[str, str] | None:
-    """(метод, цель) из первой строки запроса; None - строка негодна."""
-    line = head.split(b"\n", 1)[0].rstrip(b"\r")
-    try:
-        parts = line.decode("ascii").split(" ")
-    except UnicodeDecodeError:
-        return None
-    if len(parts) != 3 or not parts[2].startswith("HTTP/1."):
-        return None
-    return parts[0], parts[1]
-
-
-def _headers_of(head: bytes) -> dict[str, str] | None:
-    """Заголовки запроса (имена в нижнем регистре); повтор имени или мусор - None."""
-    out: dict[str, str] = {}
-    try:
-        lines = head.decode("ascii").replace("\r\n", "\n").split("\n")[1:]
-    except UnicodeDecodeError:
-        return None
-    for line in lines:
-        name, sep, value = line.partition(":")
-        name = name.strip().lower()
-        if not sep or not name:
-            return None
-        if name in out:
-            return None
-        out[name] = value.strip()
-    return out
-
-
-def _read_body(tls: ssl.SSLSocket, first: bytes, length: int, started: float) -> bytes | None:
-    """Дочитывает тело до ``length`` байт в пределах срока соединения; None - не вышло."""
-    body = first[:length]
-    while len(body) < length:
-        remaining = CONNECTION_TIMEOUT - (time.monotonic() - started)
-        if remaining <= 0:
-            return None
-        tls.settimeout(remaining)
-        chunk = tls.recv(min(RECV_STEP, length - len(body)))
-        if not chunk:
-            return None
-        body += chunk
-    return body
-
-
-def _safe_location(value: object) -> str | None:
-    """Адрес для 303: https, без пробелов, управляющих и не-ASCII символов; иначе None."""
-    if not isinstance(value, str) or not value.startswith("https://") or len(value) > MAX_HEAD:
-        return None
-    if any(c <= " " or c >= "\x7f" for c in value):
-        return None
-    return value
-
-
-def _form_reply(srv: _Server, tls: ssl.SSLSocket, head_data: bytes, started: float,
-                conn_id: int) -> bytes | None:
-    """Ответ на запрос к форме либо None, если запрос не к форме (идёт обычным путём).
-
-    К форме относится только запрос с целью, ТОЧНО равной ``form.path`` (без запроса и
-    фрагмента). GET отдаёт форму, POST - проверка и сохранение; сгоревший путь - 404.
-    """
-    form = srv.form
-    assert form is not None
-    head, rest = _split_head(head_data)
-    line = _request_line(head)
-    if line is None or line[1] != form.path:
-        return None
-    method = line[0]
-    if method not in ("GET", "POST") or srv.form_burned or srv.closed:
-        return _response("404 Not Found", PAGE_NOT_FOUND, "text/plain; charset=utf-8")
-    try:
-        if method == "GET":
-            return _form_response("200 OK", form.page(False), hosts=form.redirect_hosts)
-        return _form_post(srv, form, tls, head, rest, started, conn_id)
-    except (OSError, ssl.SSLError):
-        raise
-    except Exception as exc:  # ошибка вызывающего не должна вешать ожидание
-        log.error("обработчик формы упал: %s", type(exc).__name__)
-        return _form_status("500 Internal Server Error")
-
-
-def _form_post(srv: _Server, form: FormRoute, tls: ssl.SSLSocket, head: bytes, rest: bytes,
-               started: float, conn_id: int) -> bytes:
-    """POST формы: проверка заголовков и размера, чтение тела, submit, 303 или форма с ошибкой."""
-    headers = _headers_of(head)
-    if headers is None or "transfer-encoding" in headers:
-        return _form_status("400 Bad Request")
-    if headers.get("content-type", "").split(";")[0].strip().lower() != FORM_CONTENT_TYPE:
-        return _form_status("415 Unsupported Media Type")
-    length_text = headers.get("content-length", "")
-    if not length_text.isascii() or not length_text.isdigit():
-        return _form_status("411 Length Required")
-    length = int(length_text)
-    if length > MAX_FORM_BODY:
-        return _form_status("413 Payload Too Large")
-    body = _read_body(tls, rest, length, started)
-    if body is None:
-        return _form_status("400 Bad Request")
-    try:
-        fields = parse_qs(body.decode("ascii"), keep_blank_values=True,
-                          max_num_fields=MAX_QUERY_FIELDS)
-    except (UnicodeDecodeError, ValueError):
-        return _form_response("200 OK", form.page(True), hosts=form.redirect_hosts)
-    srv.set_busy(conn_id, True)  # запись секрета не обрывается sweep
-    with srv.form_lock:
-        if srv.form_burned or srv.closed:
-            return _response("404 Not Found", PAGE_NOT_FOUND, "text/plain; charset=utf-8")
-        target = form.submit(fields)
-        if target is None:
-            return _form_response("200 OK", form.page(True), hosts=form.redirect_hosts)
-        location = _safe_location(target)
-        if location is None:
-            log.error("адрес перехода формы отвергнут")
-            return _form_status("500 Internal Server Error")
-        srv.form_burned = True
-    return _form_response(STATUS_SEE_OTHER, b"", location=location,
-                          hosts=form.redirect_hosts)
-
-
 def _serve_connection(srv: _Server, conn: socket.socket, conn_id: int) -> None:
     """Обслуживает одно соединение в своём потоке; любые ошибки гасятся здесь."""
     started = time.monotonic()
@@ -618,12 +425,6 @@ def _serve_connection(srv: _Server, conn: socket.socket, conn_id: int) -> None:
         head = _read_head(tls, started)
         if head is None:
             return
-        if srv.form is not None:
-            reply = _form_reply(srv, tls, head, started, conn_id)
-            if reply is not None:  # запрос к форме: итог ожидания она не завершает
-                srv.set_busy(conn_id, True, sending=True)
-                tls.sendall(reply)
-                return
         parsed = _parse(head)
         if parsed is not None and parsed[0] == srv.path:
             page = _decide(srv, conn_id, parsed[1])
@@ -648,7 +449,7 @@ def _serve_connection(srv: _Server, conn: socket.socket, conn_id: int) -> None:
 
 
 def serve_once(listener: socket.socket, cert: Any, path: str, handler: Handler,
-               deadline: float, form: FormRoute | None = None) -> str:
+               deadline: float) -> str:
     """Ждёт один верный возврат на уже открытом порту и закрывает порт.
 
     Принимает только GET точного `path`; всё остальное получает обычный 404 и ожидание
@@ -662,10 +463,6 @@ def serve_once(listener: socket.socket, cert: Any, path: str, handler: Handler,
             (False, ...) — запрос чужой, ждём дальше. Исключение обработчика завершает
             ожидание страницей «Не получилось» и пробрасывается наружу.
         deadline: момент окончания по time.monotonic() (абсолютный, не длительность).
-        form: необязательная форма ввода на своём одноразовом пути (``FormRoute``): GET и POST
-            только на точный ``form.path``, после успешного POST путь отвечает 404. Форма итог
-            ожидания не завершает: он по-прежнему приходит от ``handler``. Без ``form``
-            поведение прежнее.
 
     Returns:
         "done" — возврат обработан; "timeout" — время вышло.
@@ -675,7 +472,7 @@ def serve_once(listener: socket.socket, cert: Any, path: str, handler: Handler,
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(str(cert.cert), str(cert.key))
-        srv = _Server(ctx, path, handler, form)
+        srv = _Server(ctx, path, handler)
         listener.settimeout(ACCEPT_TICK)
         while not srv.done.is_set() and time.monotonic() < deadline:
             try:
