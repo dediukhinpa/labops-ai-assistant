@@ -103,7 +103,9 @@ choose between two.
 ## Never say it cannot be connected
 
 There is always another way. Never answer "it cannot be connected", "impossible", "not supported"
-or the like, on either harness, for any service.
+or the like, on either harness, for any service. Do not open with what does not work either (no
+"напрямую нельзя", "не получится", "не могу подключить", "к сожалению"): start with the way, for
+example "Apple Calendar подключу через Google Календарь:", then what will work and what will not.
 
 - The ways come ONLY from the script: the `ways` field of `find` / `link` / `status`, or the
   command `ways "<name>"` (run it when a way did not work out or the person refused it). Never
