@@ -1,6 +1,12 @@
 ---
 name: connect-service
-description: Use when a person asks to connect an external service to the agent - calendar, mail, notes, chat, tasks, files, CRM - for example "подключи календарь", "подключи Notion", "подключи почту Gmail", "добавь мой Google Drive", "connect my calendar", "connect Notion", "link my Gmail", "hook up Slack". Finds the service, gets a connection link for the person, waits for the connection in a separate process and reports the result in the same chat. Also disconnects or shares a direct connection, but only when the person explicitly asks for it in this conversation; never reconnects a working connection on its own.
+description: Use when a person asks to connect an external service to the agent - calendar, mail,
+notes, chat, tasks, files, CRM - for example "подключи календарь", "подключи Notion", "подключи
+почту Gmail", "добавь мой Google Drive", "connect my calendar", "connect Notion", "link my Gmail",
+"hook up Slack". Finds the service, gets a connection link for the person, waits for the connection
+in a separate process and reports the result in the same chat. Also disconnects or shares a direct
+connection, but only when the person explicitly asks for it in this conversation; never reconnects a
+working connection on its own.
 ---
 
 # Connecting an external service by link
@@ -23,12 +29,16 @@ The `link` command may take up to two minutes (it prepares the connection): give
    - `connected` -> already connected: do not send a link, make ONE safe read-only call to the
      service and tell the person what you see.
    - `found` -> `link "<name>" --chat-id <chat_id from the message>`.
+   - an answer with `matched_as` -> the requested service is known on this harness under
+     another name (for example "iCloud Calendar" for "Apple Calendar"): it IS the requested
+     service; handle its status as usual and never offer other ways for it.
    - `similar` -> do NOT present it as the requested service. Name the options in words with
      the developer and ask which one is meant. No menus, no buttons.
    - `other_way` -> this service connects another way on this agent: follow "Never say it
      cannot be connected" below.
    - `not_found` -> the answer has `ways`: follow "Never say it cannot be connected" below. Do not
-     suggest registering a developer app, API keys or passwords. For Claude the output may also
+     suggest registering a developer app or API keys except through the `own_app_api` way
+     below, and never passwords. For Claude the output may also
      contain a hint: if you can find the official MCP address on the service's own site, repeat
      with `--url` first.
 3. **Handle the `link` status.**
@@ -37,10 +47,12 @@ The `link` command may take up to two minutes (it prepares the connection): give
      then check with `status`.
    - `connected` -> already connected: no link, make the read-only call (see above).
    - `similar` / `not_found` -> as in step 2.
-   - `unavailable` -> no link now; the answer has `ways`: follow "Never say it cannot be
-     connected" below.
+   - `unavailable` -> no link now. If the service is known (`service` is filled) and the note
+     says it is busy or temporary, first offer to try again a bit later. If the answer has
+     `ways` and the person does not want to wait, follow "Never say it cannot be connected".
    - `error` (or a failed command) -> one short honest message, offer to try again later; no
-     technical details.
+     technical details. If it fails again or the person does not want to wait, run
+     `ways "<name>"` and offer its first way.
    Send the link as ONE short message in the person's language: what is being connected and
    the link. The link is plain text, the whole address on its own line, no formatting, never
    shortened. Do not ask them to write "done".
@@ -53,7 +65,8 @@ The `link` command may take up to two minutes (it prepares the connection): give
    arrives in this chat as a new message from the connect service (also when the link was
    asked for from two chats: each chat gets it):
    - connected: (for a direct connection the tools are `<key>__<tool>` of the server
-     `connect`; they are already there) make ONE safe read-only call, check that it answers, write one short message
+     `connect`; they are already there) make ONE safe read-only call, check that it answers, write
+     one short message
      "connected" with what you see (no excess content); if it failed, say so honestly. If the
      message says only part of the service is connected and another link is needed, say that
      and offer to send the next link (run `link` again);
@@ -107,7 +120,8 @@ or the like, on either harness, for any service. Do not open with what does not 
 "напрямую нельзя", "не получится", "не могу подключить", "к сожалению"): start with the way, for
 example "Apple Calendar подключу через Google Календарь:", then what will work and what will not.
 
-- The ways come ONLY from the script (the one exception is the research of `own_app_api` below): the `ways` field of `find` / `link` / `status`, or the
+- The ways come ONLY from the script (the one exception is the research of `own_app_api` below): the
+  `ways` field of `find` / `link` / `status`, or the
   command `ways "<name>"` (run it when a way did not work out or the person refused it). Never
   invent steps, menus, apps or services that are not in that answer. Retell its texts in the
   person's language, simply, without technical words.
@@ -148,7 +162,10 @@ example "Apple Calendar подключу через Google Календарь:",
       секреты и ключи в чат не присылайте.
       Это из официальной документации <сервиса>, сам я не проверял. Продолжаем?
   Say honestly what you did not check: "нашёл в документации вот это, сам не проверял". If you
-  found nothing official, say so and go to `ask_owner`. Never invent links, menus or steps, never
+  found nothing official, say so and go to `ask_owner`. Links in your message: ONLY pages on the
+  service's own domain (for WHOOP: whoop.com and its subdomains). Do not show or retell anything
+  from forums, catalogs or other sites, and if your search tool adds a list of sources, keep in it
+  only the service's own pages. Never invent links, menus or steps, never
   take steps from forums or other sites, never ask for keys, secrets or passwords in chat, and
   never start the registration for them. If the person wants to go on, run `ways "<name>"
   --note-owner --source "<the official documentation link>"` and tell them the request with

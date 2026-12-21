@@ -445,7 +445,8 @@ did not work out. A service without an entry gets a similar service that connect
 developer app" way (the agent itself looks up the service's official documentation for an API
 with the person's own app or key, and tells what would work, the steps in the developer account
 and the checks needed, with official links only and saying what it did not verify; it never asks
-for keys or secrets in chat); or "pass it to the owner": `ways "<name>" --note-owner` writes the service name (no message text, no chat id) to
+for keys or secrets in chat); or "pass it to the owner": `ways "<name>" --note-owner` writes the
+service name (no message text, no chat id) to
 `<workspace>/state/connect-service/wanted.jsonl` (with `--source`, also the official
 documentation link found), once per day per name.
 
