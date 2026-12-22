@@ -9,6 +9,11 @@
 
 Heavy work -> subagents. Architecture and review -> main agent.
 
+Every request re-sends the whole context, so subagents must not copy it:
+
+- Never fork the conversation. Start a fresh subagent with a short, complete brief.
+- Run parallel subagents only for independent parts of a task, two by default.
+
 ## Pipelines
 
 | Pipeline | Steps |
