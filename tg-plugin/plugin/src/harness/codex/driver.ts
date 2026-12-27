@@ -1909,7 +1909,7 @@ export class CodexDriver {
     this.persistQueue()
     this.deps.log.info('codex stop requested', { chat_id: chatId, dropped: dropped.length })
     // Сначала пауза цели: после прерывания сервер начал бы её следующий ход.
-    const goalNotice = this.goals.running || this.goals.serverActive ? await this.goals.stopByHuman() : undefined
+    const goalNotice = this.goals.stoppable ? await this.goals.stopByHuman() : undefined
     if (goalNotice !== undefined && this.active !== undefined && !this.active.silent) this.active.stopped = true
     await this.interrupt()
     if (goalNotice !== undefined) await this.safeDeliver(chatId, goalNotice)
@@ -2641,7 +2641,7 @@ export class CodexDriver {
       last_user_message:
         turn.inputs.length > 0
           ? turn.inputs.map(q => diaryText(q.text)).join('\n')
-          : this.goals.diaryPrompt(),
+          : this.goals.diaryPrompt(turn.goal === true),
     })
   }
 

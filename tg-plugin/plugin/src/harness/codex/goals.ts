@@ -79,6 +79,8 @@ interface GoalRecord {
 
 interface GoalFile {
   goal?: GoalRecord
+  /** Цель закончилась или встала, а человеку об этом ещё не сказано. */
+  outcome?: GoalStatus
   /** Чат последнего сообщения человека: туда идёт ход, начатый сервером не ради цели. */
   lastChatId?: string
 }
@@ -204,6 +206,11 @@ export class GoalController {
     return this.goal?.want === 'run'
   }
 
+  /** /stop касается цели: она в работе, ждёт ответа или прошлая пауза не дошла до сервера. */
+  get stoppable(): boolean {
+    return this.running || this.serverActive || this.pauseLost || this.goal?.awaitingAnswer === true
+  }
+
   /** Сервер сам начнёт следующий ход. */
   get serverActive(): boolean {
     return this.goal?.status === 'active' && this.goal.threadId === this.deps.threadId()
@@ -243,12 +250,14 @@ export class GoalController {
 
   /** Человек только что остановил цель, а сервер успел начать ещё один ход. */
   justStopped(): boolean {
+    if (this.pauseLost && this.goal?.want === 'stop') return true
     return this.stoppedAt > 0 && this.deps.now() - this.stoppedAt < GOAL_STOP_RACE_MS
   }
 
   /** Что записать в дневник как запрос хода, который начал сервер. */
-  diaryPrompt(): string {
-    return this.goal === undefined ? '[ход без сообщения]' : `[цель] ${preview(this.goal.objective)}`
+  diaryPrompt(goalTurn: boolean): string {
+    if (!goalTurn || this.goal === undefined) return '[ход без сообщения]'
+    return `[цель] ${preview(this.goal.objective)}`
   }
 
   // ── уведомления сервера ───────────────────────────────────────────
@@ -302,10 +311,10 @@ export class GoalController {
       known.status = next
       if (next === 'complete' || next === 'budgetLimited' || next === 'usageLimited') {
         known.want = 'stop'
-        this.outcome = next
+        this.setOutcome(next)
       } else if (next === 'blocked') {
         // Сервер ставит blocked и на упавший ход; что это было, решит конец хода.
-        this.outcome = next
+        this.setOutcome(next)
       }
     }
     this.save()
@@ -318,7 +327,7 @@ export class GoalController {
     const budget = own > 0 ? Math.min(own, this.deps.budgetTokens) : this.deps.budgetTokens
     this.goal = this.newRecord(threadId, chatId, String(server.objective ?? ''), budget)
     this.goal.status = 'active'
-    this.outcome = undefined
+    this.setOutcome(undefined)
     this.failures = 0
     this.save()
     this.deps.log.info('codex goal created by the model', { thread_id: threadId, budget })
@@ -395,9 +404,10 @@ export class GoalController {
    */
   async stopByHuman(): Promise<string | undefined> {
     const g = this.goal
-    // Прошлая пауза могла не дойти до сервера: тогда /stop повторяет её.
-    if (g === undefined || (g.want !== 'run' && !this.pauseLost)) return undefined
+    if (g === undefined || !this.stoppable) return undefined
     g.want = 'stop'
+    // После /stop обычное сообщение — просто разговор, а не ответ на вопрос цели.
+    g.awaitingAnswer = false
     this.stoppedAt = this.deps.now()
     this.save()
     const paused = await this.change(() => this.pauseNow('user'))
@@ -418,10 +428,12 @@ export class GoalController {
     const own = end.alreadySent ? '' : end.finalText.trim()
     const g = this.goal
     const outcome = this.outcome
-    this.outcome = undefined
+    this.setOutcome(undefined)
     this.clearOpen()
     if (end.goalTurn) this.failures = 0
     if (end.status === 'interrupted') {
+      if (g !== undefined && outcome === 'budgetLimited') return this.budgetText(g, '')
+      if (g !== undefined && outcome === 'complete') return `✅ Цель выполнена. ${this.spentText(g)}`
       // Ход цели прервал не человек (сторож зависания): сервер сам её уже не продолжит.
       if (end.goalTurn && g !== undefined && g.want === 'run') {
         this.stopGoal(g)
@@ -460,7 +472,7 @@ export class GoalController {
   onUsageLimit(): string {
     const g = this.goal
     const affected = g !== undefined && (g.want === 'run' || this.outcome === 'usageLimited')
-    this.outcome = undefined
+    this.setOutcome(undefined)
     this.clearOpen()
     if (!affected) return ''
     this.stopGoal(g)
@@ -470,7 +482,7 @@ export class GoalController {
   /** Ход цели упал на временном сбое, драйвер повторит его после паузы. */
   onTransientFailure(goalTurn: boolean): void {
     if (goalTurn) this.failures += 1
-    this.outcome = undefined
+    this.setOutcome(undefined)
     this.clearOpen()
   }
 
@@ -484,7 +496,7 @@ export class GoalController {
     const outcome = this.outcome
     // blocked поставил сервер из-за этого же сбоя, хотя ход мог начать и человек.
     const affected = g !== undefined && (goalTurn || outcome === 'blocked')
-    this.outcome = undefined
+    this.setOutcome(undefined)
     this.clearOpen()
     // Бюджет кончился в этом же ходе: человек должен узнать и об этом.
     if (g !== undefined && outcome === 'budgetLimited') return this.budgetText(g, '')
@@ -551,7 +563,7 @@ export class GoalController {
       // Выполненная цель на сервере осталась бы с прежним расходом.
       if (old !== undefined) await this.clearOnServer('automatic')
       this.goal = this.newRecord(threadId, chatId, objective, budget)
-      this.outcome = undefined
+      this.setOutcome(undefined)
       this.failures = 0
       this.stoppedAt = 0
       try {
@@ -603,11 +615,12 @@ export class GoalController {
   private async pauseCommand(): Promise<string> {
     const g = this.goal
     if (g === undefined || g.status === 'complete') return 'Активной цели нет.'
-    if (g.want !== 'run') return `Цель уже на паузе. ${HOW_TO_RESUME}`
+    if (!this.stoppable) return `Цель уже на паузе. ${HOW_TO_RESUME}`
     g.want = 'stop'
+    g.awaitingAnswer = false
     this.save()
-    if (!(await this.change(() => this.pauseNow('user')))) {
-      this.pauseLost = true
+    this.pauseLost = !(await this.change(() => this.pauseNow('user')))
+    if (this.pauseLost) {
       return '⚠️ Не удалось поставить цель на паузу. Пришлите /stop.'
     }
     return `⏸ Цель на паузе. Начатый шаг закончится, новых не будет.\n${HOW_TO_RESUME}`
@@ -634,9 +647,10 @@ export class GoalController {
     g.awaitingAnswer = false
     g.open = []
     g.want = 'run'
+    this.pauseLost = false
     this.failures = 0
     this.stoppedAt = 0
-    this.outcome = undefined
+    this.setOutcome(undefined)
     try {
       await this.change(() =>
         this.set({ status: 'active', tokenBudget: g.tokenBudget - g.uncounted, origin: 'user' }),
@@ -679,11 +693,15 @@ export class GoalController {
     g.tokensUsed = num(server.tokensUsed)
     g.timeUsedSeconds = num(server.timeUsedSeconds)
     g.status = server.status === 'active' ? 'paused' : (server.status as GoalStatus)
-    if (g.status === 'complete' || g.status === 'budgetLimited' || g.status === 'usageLimited') g.want = 'stop'
+    const ended = g.status === 'complete' || g.status === 'budgetLimited' || g.status === 'usageLimited'
+    const untold = ended && (g.want === 'run' || this.outcome !== undefined)
+    if (ended) g.want = 'stop'
+    this.setOutcome(undefined)
     const open = g.open
     g.open = []
     if (open.length > 0) g.want = 'stop'
     this.save()
+    if (untold) return { chatId: g.chatId, text: this.endedBeforeRestart(g) }
     if (open.length === 0) return undefined
     return {
       chatId: g.chatId,
@@ -691,6 +709,16 @@ export class GoalController {
         `⏸ Цель на паузе: агент перезапустился посреди действия (${summarizeActions(open)}), и я не ` +
         `знаю, завершилось ли оно. Проверьте результат. ${HOW_TO_RESUME}`,
     }
+  }
+
+  /** Цель закончилась перед самым перезапуском: итоговый текст хода пропал, сказать об этом нужно. */
+  private endedBeforeRestart(g: GoalRecord): string {
+    if (g.status === 'budgetLimited') return this.budgetText(g, '')
+    if (g.status === 'usageLimited') return `⏸ Лимит подписки исчерпан, цель на паузе. ${HOW_TO_RESUME}`
+    return (
+      `✅ Цель выполнена: «${preview(g.objective)}». ${this.spentText(g)}\n` +
+      'Агент перезапустился раньше, чем прислал итог. Спросите о результате обычным сообщением.'
+    )
   }
 
   /** Незавершённая цель есть на сервере, а у драйвера о ней записи нет: решает человек. */
@@ -904,6 +932,12 @@ export class GoalController {
     return run
   }
 
+  private setOutcome(outcome: GoalStatus | undefined): void {
+    if (this.outcome === outcome) return
+    this.outcome = outcome
+    this.save()
+  }
+
   private clearOpen(): void {
     if (this.goal === undefined || this.goal.open.length === 0) return
     this.goal.open = []
@@ -916,8 +950,9 @@ export class GoalController {
   }
 
   private drop(): void {
+    this.pauseLost = false
     this.goal = undefined
-    this.outcome = undefined
+    this.setOutcome(undefined)
     this.save()
   }
 
@@ -947,6 +982,7 @@ export class GoalController {
       awaitingAnswer: g.awaitingAnswer === true,
       open: Array.isArray(g.open) ? g.open.map(String) : [],
     }
+    if (typeof data.outcome === 'string' && GOAL_STATUSES.has(data.outcome)) this.outcome = data.outcome
   }
 
   private save(): void {
@@ -959,6 +995,7 @@ export class GoalController {
       mkdirSync(dirname(stateFile), { recursive: true })
       const data: GoalFile = {
         ...(this.goal !== undefined ? { goal: this.goal } : {}),
+        ...(this.goal !== undefined && this.outcome !== undefined ? { outcome: this.outcome } : {}),
         ...(this.lastChat !== '' ? { lastChatId: this.lastChat } : {}),
       }
       const tmp = `${stateFile}.tmp`
