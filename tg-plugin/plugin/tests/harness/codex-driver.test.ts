@@ -1040,10 +1040,22 @@ describe('доставка хотя бы раз', () => {
     const second = setup({ dir: first.dir, saved: 'thr-new' })
     await second.driver.start()
     await tick()
+    // Сначала вход прерванного хода (он ничего не успел сделать), затем очередь.
+    expect(JSON.stringify(second.server.requests('turn/start')[0]!.params)).toContain('идёт ход')
+    second.server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: 'turn-1', status: 'completed', items: [] },
+    })
+    await tick()
     const starts = second.server.requests('turn/start')
-    expect(starts).toHaveLength(1)
-    expect(JSON.stringify(starts[0]!.params)).toContain('ждёт в очереди')
-    expect(second.rec.reads).toEqual([{ chatId: '99', messageId: 2 }])
+    expect(starts).toHaveLength(2)
+    expect(JSON.stringify(starts[1]!.params)).toContain('ждёт в очереди')
+    expect(second.rec.reads.at(-1)).toEqual({ chatId: '99', messageId: 2 })
+    second.server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: 'turn-2', status: 'completed', items: [] },
+    })
+    await tick()
     // Взят ходом — из файла очереди ушёл.
     expect(existsSync(queueFile)).toBe(false)
   })
@@ -1331,8 +1343,6 @@ describe('лимит использования: чистые функции', (
   test('реальный текст ChatGPT и прочие формулировки — лимит', () => {
     const limits = [
       "You've hit your usage limit. Upgrade to Pro or try again at 5:49 PM.",
-      'rate limit exceeded',
-      'Too Many Requests',
       'quota exceeded',
       'please try again in 20 minutes',
     ]
@@ -1340,7 +1350,7 @@ describe('лимит использования: чистые функции', (
   })
 
   test('обычные ошибки — не лимит', () => {
-    for (const m of ['boom', 'внутренняя ошибка', 'connection reset', '']) {
+    for (const m of ['boom', 'внутренняя ошибка', 'connection reset', 'rate limit exceeded', 'Too Many Requests', '']) {
       expect(isUsageLimitError(m)).toBe(false)
     }
   })
