@@ -382,6 +382,19 @@ describe('дописка в пути', () => {
     expect(server.inputOf(1)).not.toContain('И второе')
   })
 
+  test('исход действия неизвестен: непрочитанная дописка идёт новым ходом и в дневник прошлого не пишется', async () => {
+    const { driver, server, memory } = await setup()
+    await driver.deliver(say('Отправь письмо'))
+    await tick()
+    server.item('started', MAIL)
+    await driver.deliver(say('И посчитай итог'))
+    await tick()
+    server.end('failed', OVERLOADED)
+    await afterPause()
+    expect(server.inputOf(1)).toContain('И посчитай итог')
+    expect(memory[0]!.last_user_message).toBe('Отправь письмо')
+  })
+
   test('перезапуск после действия: непрочитанная дописка уходит обычным входом', async () => {
     const first = await setup()
     await first.driver.deliver(say('Отправь письмо'))
@@ -543,6 +556,22 @@ describe('/stop', () => {
     await tick()
     expect(server.inputOf(1)).toContain('Новое')
     expect(server.inputOf(1)).not.toContain('Ждёт')
+  })
+
+  test('сообщение сразу после /stop — новое задание, а не дописка в прерываемый ход', async () => {
+    for (const mode of ['ok', 'refuse'] as const) {
+      const { driver, server } = await setup()
+      server.steerMode = mode
+      await driver.deliver(say('Долгое'))
+      await tick()
+      await driver.deliver(STOP)
+      await driver.deliver(say('Новое задание'))
+      expect(server.calls('turn/steer')).toHaveLength(0)
+      server.end('interrupted')
+      await tick()
+      expect(server.inputOf(1)).toContain('Новое задание')
+      expect(server.inputOf(1)).not.toContain('Долгое')
+    }
   })
 
   test('снимает отложенный повтор; задача доски остаётся', async () => {

@@ -146,6 +146,9 @@ export interface ActionChange {
 /** Субагент ещё работает: его действия идут в чужой нити, и их исход нам не виден. */
 const AGENT_RUNNING: ReadonlySet<string> = new Set(['pendingInit', 'running'])
 
+/** Виды subAgentActivity, после которых субагент больше не работает. */
+const AGENT_FINISHED_ACTIVITY: ReadonlySet<string> = new Set(['completed', 'interrupted'])
+
 /**
  * Что элемент нити меняет в списке действий хода.
  *
@@ -156,6 +159,10 @@ const AGENT_RUNNING: ReadonlySet<string> = new Set(['pendingInit', 'running'])
  * @param completed Элемент завершён.
  */
 export function actionsOf(item: Record<string, unknown>, completed: boolean): ActionChange[] {
+  if (item.type === 'subAgentActivity') {
+    if (!AGENT_FINISHED_ACTIVITY.has(String(item.kind))) return []
+    return [{ id: `agent:${String(item.agentThreadId)}`, label: 'субагент', done: true }]
+  }
   const label = actionLabel(item)
   if (label === undefined) return []
   const id = String(item.id)

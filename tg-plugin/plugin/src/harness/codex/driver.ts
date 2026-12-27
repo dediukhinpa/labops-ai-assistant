@@ -473,6 +473,8 @@ interface ActiveTurn {
   cutOff: Set<string>
   /** Дописки в пути (turn/steer без ответа): конец хода разбирается после них. */
   steers: Set<Promise<boolean>>
+  /** Входы этих дописок: судьбу каждого решает ответ на turn/steer. */
+  steering: Set<QueuedInput>
   /** Идёт разбор ждущих дописок: второй разбор отправил бы те же сообщения ещё раз. */
   steeringQueue: boolean
   /** Ход закончился, итог разбирается: новых дописок не принимает. */
@@ -1026,6 +1028,8 @@ export class CodexDriver {
     }
     if (this.active === turn) {
       this.active = undefined
+      // Дописку без ответа вернёт в очередь её отправитель, когда соединение закроется.
+      turn.inputs = turn.inputs.filter(q => !turn.steering.has(q))
       if (!turn.stopped) await this.requeueOrAsk(turn)
       else for (const q of turn.inputs) q.handle?.ack()
     }
@@ -1053,8 +1057,11 @@ export class CodexDriver {
     const trace = this.traceOf(turn)
     if (trace.open.length > 0) {
       // Дописку, которую модель не видела, терять нельзя: она уйдёт обычным новым ходом.
-      for (const q of turn.inputs) if (!turn.unseen.has(q)) settleFailed(q)
-      this.queue.unshift(...[...turn.unseen].map(q => ({ ...q, messageId: undefined })))
+      const unseen = turn.inputs.filter(q => turn.unseen.has(q))
+      turn.inputs = turn.inputs.filter(q => !turn.unseen.has(q))
+      turn.messageIds = turn.messageIds.filter(id => !unseen.some(q => q.messageId === id))
+      for (const q of turn.inputs) settleFailed(q)
+      this.queue.unshift(...unseen)
       this.persistQueue()
       this.deps.log.warn('codex turn not replayed: action outcome unknown', { turn_id: turn.id, open: trace.open })
       await this.deliverFrom(turn, uncertainNotice(trace))
@@ -1207,6 +1214,8 @@ export class CodexDriver {
     // Вход с обновлением инструментов вдогонку не идёт: сперва перезапуск между ходами.
     const joinable =
       this.active?.silent === false &&
+      // После /stop сообщение человека — новое задание: в прерываемый ход его не дописываем.
+      !this.active.stopped &&
       // Задача с доски или webhook идёт своим ходом, в разговор человека не вливается.
       input.human &&
       input.silent !== true &&
@@ -1584,10 +1593,14 @@ export class CodexDriver {
   private steer(turn: ActiveTurn, input: QueuedInput): Promise<boolean> {
     turn.inputs.push(input)
     turn.unseen.add(input)
+    turn.steering.add(input)
     this.persistQueue()
     const sent = this.sendSteer(turn, input)
     turn.steers.add(sent)
-    void sent.finally(() => turn.steers.delete(sent))
+    void sent.finally(() => {
+      turn.steers.delete(sent)
+      turn.steering.delete(input)
+    })
     return sent
   }
 
@@ -1671,6 +1684,7 @@ export class CodexDriver {
       actions: new Map(),
       cutOff: new Set(),
       steers: new Set(),
+      steering: new Set(),
       steeringQueue: false,
       finishing: false,
       unseen: new Set(),
