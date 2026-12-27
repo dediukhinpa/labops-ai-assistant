@@ -1895,7 +1895,7 @@ describe('elicitation в драйвере', () => {
   })
 
   test('ожидание человека: обычные вызовы и другие запросы идут, сторож не прерывает, конец хода отменяет', async () => {
-    const { driver, server, rec, calls } = elicitSetup({ turnStallMs: 40, turnWatchMs: 5 })
+    const { driver, server, rec, calls } = elicitSetup({ turnStallMs: 400, turnWatchMs: 5 })
     await driver.start()
     await driver.deliver(msg('42', 'сделай', 1))
     await tick()
@@ -1917,8 +1917,9 @@ describe('elicitation в драйвере', () => {
       item: { type: 'mcpToolCall', id: 't1', server: 'brain', tool: 'recall', status: 'completed' },
     })
     await tick()
-    // Дольше предела молчания: ход не прерван.
-    await new Promise(r => setTimeout(r, 70))
+    // Дольше предела молчания: ход не прерван. Предел с запасом: под нагрузкой шаги до
+    // запроса к человеку сами занимают десятки миллисекунд.
+    await new Promise(r => setTimeout(r, 700))
     expect(server.requests('turn/interrupt')).toHaveLength(0)
     expect(server.responseTo('e1')).toBeUndefined()
     // Ход закончился: ответ хода доставлен, ожидание отменено, серверу — decline.
