@@ -38,7 +38,7 @@ const PAUSE_MS = 10
 const AUTO_START_MS = 1
 /** Сколько ждать, чтобы убедиться, что ничего не произошло, мс. */
 const QUIET_MS = 30
-const UNTIL_LIMIT_MS = 600
+const UNTIL_LIMIT_MS = 3_000
 const BUDGET = 100_000
 const SUMMARY = `## Незаконченное\nцель в работе, следующий шаг впереди. ${'.'.repeat(100)}`
 
@@ -84,6 +84,8 @@ class FakeServer implements LineTransport {
   autoStart = true
   /** thread/resume отвечает «нити нет». */
   threadLost = false
+  /** Служебный ход со сводкой сам не кончается: его завершает тест. */
+  holdHandoff = false
   /** Отказывать в goal/set, для которого функция вернула true. */
   refuseSet: (params: Record<string, unknown>) => boolean = () => false
   /** Задержка уведомления cleared после ответа на goal/clear, мс. */
@@ -166,7 +168,7 @@ class FakeServer implements LineTransport {
         const turn = this.newTurn(false, texts)
         this.reply(id, { turn: { id: turn.id } })
         // Служебный ход со сводкой перед сменой нити «модель» заканчивает сразу.
-        if (texts.join('').includes(HANDOFF_MARK)) this.end('completed', { text: SUMMARY })
+        if (texts.join('').includes(HANDOFF_MARK) && !this.holdHandoff) this.end('completed', { text: SUMMARY })
         return
       }
       case 'turn/steer': {
@@ -1324,5 +1326,111 @@ describe('окончание', () => {
     expect(t.server.started).toHaveLength(2)
     expect(t.server.goal.status).toBe('paused')
     expect(t.texts()).toContain('поставил на паузу')
+  })
+})
+
+describe('стыки: смена нити, перезапуск, сбои', () => {
+  test.each(['resume', 'Новая цель'])('G6: /goal %s во время смены нити — отказ, агент не виснет', async args => {
+    const t = await setup()
+    await t.begin()
+    await t.cmd(args === 'resume' ? 'pause' : 'clear')
+    if (t.server.current !== undefined) await t.finish('completed', { text: 'шаг' })
+    await quiet()
+    t.server.holdHandoff = true
+    const reset = t.driver.resetThread()
+    await until(() => t.server.current !== undefined, 'ход со сводкой')
+    const turns = t.server.started.length
+    expect(await t.cmd(args)).toContain('Повторите команду')
+    await t.finish('completed', { text: SUMMARY })
+    await reset
+    await quiet()
+    expect(t.driver.busy).toBe(false)
+    expect(t.server.started.length).toBe(turns)
+    t.server.holdHandoff = false
+    expect(await t.cmd(args)).toContain(args === 'resume' ? 'Продолжаю' : 'Цель принята')
+    await t.turnNo(turns + 1)
+  })
+
+  test('G5: исчерпанный бюджет при /reset сам не пополняется, /goal resume даёт порцию', async () => {
+    const t = await setup()
+    await t.begin()
+    await t.driver.prepareReset()
+    t.server.spend(BUDGET + 50_000)
+    await t.finish('completed', { text: 'шаг' })
+    await t.driver.resetThread()
+    await quiet()
+    expect(t.count('Бюджет цели исчерпан')).toBe(1)
+    expect(t.server.goal.status).toBe('paused')
+    expect(goalFile(t.dir).goal).toMatchObject({ want: 'stop', tokenBudget: 0 })
+    expect(await t.cmd('resume')).toContain('100 тыс.')
+    expect(t.server.goal.status).toBe('active')
+  })
+
+  test('G2c: смерть посреди действия и потеря нити — пауза и одно сообщение', async () => {
+    const first = await setup()
+    await first.begin()
+    first.server.item('started', MAIL)
+    await quiet()
+    first.server.autoStart = false
+    await first.driver.stop()
+    const server = new FakeServer()
+    server.threadLost = true
+    const next = await setup({ dir: first.dir, server })
+    await quiet()
+    expect(next.server.started).toHaveLength(0)
+    expect(next.count('посреди действия')).toBe(1)
+    expect(goalFile(next.dir).goal).toMatchObject({ want: 'stop', open: [] })
+  })
+
+  test('G7: blocked, перезапуск до конца хода — вопрос задан, ответ продолжает цель', async () => {
+    const first = await setup()
+    await first.begin()
+    first.server.modelStatus('blocked')
+    await quiet()
+    first.server.autoStart = false
+    await first.driver.stop()
+    const server = new FakeServer()
+    server.goals.set('thr', { ...first.server.goal })
+    const next = await setup({ dir: first.dir, server })
+    await quiet()
+    expect(server.started).toHaveLength(0)
+    expect(next.count('Работа над целью остановилась')).toBe(1)
+    await next.driver.deliver(say('Что мешает?'))
+    await next.turnNo(1)
+    await next.finish('completed', { text: 'Нужен был доступ, уже есть' })
+    await until(() => server.goal.status === 'active', 'цель снова в работе')
+  })
+
+  test('G5a: лимит на ходе цели закрывает статус и пишет дневник', async () => {
+    const t = await setup()
+    await t.begin()
+    await t.finish('failed', { error: LIMIT })
+    await quiet()
+    expect(t.status.map(s => s.hook_event_name)).toEqual(['UserPromptSubmit', 'Stop'])
+    expect(t.diary).toHaveLength(1)
+  })
+
+  test('G4: /stop в паузе повтора закрывает статус', async () => {
+    const t = await setup({ deps: { turnRetryPausesMs: [60_000] } })
+    await t.begin()
+    await t.finish('failed', { error: OVERLOADED })
+    await quiet()
+    await t.driver.deliver(STOP)
+    await quiet()
+    expect(t.status.filter(s => s.hook_event_name === 'Stop')).toHaveLength(1)
+  })
+
+  test('G5a: бюджет кончился в ходе с дописанным сообщением, ход упал — сказано один раз', async () => {
+    const t = await setup()
+    await t.begin()
+    await t.driver.deliver(say('и ещё вот это'))
+    await quiet()
+    t.server.spend(BUDGET + 1)
+    await t.finish('failed', { error: OVERLOADED })
+    await t.turnNo(2)
+    await t.finish('completed', { text: 'ответ' })
+    await quiet()
+    expect(t.count('Бюджет цели исчерпан')).toBe(1)
+    expect(t.count('ответ')).toBe(1)
   })
 })

@@ -1388,7 +1388,10 @@ export class CodexDriver {
       if (handle.touched.done.length > 0) input.resume = handle.touched
       if (handle.failures !== undefined && handle.failures > 0) input.attempts = handle.failures
     }
-    if (input.human && input.silent !== true) this.goals.onHumanInput(chatId)
+    // Подключение сервиса — не ответ на вопрос цели.
+    if (input.human && input.silent !== true && input.refreshTools !== true) {
+      this.goals.onHumanInput(chatId)
+    }
     // Ждём ответ на синхронный вопрос этого чата: сообщение человека — ответ, а не новый
     // ход/вход. Задача с доски и webhook ответом быть не могут.
     if (input.human && input.silent !== true && input.refreshTools !== true && this.pendingAsk !== undefined && this.pendingAsk.chatId === chatId) {
@@ -1522,6 +1525,12 @@ export class CodexDriver {
       }
       const summary = await this.requestSummary(reason)
       if (!(await this.untilReady())) throw new Error('driver is not ready')
+      // Цель могла ожить за время сводки (команда была уже в пути): в старой нити её не бросать.
+      await this.goals.hold()
+      if (this.active !== undefined) {
+        await this.participants.aborted(oldId)
+        return false
+      }
       if (summary === undefined && !this.mayChangeWithoutSummary(reason)) {
         await this.participants.aborted(oldId)
         return false
@@ -2170,6 +2179,12 @@ export class CodexDriver {
   /** Начать ход из очереди, если нить свободна. */
   private async pump(): Promise<void> {
     if (!this.ready || this.stopping || this.busy) return
+    // Цель остановили в паузе между её ходами: закрыть статус больше некому.
+    const statusChat = this.goalStatusChat
+    if (statusChat !== undefined && !this.goals.running) {
+      this.goalStatusChat = undefined
+      void this.emitStatus(stopHook(this.hookContext(statusChat)))
+    }
     if (this.queue.length === 0 && !this.goals.releasable) return
     if (!this.hookReady()) return
     // Действует лимит использования модели: ходы не стартуем, вход копится в очереди до авто-повтора.
@@ -2567,6 +2582,10 @@ export class CodexDriver {
       const failure = classifyTurnError(turnData.error)
       if (failure.kind === 'limit') {
         await this.handleUsageLimit(turn, message)
+        // У хода сервера входа нет, повтора не будет: закрыть его для человека и дневника.
+        if (turn.byServer === true && turn.inputs.length === 0) {
+          await this.closeTurn(turn, turn.lastAgentText)
+        }
         return
       }
       if (failure.kind === 'transient' && (await this.retryTransient(turn, message, failure.retryAfterMs))) return
@@ -2627,7 +2646,8 @@ export class CodexDriver {
   private async closeTurn(turn: ActiveTurn, finalText: string): Promise<void> {
     for (const messageId of turn.messageIds) this.markDone(turn.chatId, messageId)
     // Статус цели один на все её ходы подряд: он закрывается, когда следующего хода не будет.
-    const goalGoesOn = turn.goal && turn.inputs.length === 0 && this.goals.serverActive
+    const goalGoesOn =
+      turn.goal && turn.inputs.length === 0 && this.goals.serverActive && this.goals.running
     if (!goalGoesOn) {
       if (this.goalStatusChat === turn.chatId) this.goalStatusChat = undefined
       if (!turn.silent) await this.emitStatus(stopHook(this.hookContext(turn.chatId)))

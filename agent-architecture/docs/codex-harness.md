@@ -314,9 +314,9 @@ At the end, tell me what was broken.
 
 ### While a goal is running
 
-- **Your messages.** If a goal turn is running, the message is added to it and the answer comes
-  at the end of that turn. Between turns, the message gets a turn of its own. Then the goal goes
-  on.
+- **Your messages.** If a goal turn is running, a message from the chat that set the goal is added
+  to it and the answer comes at the end of that turn. A message from another chat, or one sent
+  between turns, gets a turn of its own. Then the goal goes on.
 - **Board tasks** and tasks from other agents: the goal is held, the task runs as a separate turn,
   and after the queue is empty the goal continues by itself.
 - **Intermediate steps are not sent.** You get the result, a question, or a message saying why

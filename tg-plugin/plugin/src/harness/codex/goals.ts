@@ -482,7 +482,8 @@ export class GoalController {
   /** Ход цели упал на временном сбое, драйвер повторит его после паузы. */
   onTransientFailure(goalTurn: boolean): void {
     if (goalTurn) this.failures += 1
-    this.setOutcome(undefined)
+    // Конец бюджета или цели сбой не отменяет: о нём скажет повторённый ход.
+    if (this.outcome !== 'budgetLimited' && this.outcome !== 'complete') this.setOutcome(undefined)
     this.clearOpen()
   }
 
@@ -500,6 +501,7 @@ export class GoalController {
     this.clearOpen()
     // Бюджет кончился в этом же ходе: человек должен узнать и об этом.
     if (g !== undefined && outcome === 'budgetLimited') return this.budgetText(g, '')
+    if (g !== undefined && outcome === 'complete') return `✅ Цель выполнена. ${this.spentText(g)}`
     if (!affected || g.want !== 'run') return ''
     this.failures = 0
     this.stopGoal(g)
@@ -531,6 +533,8 @@ export class GoalController {
       if (word === '') return await this.statusText()
       if (word === 'pause') return await this.pauseCommand()
       if (word === 'clear') return await this.clearCommand()
+      // Нить меняется: работа началась бы в старой, и её ходы остались бы без присмотра.
+      if (this.frozen) return 'Сейчас начинается новый разговор. Повторите команду через пару минут.'
       if (limited) return 'Сейчас исчерпан лимит подписки. Повторите команду, когда он вернётся.'
       if (word === 'resume') return await this.resumeCommand(chatId)
       return await this.setCommand(chatId, text)
@@ -682,7 +686,8 @@ export class GoalController {
     } catch (err) {
       // Цели выключены или app-server их не знает: сам он ход не начнёт.
       this.deps.log.info('codex goal state unavailable before resume', { error: errorText(err) })
-      return undefined
+      // Нити может уже не быть, но прерванное действие и незаданный вопрос записаны у нас.
+      return this.goal === undefined ? undefined : this.restartNotice(this.goal)
     }
     const g = this.goal
     if (typeof server.status !== 'string') {
@@ -693,21 +698,43 @@ export class GoalController {
     g.tokensUsed = num(server.tokensUsed)
     g.timeUsedSeconds = num(server.timeUsedSeconds)
     g.status = server.status === 'active' ? 'paused' : (server.status as GoalStatus)
-    const ended = g.status === 'complete' || g.status === 'budgetLimited' || g.status === 'usageLimited'
-    const untold = ended && (g.want === 'run' || this.outcome !== undefined)
-    if (ended) g.want = 'stop'
-    this.setOutcome(undefined)
-    const open = g.open
+    return this.restartNotice(g)
+  }
+
+  /**
+   * Что процесс не успел сказать или доделать до смерти. Записи разбираются один раз.
+   *
+   * @returns Сообщение человеку; undefined — цель может продолжаться.
+   */
+  private restartNotice(g: GoalRecord): { chatId: string; text: string } | undefined {
+    const { chatId, open } = g
+    const outcome = this.outcome
+    const ended =
+      g.status === 'complete' || g.status === 'budgetLimited' || g.status === 'usageLimited'
+    const untold = ended && (g.want === 'run' || outcome !== undefined)
+    // Запись blocked стирается, если его поставил временный сбой: осталась — ход не разобран.
+    const asked = outcome === 'blocked' && g.want === 'run'
+    if (ended || asked || open.length > 0) g.want = 'stop'
+    if (asked) g.awaitingAnswer = true
     g.open = []
-    if (open.length > 0) g.want = 'stop'
+    this.outcome = undefined
     this.save()
-    if (untold) return { chatId: g.chatId, text: this.endedBeforeRestart(g) }
-    if (open.length === 0) return undefined
+    if (untold) return { chatId, text: this.endedBeforeRestart(g) }
+    if (open.length > 0) {
+      return {
+        chatId,
+        text:
+          `⏸ Цель на паузе: агент перезапустился посреди действия (${summarizeActions(open)}), ` +
+          `и я не знаю, завершилось ли оно. Проверьте результат. ${HOW_TO_RESUME}`,
+      }
+    }
+    if (!asked) return undefined
     return {
-      chatId: g.chatId,
+      chatId,
       text:
-        `⏸ Цель на паузе: агент перезапустился посреди действия (${summarizeActions(open)}), и я не ` +
-        `знаю, завершилось ли оно. Проверьте результат. ${HOW_TO_RESUME}`,
+        `❓ Работа над целью остановилась: «${preview(g.objective)}». Агент перезапустился ` +
+        'раньше, чем объяснил, что мешает. Напишите обычным сообщением, и он ответит и ' +
+        'продолжит. Снять цель: /goal clear.',
     }
   }
 
@@ -755,8 +782,12 @@ export class GoalController {
     }
     const spent = this.spentHere(g)
     const left = g.tokenBudget - spent
-    // Бюджет на сервере обязан быть положительным; исчерпанный пополнит /goal resume.
-    const budget = left > 0 ? left : this.deps.budgetTokens
+    // Бюджет на сервере обязан быть положительным, но новую порцию разрешает только человек.
+    const exhausted = left <= 0
+    const budget = exhausted ? this.deps.budgetTokens : left
+    const interrupted = this.restartNotice(g)
+    const untold = exhausted && g.want === 'run'
+    if (exhausted) g.want = 'stop'
     try {
       await this.deps.request('thread/goal/set', {
         threadId,
@@ -777,7 +808,7 @@ export class GoalController {
       ...g,
       threadId,
       status: 'paused',
-      tokenBudget: budget,
+      tokenBudget: exhausted ? 0 : budget,
       tokensUsed: 0,
       uncounted: 0,
       spentBefore: g.spentBefore + spent,
@@ -785,7 +816,9 @@ export class GoalController {
       timeBefore: g.timeBefore + g.timeUsedSeconds,
     }
     this.save()
-    this.deps.log.info('codex goal carried to the new thread', { thread_id: threadId, budget })
+    this.deps.log.info('codex goal carried to the new thread', { thread_id: threadId, budget, exhausted })
+    if (interrupted !== undefined) await this.say(interrupted.chatId, interrupted.text)
+    if (untold) await this.say(g.chatId, this.budgetText(this.goal, ''))
   }
 
   /** Почему нить сейчас менять нельзя; undefined — можно. */
@@ -973,7 +1006,8 @@ export class GoalController {
       objective: g.objective,
       status: g.status as GoalStatus,
       want: g.want === 'run' ? 'run' : 'stop',
-      tokenBudget: num(g.tokenBudget) > 0 ? num(g.tokenBudget) : this.deps.budgetTokens,
+      // Ноль — исчерпан до переноса в эту нить: пополнит его /goal resume.
+      tokenBudget: typeof g.tokenBudget === 'number' ? num(g.tokenBudget) : this.deps.budgetTokens,
       tokensUsed: num(g.tokensUsed),
       uncounted: num(g.uncounted),
       spentBefore: num(g.spentBefore),
