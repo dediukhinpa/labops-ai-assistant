@@ -1284,8 +1284,10 @@ export class CodexDriver {
    * Ход упал из-за лимита использования модели: вернуть вход в очередь (без подтверждения),
    * один раз уведомить клиента (исходный текст ошибки + время авто-повтора) и запланировать
    * повтор после снятия лимита с запасом. Пока лимит действует, pump() ходы не стартует.
+   *
+   * @returns false — повтора не будет, ход уже закрыт (исход его действия неизвестен).
    */
-  private async handleUsageLimit(turn: ActiveTurn, message: string): Promise<void> {
+  private async handleUsageLimit(turn: ActiveTurn, message: string): Promise<boolean> {
     this.deps.log.warn('codex turn hit usage limit', { turn_id: turn.id, chat_id: turn.chatId })
     const delay = usageLimitRetryDelayMs(message, this.now(), {
       bufferMs: this.deps.limitRetryBufferMs ?? USAGE_LIMIT_RETRY_BUFFER_DEFAULT_MS,
@@ -1312,6 +1314,7 @@ export class CodexDriver {
           : `⚠️ Достигнут лимит использования модели.\n${message.trim()}`
       if (!turn.silent) void this.safeDeliver(turn.chatId, withGoalLine(text, goalLine))
     }
+    return requeued
   }
 
   /**
@@ -2655,9 +2658,9 @@ export class CodexDriver {
     if (!turn.silent && !turn.stopped && status === 'failed') {
       const failure = classifyTurnError(turnData.error)
       if (failure.kind === 'limit') {
-        await this.handleUsageLimit(turn, message)
+        const open = await this.handleUsageLimit(turn, message)
         // У хода сервера входа нет, повтора не будет: закрыть его для человека и дневника.
-        if (turn.byServer === true && turn.inputs.length === 0) {
+        if (open && turn.byServer === true && turn.inputs.length === 0) {
           await this.closeTurn(turn, turn.lastAgentText)
         }
         return

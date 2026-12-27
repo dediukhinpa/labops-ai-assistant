@@ -634,9 +634,10 @@ export class GoalController {
       return g.status === 'active' ? 'в работе' : 'в работе, сейчас ждёт своей очереди'
     }
     if (g.awaitingAnswer) return 'ждёт вашего ответа'
+    if (g.status === 'complete') return 'выполнена'
+    // После переноса в новую нить сервер знает только паузу, а бюджет уже кончился.
+    if (this.spentHere(g) >= g.tokenBudget) return 'на паузе, бюджет исчерпан'
     switch (g.status) {
-      case 'complete':
-        return 'выполнена'
       case 'budgetLimited':
         return 'на паузе, бюджет исчерпан'
       case 'usageLimited':

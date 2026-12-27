@@ -1362,6 +1362,7 @@ describe('стыки: смена нити, перезапуск, сбои', () =
     expect(t.count('Бюджет цели исчерпан')).toBe(1)
     expect(t.server.goal.status).toBe('paused')
     expect(goalFile(t.dir).goal).toMatchObject({ want: 'stop', tokenBudget: 0 })
+    expect(await t.cmd('')).toContain('бюджет исчерпан')
     expect(await t.cmd('resume')).toContain('100 тыс.')
     expect(t.server.goal.status).toBe('active')
   })
@@ -1407,6 +1408,17 @@ describe('стыки: смена нити, перезапуск, сбои', () =
     await t.finish('failed', { error: LIMIT })
     await quiet()
     expect(t.status.map(s => s.hook_event_name)).toEqual(['UserPromptSubmit', 'Stop'])
+    expect(t.diary).toHaveLength(1)
+  })
+
+  test('G5a: лимит посреди действия цели — ход закрывается один раз', async () => {
+    const t = await setup()
+    await t.begin()
+    t.server.item('started', MAIL)
+    await quiet()
+    await t.finish('failed', { error: LIMIT })
+    await quiet()
+    expect(t.status.filter(s => s.hook_event_name === 'Stop')).toHaveLength(1)
     expect(t.diary).toHaveLength(1)
   })
 
