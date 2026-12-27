@@ -250,6 +250,10 @@ export interface ResetWatchOptions {
   requestPath: string
   busy: () => boolean
   reset: () => Promise<void>
+  /** Заявка принята, простоя ещё нет: придержать то, что его не даёт. true — ждать до следующей проверки. */
+  prepare?: () => Promise<boolean>
+  /** Сброс отменён: вернуть придержанное. */
+  abort?: () => Promise<void>
   notify: (chatId: string, text: string) => Promise<void>
   log: Logger
   pollMs?: number
@@ -271,6 +275,7 @@ export async function serveResetRequest(opts: ResetWatchOptions): Promise<boolea
   }
   const now = (opts.now ?? Date.now)()
   const tooOld = now - stat.mtimeMs >= RESET_MAX_WAIT_MS
+  if (!tooOld && (await opts.prepare?.()) === true) return false
   if (opts.busy() && !tooOld) return false
   let chatId = ''
   try {
@@ -280,6 +285,7 @@ export async function serveResetRequest(opts: ResetWatchOptions): Promise<boolea
   }
   if (opts.busy()) {
     opts.log.warn('codex /reset cancelled: the turn did not finish in time')
+    await opts.abort?.()
     if (chatId !== '') {
       await opts.notify(chatId, '⚠️ Сброс сессии отменён: агент так и не закончил текущую задачу. Пришлите /stop, затем /reset.')
     }
@@ -289,6 +295,7 @@ export async function serveResetRequest(opts: ResetWatchOptions): Promise<boolea
     await opts.reset()
     if (chatId !== '') await opts.notify(chatId, '✅ Сессия сброшена: начинаю с чистого контекста.')
   } catch (err) {
+    await opts.abort?.()
     opts.log.error('codex /reset failed', { error: err instanceof Error ? err.message : String(err) })
     if (chatId !== '') await opts.notify(chatId, '⚠️ Сбросить сессию не удалось — пришлите /doctor.')
   }

@@ -87,7 +87,7 @@ import {
 } from './telegram/ask-user-question.js'
 import { TelegramPoller, tokenLock } from './telegram/poller.js'
 import { describePidHolder, readLockHolder } from './telegram/pid-inspect.js'
-import { BOT_COMMANDS, resolveResetRequestPath } from './commands/oob.js'
+import { botCommands, resolveResetRequestPath } from './commands/oob.js'
 import {
   dispatchHookPayload,
   startWebhookServer,
@@ -1363,6 +1363,8 @@ if (codexMode) {
     requestPath: resolveResetRequestPath(),
     busy: () => driver.busy,
     reset: () => driver.resetThread(),
+    prepare: () => driver.prepareReset(),
+    abort: () => driver.abortReset(),
     notify: async (chatId, text) => {
       await telegramApi.sendMessage(chatId, text, {})
     },
@@ -1391,7 +1393,7 @@ poller = new TelegramPoller({
 // Register the OOB command list with Telegram so they appear in the
 // client autocomplete («/» prefix in chat), or clear it when
 // TELEGRAM_COMMAND_MENU=off. Best-effort: never blocks the poller.
-void syncCommandMenu(bot.api, BOT_COMMANDS, process.env, log)
+void syncCommandMenu(bot.api, botCommands(codexMode), process.env, log)
 
 // FIX-G / M1 (Codex review 2026-05-27 #2): ordered async startup.
 // Previously `recoverPendingAlbums` ran via `void` and `poller.start()`
