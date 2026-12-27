@@ -89,6 +89,8 @@ export function instructionsHash(
 
 /** Файлы памяти, вставленные в AGENTS.md сборщиком codex_workspace.py (строки @core/passive/…). */
 const MEMORY_BLOCK = /<!-- begin (core\/passive\/\S+) -->\n[\s\S]*?\n<!-- end \1 -->/g
+/** Тот же импорт, пока файла памяти нет: его появление — тоже не смена инструкций. */
+const MEMORY_IMPORT = /^@(core\/passive\/\S+)[ \t]*$/gm
 
 /**
  * Отпечаток инструкций без памяти. Решения и предпочтения агент дописывает сам, обычно раз в
@@ -98,7 +100,9 @@ const MEMORY_BLOCK = /<!-- begin (core\/passive\/\S+) -->\n[\s\S]*?\n<!-- end \1
  * @param codexHome CODEX_HOME агента; пусто — только рабочая папка.
  */
 export function stableInstructionsHash(workspace: string, codexHome: string): string {
-  return instructionsHash(workspace, codexHome, body => body.replace(MEMORY_BLOCK, '<!-- $1 -->'))
+  return instructionsHash(workspace, codexHome, body =>
+    body.replace(MEMORY_BLOCK, '<!-- $1 -->').replace(MEMORY_IMPORT, '<!-- $1 -->'),
+  )
 }
 
 /**

@@ -16,7 +16,12 @@ import { join } from 'path'
 
 import type { ChannelEvent } from '../../channel/notify.js'
 import type { Logger } from '../../log.js'
-import { parseTrace, type DeliveryHandle } from './driver.js'
+import {
+  parseTrace,
+  ResetCancelledError,
+  type DeliveryHandle,
+  type ThreadChangeResult,
+} from './driver.js'
 import type { TurnTrace } from './turn-retry.js'
 
 /** Каталог очереди внутри рабочей папки агента. */
@@ -245,12 +250,18 @@ export function watchInbox(opts: InboxOptions): () => void {
 /** Сколько ждать конца хода, прежде чем отменить /reset (как у watchdog для Claude). */
 export const RESET_MAX_WAIT_MS = 30 * 60 * 1000
 
+const RESET_DONE = '✅ Сессия сброшена: контекст чистый, незаконченные дела перенесены.'
+const RESET_DIALOG_ONLY =
+  '✅ Сессия сброшена. Сводку незаконченных дел агент составить не смог: перенесены последние ' +
+  'реплики и прошлая сводка. О важных давних делах лучше напомнить.'
+
 export interface ResetWatchOptions {
   /** Файл заявки (его пишет команда /reset force; внутри — id чата). */
   requestPath: string
   busy: () => boolean
-  reset: () => Promise<void>
-  /** Заявка принята, простоя ещё нет: придержать то, что его не даёт. true — ждать до следующей проверки. */
+  /** Сменить нить; dialog — сводку получить не удалось, перенесены только реплики. */
+  reset: () => Promise<ThreadChangeResult | void>
+  /** Простоя ещё нет: придержать то, что его не даёт. true — ждать до следующей проверки. */
   prepare?: () => Promise<boolean>
   /** Сброс отменён: вернуть придержанное. */
   abort?: () => Promise<void>
@@ -292,10 +303,15 @@ export async function serveResetRequest(opts: ResetWatchOptions): Promise<boolea
     return true
   }
   try {
-    await opts.reset()
-    if (chatId !== '') await opts.notify(chatId, '✅ Сессия сброшена: начинаю с чистого контекста.')
+    const result = await opts.reset()
+    const done = result === 'dialog' ? RESET_DIALOG_ONLY : RESET_DONE
+    if (chatId !== '') await opts.notify(chatId, done)
   } catch (err) {
     await opts.abort?.()
+    if (err instanceof ResetCancelledError) {
+      if (chatId !== '') await opts.notify(chatId, 'Сброс отменён по /stop: разговор продолжается.')
+      return true
+    }
     opts.log.error('codex /reset failed', { error: err instanceof Error ? err.message : String(err) })
     if (chatId !== '') await opts.notify(chatId, '⚠️ Сбросить сессию не удалось — пришлите /doctor.')
   }

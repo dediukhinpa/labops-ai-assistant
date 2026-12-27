@@ -11,7 +11,11 @@ import { join } from 'path'
 import { Writable } from 'stream'
 
 import { instructionsHash, stableInstructionsHash } from '../../src/harness/codex/bootstrap.js'
-import { CodexDriver, type CodexDriverDeps } from '../../src/harness/codex/driver.js'
+import {
+  CodexDriver,
+  ResetCancelledError,
+  type CodexDriverDeps,
+} from '../../src/harness/codex/driver.js'
 import {
   acceptSummary,
   awaitsAnswer,
@@ -42,11 +46,15 @@ afterEach(() => {
 type Json = Record<string, unknown>
 interface FakeTurn {
   user: string
+  /** Дописки в идущий ход (turn/steer). */
+  steers?: string[]
   agent: string
 }
 /** Как «модель» отвечает на запрос сводки. */
 type SummaryMode = 'ok' | 'failed' | 'short' | 'hang'
 
+/** 60 ходов подряд на загруженной машине идут дольше обычных 5 с. */
+const LONG_TEST_MS = 30_000
 const PROMISE = 'ОБЕЩАНИЕ: счёт Ивановой до 30 декабря'
 
 /** Поддельный app-server с историей нитей; переживает перезапуск драйвера. */
@@ -61,7 +69,9 @@ class FakeCodex {
   failResume = false
   failThreadStart = false
   private seq = 0
-  private open: { threadId: string; id: string; user: string; service: boolean } | undefined
+  private open:
+    | { threadId: string; id: string; user: string; service: boolean; steers: string[] }
+    | undefined
   private lineCb: (line: string) => void = () => undefined
 
   transport(): LineTransport {
@@ -97,14 +107,14 @@ class FakeCodex {
   /** Всё, что видит модель в нити. */
   visible(threadId: string): string {
     const t = this.threads.get(threadId)
-    return [...(t?.injected ?? []), ...(t?.turns.flatMap(x => [x.user, x.agent]) ?? [])].join('\n')
+    return [...(t?.injected ?? []), ...(t?.turns.flatMap(x => [x.user, ...(x.steers ?? []), x.agent]) ?? [])].join('\n')
   }
   finish(status = 'completed', text?: string): void {
     const o = this.open
     if (o === undefined) throw new Error('no open turn')
     this.open = undefined
     const out = text ?? this.answer(o.user)
-    if (status === 'completed') this.threads.get(o.threadId)!.turns.push({ user: o.user, agent: out })
+    if (status === 'completed') this.threads.get(o.threadId)!.turns.push({ user: o.user, steers: o.steers, agent: out })
     this.notify('turn/completed', {
       threadId: o.threadId,
       turn: {
@@ -143,19 +153,29 @@ class FakeCodex {
       case 'thread/turns/list': {
         const turns = this.threads.get(threadId)?.turns
         if (turns === undefined) return fail('no such thread')
+        // Как настоящий: в кратком виде дописок нет, страницы идут от новых ходов к старым.
+        const full = params.itemsView === 'full'
         const data = [...turns].reverse().map(t => ({
           items: [
-            { type: 'userMessage', content: [{ type: 'text', text: t.user }] },
+            ...[t.user, ...(full ? (t.steers ?? []) : [])].map(text => ({
+              type: 'userMessage',
+              content: [{ type: 'text', text }],
+            })),
             { type: 'agentMessage', text: t.agent },
           ],
         }))
-        return reply({ data: data.slice(0, Number(params.limit)) })
+        const from = Number(params.cursor ?? 0)
+        const to = from + Number(params.limit)
+        return reply({
+          data: data.slice(from, to),
+          nextCursor: to < data.length ? String(to) : null,
+        })
       }
       case 'turn/start': {
         const user = (params.input as Array<{ text: string }>).map(i => i.text).join('\n')
         const turnId = `turn-${++this.seq}`
         const service = user.includes(HANDOFF_MARK)
-        this.open = { threadId, id: turnId, user, service }
+        this.open = { threadId, id: turnId, user, service, steers: [] }
         reply({ turn: { id: turnId } })
         if (!service) {
           if (!this.manual) this.finish()
@@ -169,6 +189,9 @@ class FakeCodex {
         const body = [...new Set(found)].join('\n')
         return this.finish('completed', `## Обещания\n${body}\n## Черновики\nнет${' '.repeat(80)}.`)
       }
+      case 'turn/steer':
+        this.open!.steers.push((params.input as Array<{ text: string }>)[0]!.text)
+        return reply({ turnId: params.expectedTurnId })
       case 'turn/interrupt':
         reply({})
         if (this.open !== undefined) this.finish('interrupted')
@@ -262,7 +285,7 @@ describe('передача дел при смене нити', () => {
     await tick()
     expect(codex.threads.get('thr-2')!.turns.at(-1)!.user).toContain('что со счётом?')
     expect(codex.count('thread/start')).toBe(2)
-  })
+  }, LONG_TEST_MS)
 
   test('обещание переживает и вторую смену нити', async () => {
     const codex = new FakeCodex()
@@ -442,6 +465,183 @@ describe('передача дел при смене нити', () => {
   })
 })
 
+describe('находки ревью: ничего не теряется тихо', () => {
+  test('дописка человека в идущий ход попадает в дословные реплики', async () => {
+    const codex = new FakeCodex()
+    codex.manual = true
+    codex.summary = 'failed'
+    const r = rig(codex, newDir())
+    await r.driver.start()
+    await say(r.driver, 'сделай отчёт')
+    await tick()
+    await say(r.driver, 'и пришли его Петрову до пятницы')
+    await tick()
+    codex.finish()
+    await tick()
+    expect(await r.driver.resetThread()).toBe('dialog')
+    expect(codex.visible('thr-2')).toContain('Петрову до пятницы')
+  })
+
+  test('обещание из прошлой сводки переживает две смены подряд без сводки', async () => {
+    const codex = new FakeCodex()
+    codex.answer = u => (/сообщение 1(?!\d)/.test(u) ? PROMISE : 'сделано')
+    const r = rig(codex, newDir())
+    await r.driver.start()
+    await talk(r.driver, 1)
+    expect(await r.driver.resetThread()).toBe('summary')
+    codex.summary = 'failed'
+    await say(r.driver, 'реплика второй нити')
+    await tick()
+    await r.driver.resetThread()
+    await say(r.driver, 'реплика третьей нити')
+    await tick()
+    await r.driver.resetThread()
+    const seen = codex.visible('thr-4')
+    expect(seen).toContain(PROMISE)
+    expect(seen).toContain('реплика второй нити')
+    expect(seen).toContain('реплика третьей нити')
+    // Удачная сводка заменяет накопленное.
+    codex.summary = 'ok'
+    await r.driver.resetThread()
+    expect(codex.visible('thr-5')).toContain(PROMISE)
+    expect(codex.visible('thr-5')).not.toContain('Более ранняя сводка')
+  })
+
+  test('ответ человека вдогонку к задаче снимает ожидание', async () => {
+    const codex = new FakeCodex()
+    const dir = newDir()
+    codex.answer = u => (u.includes('письмо') ? 'Отправлять?' : 'сделано')
+    const r = rig(codex, dir)
+    await r.driver.start()
+    await say(r.driver, 'подготовь письмо')
+    await tick()
+    expect(state(dir).awaiting).toEqual(['42'])
+    codex.manual = true
+    await r.driver.deliver({ content: 'задача', meta: { source: 'task_board', chat_id: '42' } })
+    await tick()
+    await say(r.driver, 'да')
+    await tick()
+    codex.finish()
+    await tick()
+    expect(state(dir).awaiting).toBeUndefined()
+  })
+
+  test('/stop во время сводки: /reset отменён, нить прежняя, неудача не засчитана', async () => {
+    const codex = new FakeCodex()
+    const dir = newDir()
+    const r = rig(codex, dir)
+    await r.driver.start()
+    await talk(r.driver, 1)
+    codex.summary = 'hang'
+    const reset = r.driver.resetThread().catch((e: unknown) => e)
+    await tick()
+    const stop = { source: 'telegram', chat_id: '42', command: 'stop' }
+    await r.driver.deliver({ content: '/stop', meta: stop })
+    expect(await reset).toBeInstanceOf(ResetCancelledError)
+    expect(r.driver.thread).toBe('thr-1')
+    expect(state(dir).handoffFailures).toBeUndefined()
+  })
+
+  test('режим прокси сменился посреди сводки: она повторяется и нить меняется с ней', async () => {
+    const codex = new FakeCodex()
+    let mode: 'proxy' | 'direct' = 'proxy'
+    const r = rig(codex, newDir(), { piiMode: () => mode, piiModePollMs: 5 })
+    codex.answer = () => PROMISE
+    await r.driver.start()
+    await talk(r.driver, 1)
+    codex.summary = 'hang'
+    const reset = r.driver.resetThread()
+    await tick()
+    codex.summary = 'ok'
+    mode = 'direct'
+    expect(await reset).toBe('summary')
+    expect([codex.serviceTurns, r.driver.piiMode]).toEqual([2, 'direct'])
+    expect(codex.visible('thr-2')).toContain(PROMISE)
+  })
+
+  test('/stop между двумя попытками сводки тоже отменяет /reset', async () => {
+    const codex = new FakeCodex()
+    let mode: 'proxy' | 'direct' = 'proxy'
+    const r = rig(codex, newDir(), { piiMode: () => mode, piiModePollMs: 5 })
+    await r.driver.start()
+    await talk(r.driver, 1)
+    codex.summary = 'hang'
+    const reset = r.driver.resetThread().catch((e: unknown) => e)
+    await tick()
+    codex.summary = 'ok'
+    mode = 'direct'
+    // Прокси-режим уже меняется: служебный ход прерван, новый ещё не начат.
+    for (let i = 0; i < 200 && r.driver.inServiceTurn; i++) await Bun.sleep(1)
+    expect(r.driver.inServiceTurn).toBe(false)
+    const stop = { source: 'telegram', chat_id: '42', command: 'stop' }
+    await r.driver.deliver({ content: '/stop', meta: stop })
+    expect(await reset).toBeInstanceOf(ResetCancelledError)
+    expect([codex.serviceTurns, r.driver.thread]).toEqual([1, 'thr-1'])
+  })
+
+  test('асинхронный вопрос, отвеченный вдогонку в том же ходу, нить не держит', async () => {
+    const codex = new FakeCodex()
+    const dir = newDir()
+    codex.manual = true
+    const r = rig(codex, dir)
+    await r.driver.start()
+    await say(r.driver, 'подготовь документ')
+    await tick()
+    const questions = [{ title: 'Отправлять?', options: null }]
+    const item = { type: 'agentMessage', id: 'q', delivery: 'async', text: 'Уточнение', questions }
+    codex.notify('item/completed', { threadId: 'thr-1', item })
+    await tick()
+    await say(r.driver, 'да')
+    await tick()
+    codex.finish('completed', 'Отправил.')
+    await tick()
+    expect(state(dir).awaiting).toBeUndefined()
+  })
+
+  test('один длинный отчёт не мешает дочитать более ранние реплики', async () => {
+    const codex = new FakeCodex()
+    codex.answer = u => (u.includes('отчёт') ? 'о'.repeat(30_000) : 'сделано')
+    const r = rig(codex, newDir())
+    await r.driver.start()
+    await say(r.driver, 'ранняя просьба')
+    await tick()
+    await talk(r.driver, 10)
+    await say(r.driver, 'пришли отчёт')
+    await tick()
+    codex.summary = 'failed'
+    await r.driver.resetThread()
+    expect(codex.visible('thr-2')).toContain('ранняя просьба')
+  })
+
+  test('сжатие посреди неудачной сводки: дневник возвращается в прежнюю нить', async () => {
+    const codex = new FakeCodex()
+    codex.summary = 'hang'
+    let diary = ''
+    const r = rig(codex, newDir(), { rotateEveryTurns: 1 }, () => diary)
+    await r.driver.start()
+    await talk(r.driver, 1)
+    await tick()
+    diary = '### 1 запись\nодин\n'
+    codex.notify('item/completed', {
+      threadId: 'thr-1',
+      item: { type: 'contextCompaction', id: 'c' },
+    })
+    codex.finish('failed')
+    await tick(10)
+    expect(codex.threads.get('thr-1')!.injected.join()).toContain('один')
+  })
+
+  test('появление файла памяти не меняет отпечаток инструкций', () => {
+    const dir = newDir()
+    const file = join(dir, 'AGENTS.md')
+    const path = 'core/passive/decisions.md'
+    writeFileSync(file, `# П\n@${path}\nконец\n`)
+    const before = stableInstructionsHash(dir, '')
+    writeFileSync(file, `# П\n<!-- begin ${path} -->\nрешение\n<!-- end ${path} -->\nконец\n`)
+    expect(stableInstructionsHash(dir, '')).toBe(before)
+  })
+})
+
 describe('участники смены нити', () => {
   test('порядок вызовов и дословный блок', async () => {
     const codex = new FakeCodex()
@@ -570,8 +770,8 @@ describe('перезапуск', () => {
     expect(codex.visible('thr-2')).toContain(PROMISE)
     await r.driver.resetThread()
     await r.driver.stop()
-    // Файлы нитей пропали совсем: остаётся codex-handoff.md.
-    expect(existsSync(join(dir, 'state', 'codex-handoff.md'))).toBe(true)
+    // Файлы нитей пропали совсем: остаётся codex-handoff.json.
+    expect(existsSync(join(dir, 'state', 'codex-handoff.json'))).toBe(true)
     const lost = new FakeCodex()
     lost.failResume = true
     r = rig(lost, dir)

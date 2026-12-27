@@ -15,10 +15,6 @@
 #
 # Функции без побочных эффектов, кроме чтения; решения принимает watchdog.
 
-# agent_channel_var для codex_state_root (если вызывающий ещё не подтянул ростер).
-# shellcheck source=agents.sh
-command -v agent_channel_var >/dev/null 2>&1 || . "$(dirname "${BASH_SOURCE[0]}")/agents.sh"
-
 # Каталог CODEX_HOME агента.
 codex_home_of() {   # <agent>
   printf '%s/%s/.codex' "${CLAUDE_LAB:-$HOME/.claude-lab}" "$1"
@@ -171,6 +167,10 @@ codex_heartbeat_stale() {
 # без обоих — shared/state/<agent>/telegram.
 codex_state_root() {
   local dir
+  # Ростер подтягиваем только здесь: install.sh подключает этот файл до нулевого шага, и
+  # подключение не должно требовать других библиотек.
+  # shellcheck source=agents.sh
+  command -v agent_channel_var >/dev/null 2>&1 || . "$(dirname "${BASH_SOURCE[0]}")/agents.sh"
   dir="$(agent_channel_var "$1" TELEGRAM_STATE_DIR 2>/dev/null || true)"
   dir="${dir:-${TELEGRAM_STATE_DIR:-${CLAUDE_LAB:-$HOME/.claude-lab}/shared/state/$1/telegram}}"
   printf '%s\n' "$dir"

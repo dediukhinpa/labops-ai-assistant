@@ -49,14 +49,20 @@ import {
   awaitsAnswer,
   composeHandoff,
   DIALOG_ALONE_CHARS,
-  DIALOG_TURNS_LIMIT,
+  DIALOG_MAX_PAGES,
+  DIALOG_PAGE_TURNS,
+  MESSAGE_MAX_CHARS,
   DIALOG_WITH_SUMMARY_CHARS,
   dialogFromTurns,
   freshDiary,
   HANDOFF_PROMPT,
   HANDOFF_TIMEOUT_MS,
   historyItem,
+  joinDialogs,
+  parseCarry,
   renderDialog,
+  type DialogLine,
+  type HandoffCarry,
 } from './handoff.js'
 import { McpWatch } from './mcp-watch.js'
 import {
@@ -533,8 +539,8 @@ interface ActiveTurn {
   service?: 'handoff'
   /** Служебный ход не уступает сообщениям человека: нить меняется, они уйдут уже в новую. */
   holds?: boolean
-  /** Ход прерван ради сообщения человека. */
-  yielded?: boolean
+  /** Почему ход прерван снаружи: такое прерывание — не неудача сводки. */
+  cut?: ServiceCut
   /** Агент задал вопрос асинхронным сообщением. */
   asked?: boolean
   /** Ход начал app-server ради активной цели. */
@@ -543,13 +549,21 @@ interface ActiveTurn {
   byServer?: boolean
 }
 
+/** Кто прервал служебный ход: сообщение человека, /stop или смена режима pii-proxy. */
+type ServiceCut = 'message' | 'stop' | 'mode'
+
 /** Чем закончился служебный ход. */
 interface ServiceResult {
   status: string
   text: string
-  /** Прерван ради человека: неудачей не считается. */
-  yielded: boolean
+  cut: ServiceCut | undefined
 }
+
+/** Чем закончилась смена нити: со сводкой, только с репликами, не состоялась. */
+export type ThreadChangeResult = 'summary' | 'dialog' | 'none'
+
+/** Человек отменил /reset командой /stop. */
+export class ResetCancelledError extends Error {}
 
 /** Сохранённое состояние нити между перезапусками драйвера. */
 interface ThreadState {
@@ -674,6 +688,10 @@ export class CodexDriver {
   private diaryMark: string | undefined
   /** Хвост очереди вставок дневника после сжатия: параллельные вставили бы одно и то же. */
   private diaryRestore: Promise<void> = Promise.resolve()
+  /** Историю сжали посреди служебного хода. */
+  private missedCompaction = false
+  /** /stop пришёл во время смены нити, возможно, между двумя попытками сводки. */
+  private stoppedWhileChanging = false
   private readonly participants: ThreadParticipants
   private readonly mcpWatch: McpWatch
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined
@@ -838,11 +856,9 @@ export class CodexDriver {
       await this.startNewThread('startup')
       return
     }
-    const dialog = await this.recentDialog(oldThreadId, DIALOG_ALONE_CHARS)
-    const sections = this.participants.sections()
-    const handoff =
-      dialog !== '' ? composeHandoff({ summary: undefined, dialog, sections }) : this.savedHandoff()
+    const { handoff, carry } = await this.buildHandoff(oldThreadId, undefined)
     await this.startNewThread('startup', handoff)
+    this.saveCarry(carry)
     await this.participants.after('lost', oldThreadId, this.threadId)
   }
 
@@ -1169,6 +1185,7 @@ export class CodexDriver {
     this.cancelPendingAsk()
     this.cancelElicitations()
     this.interrupting = turn
+    turn.cut ??= 'mode'
     for (const [id, action] of turn.actions) if (!action.done) turn.cutOff.add(id)
     this.deps.log.info('codex turn interrupted for direct mode', { turn_id: turn.id })
     try {
@@ -1467,9 +1484,11 @@ export class CodexDriver {
    * Сбросить контекст (/reset): нить меняется всегда, но незаконченные дела переходят в новую.
    * Во время хода не выполняется — вызывающий ждёт простоя.
    */
-  async resetThread(): Promise<void> {
+  async resetThread(): Promise<ThreadChangeResult> {
     if (!this.ready || this.busy) throw new Error('codex thread is busy')
-    if (!(await this.changeThread('reset'))) throw new Error('codex thread was not changed')
+    const result = await this.changeThread('reset')
+    if (result === 'none') throw new Error('codex thread was not changed')
+    return result
   }
 
   /**
@@ -1510,10 +1529,15 @@ export class CodexDriver {
    * Сменить нить с передачей дел: сводка служебным ходом старой нити, последние реплики
    * дословно, затем новая нить. До её создания старая остаётся рабочей при любом сбое.
    *
-   * @returns false — нить прежняя.
+   * @returns none — нить прежняя.
+   * @throws Причина сбоя, если менял человек (/reset).
    */
-  private async changeThread(reason: Exclude<ThreadChangeReason, 'lost'>): Promise<boolean> {
+  private async changeThread(
+    reason: Exclude<ThreadChangeReason, 'lost'>,
+  ): Promise<ThreadChangeResult> {
     const oldId = this.threadId
+    this.missedCompaction = false
+    this.stoppedWhileChanging = false
     let changed = false
     this.changing = true
     try {
@@ -1521,7 +1545,7 @@ export class CodexDriver {
       // Сервер мог успеть начать свой ход до паузы: смена подождёт его конца.
       if (this.active !== undefined) {
         await this.participants.aborted(oldId)
-        return false
+        return 'none'
       }
       const summary = await this.requestSummary(reason)
       if (!(await this.untilReady())) throw new Error('driver is not ready')
@@ -1529,24 +1553,20 @@ export class CodexDriver {
       await this.goals.hold()
       if (this.active !== undefined) {
         await this.participants.aborted(oldId)
-        return false
+        return 'none'
       }
       if (summary === undefined && !this.mayChangeWithoutSummary(reason)) {
         await this.participants.aborted(oldId)
-        return false
+        return 'none'
       }
-      const dialog = await this.recentDialog(
-        oldId,
-        summary !== undefined ? DIALOG_WITH_SUMMARY_CHARS : DIALOG_ALONE_CHARS,
-      )
-      const handoff = composeHandoff({ summary, dialog, sections: this.participants.sections() })
+      const { handoff, carry } = await this.buildHandoff(oldId, summary)
       this.ready = false
-      this.saveHandoff(handoff)
       await this.safeMemory('session-end', { hook_event_name: 'SessionEnd', reason: 'clear' })
       await this.deps.effects.rebuildIdentity()
       await this.startNewThread('clear', handoff)
       // Новая нить прочитала только что собранный AGENTS.md — его отпечаток и сохраняем.
       this.identityHash = this.deps.identityHash?.() ?? this.identityHash
+      this.saveCarry(carry)
       this.saveThread()
       this.backupThreadId(oldId, reason)
       changed = true
@@ -1563,7 +1583,7 @@ export class CodexDriver {
         handoff_chars: handoff.length,
       })
       if (summary === undefined && reason === 'limit') await this.warnNoSummary()
-      return true
+      return summary !== undefined ? 'summary' : 'dialog'
     } catch (err) {
       this.deps.log.warn('codex thread change failed', {
         reason,
@@ -1573,9 +1593,11 @@ export class CodexDriver {
       if (!changed) await this.participants.aborted(oldId)
       // Человек ждёт ответа на /reset: причина должна дойти до вызывающего.
       if (reason === 'reset') throw err
-      return false
+      return 'none'
     } finally {
       this.changing = false
+      // Нить осталась, а её история сжалась посреди сводки: дневник ей всё-таки нужен.
+      if (!changed && this.missedCompaction) this.queueDiaryRestore()
       if (this.conn?.isClosed === false && !this.switching) this.ready = true
       void this.pump()
     }
@@ -1603,14 +1625,23 @@ export class CodexDriver {
     }
   }
 
-  /** Попросить старую нить написать сводку; undefined — не вышло или уступили человеку. */
+  /** Попросить старую нить написать сводку; undefined — не вышло или ход прервали снаружи. */
   private async requestSummary(reason: ThreadChangeReason): Promise<string | undefined> {
     const holds = reason === 'reset' || reason === 'limit'
-    const result = await this.runServiceTurn(HANDOFF_PROMPT, holds)
+    let result = await this.runServiceTurn(HANDOFF_PROMPT, holds)
+    // Сменился режим pii-proxy: дождаться нового app-server и спросить ещё раз.
+    if (result.cut === 'mode' && (await this.untilReady())) {
+      result = this.stoppedWhileChanging
+        ? { ...result, cut: 'stop' }
+        : await this.runServiceTurn(HANDOFF_PROMPT, holds)
+    }
     const summary = result.status === 'completed' ? acceptSummary(result.text) : undefined
     if (summary !== undefined) return summary
-    if (result.yielded) {
-      this.deps.log.info('codex handoff yielded to an inbound message')
+    if (result.cut !== undefined) {
+      this.deps.log.info('codex handoff interrupted', { by: result.cut })
+      if (result.cut === 'stop' && reason === 'reset') {
+        throw new ResetCancelledError('reset cancelled by /stop')
+      }
       return undefined
     }
     this.handoffFailures += 1
@@ -1631,7 +1662,7 @@ export class CodexDriver {
    * @param holds Не уступать сообщениям человека.
    */
   private async runServiceTurn(prompt: string, holds: boolean): Promise<ServiceResult> {
-    const failed: ServiceResult = { status: 'failed', text: '', yielded: false }
+    const failed: ServiceResult = { status: 'failed', text: '', cut: undefined }
     if (this.conn === undefined || !this.hookReady()) return failed
     const turn = newTurn('', [], true)
     turn.service = 'handoff'
@@ -1694,7 +1725,7 @@ export class CodexDriver {
   private settleService(turn: ActiveTurn, status: string, text: string): void {
     const done = this.serviceDone
     this.serviceDone = undefined
-    done?.({ status, text, yielded: turn.yielded === true })
+    done?.({ status, text, cut: turn.cut })
   }
 
   /** Дождаться конца смены режима pii-proxy, если она началась посреди служебного хода. */
@@ -1709,28 +1740,59 @@ export class CodexDriver {
 
   /** Последние реплики нити дословно; не достать — пусто. */
   private async recentDialog(threadId: string, maxChars: number): Promise<string> {
+    let lines: DialogLine[] = []
+    let cursor: string | null = null
     try {
-      const params = { threadId, limit: DIALOG_TURNS_LIMIT }
-      const res = record(await this.conn!.request('thread/turns/list', params))
-      return renderDialog(dialogFromTurns(res.data), maxChars)
+      for (let page = 0; page < DIALOG_MAX_PAGES; page++) {
+        const params = { threadId, limit: DIALOG_PAGE_TURNS, itemsView: 'full', cursor }
+        const res = record(await this.conn!.request('thread/turns/list', params))
+        lines = [...dialogFromTurns(res.data), ...lines]
+        cursor = typeof res.nextCursor === 'string' ? res.nextCursor : null
+        const size = lines.reduce((sum, l) => sum + Math.min(l.text.length, MESSAGE_MAX_CHARS), 0)
+        if (cursor === null || size >= maxChars) break
+      }
     } catch (err) {
       this.deps.log.warn('codex thread dialog not read', {
         thread_id: threadId,
         error: err instanceof Error ? err.message : String(err),
       })
-      return ''
+    }
+    return renderDialog(lines, maxChars)
+  }
+
+  /**
+   * Собрать передачу дел. Без новой сводки к репликам прикладывается прошлая: то, что нить
+   * получила при создании, в её репликах не видно, и давние обещания иначе пропали бы.
+   */
+  private async buildHandoff(
+    oldThreadId: string,
+    summary: string | undefined,
+  ): Promise<{ handoff: string; carry: HandoffCarry }> {
+    const sections = this.participants.sections()
+    if (summary !== undefined) {
+      const dialog = await this.recentDialog(oldThreadId, DIALOG_WITH_SUMMARY_CHARS)
+      return {
+        handoff: composeHandoff({ summary, dialog, sections }),
+        carry: { summary, dialog: '' },
+      }
+    }
+    const kept = this.savedCarry()
+    const recent = await this.recentDialog(oldThreadId, DIALOG_ALONE_CHARS)
+    const dialog = joinDialogs(kept.dialog, recent, DIALOG_ALONE_CHARS)
+    return {
+      handoff: composeHandoff({ summary, dialog, sections, previous: kept.summary }),
+      carry: { summary: kept.summary, dialog },
     }
   }
 
-  private handoffFile(): string {
-    return join(dirname(this.deps.stateFile), 'codex-handoff.md')
+  private carryFile(): string {
+    return join(dirname(this.deps.stateFile), 'codex-handoff.json')
   }
 
-  /** Последняя передача дел на диске: пригодится, если файл нити пропадёт. */
-  private saveHandoff(text: string): void {
-    if (text === '') return
+  /** Запомнить, что получила новая нить: пригодится, если следующая сводка не удастся. */
+  private saveCarry(carry: HandoffCarry): void {
     try {
-      writeFileSync(this.handoffFile(), text, { mode: 0o600 })
+      writeJsonAtomic(this.carryFile(), carry)
     } catch (err) {
       this.deps.log.warn('codex handoff not saved', {
         error: err instanceof Error ? err.message : String(err),
@@ -1738,11 +1800,11 @@ export class CodexDriver {
     }
   }
 
-  private savedHandoff(): string {
+  private savedCarry(): HandoffCarry {
     try {
-      return readFileSync(this.handoffFile(), 'utf8')
+      return parseCarry(readFileSync(this.carryFile(), 'utf8'))
     } catch {
-      return ''
+      return { summary: '', dialog: '' }
     }
   }
 
@@ -1756,6 +1818,11 @@ export class CodexDriver {
       })
       this.sessionContext = [this.sessionContext, text].filter(t => t !== '').join('\n\n')
     }
+  }
+
+  private queueDiaryRestore(): void {
+    const threadId = this.threadId
+    this.diaryRestore = this.diaryRestore.then(() => this.restoreDiary(threadId))
   }
 
   /**
@@ -1915,6 +1982,9 @@ export class CodexDriver {
     this.replayMessageIds.delete(chatId)
     if (!this.queue.some(isRetry)) this.clearRetryPause()
     if (this.active !== undefined && !this.active.silent) this.active.stopped = true
+    if (this.changing) this.stoppedWhileChanging = true
+    // Слово человека важнее прочих причин: иначе после смены режима сводка пошла бы заново.
+    if (this.active?.service !== undefined) this.active.cut = 'stop'
     this.persistQueue()
     this.deps.log.info('codex stop requested', { chat_id: chatId, dropped: dropped.length })
     // Сначала пауза цели: после прерывания сервер начал бы её следующий ход.
@@ -2164,6 +2234,11 @@ export class CodexDriver {
       if (!turn.inputs.includes(input)) return false
       if (input.messageId !== undefined) turn.messageIds.push(input.messageId)
       this.markRead(input)
+      // Вдогонку пишет только человек: его ответ снимает ожидание, как и обычное сообщение.
+      if (input.human) {
+        this.awaiting.delete(input.chatId)
+        turn.asked = false
+      }
       return true
     } catch (err) {
       turn.inputs = turn.inputs.filter(q => q !== input)
@@ -2319,7 +2394,7 @@ export class CodexDriver {
     if (turn === undefined || !turn.silent || turn.id === '') return
     if (!this.queue.some(q => q.silent !== true)) return
     if (turn.holds === true) return
-    turn.yielded = true
+    turn.cut ??= 'message'
     this.deps.log.info('codex silent turn yields to an inbound message', { turn_id: turn.id })
     try {
       await this.conn?.request('turn/interrupt', { threadId: this.threadId, turnId: turn.id })
@@ -2427,10 +2502,9 @@ export class CodexDriver {
           return
         }
         if (method === 'item/completed' && item.type === 'contextCompaction') {
-          // Нить со сводкой сейчас закроется: возвращать в неё дневник незачем.
-          if (turn?.service !== undefined) return
-          const threadId = this.threadId
-          this.diaryRestore = this.diaryRestore.then(() => this.restoreDiary(threadId))
+          // Нить со сводкой, скорее всего, сейчас закроется; останется — вернём в changeThread.
+          if (turn?.service !== undefined) this.missedCompaction = true
+          else this.queueDiaryRestore()
           return
         }
         if (turn === undefined) return

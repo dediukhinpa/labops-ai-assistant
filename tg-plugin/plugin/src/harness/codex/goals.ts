@@ -39,7 +39,13 @@ const MINUTES_IN_HOUR = 60
 
 const HOW_TO_RESUME = 'Продолжить: /goal resume. Снять цель: /goal clear.'
 
-export type GoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete'
+export type GoalStatus =
+  | 'active'
+  | 'paused'
+  | 'blocked'
+  | 'usageLimited'
+  | 'budgetLimited'
+  | 'complete'
 
 const GOAL_STATUSES: ReadonlySet<string> = new Set([
   'active',
@@ -140,12 +146,17 @@ function preview(text: string): string {
  *
  * @param error Ошибка хода; undefined — исход действия неизвестен, повторять нельзя.
  */
-export function goalFailureNotice(error: string | undefined, attempts: number, trace: TurnTrace): string {
+export function goalFailureNotice(
+  error: string | undefined,
+  attempts: number,
+  trace: TurnTrace,
+): string {
   const done = trace.done.length > 0 ? `\nДо сбоя выполнено: ${summarizeActions(trace.done)}.` : ''
   if (error === undefined) {
     return (
-      '⚠️ Работа над целью прервалась из-за сбоя, и я не знаю, завершилось ли последнее действие: ' +
-      `${summarizeActions(trace.open)}. Проверьте результат, прежде чем продолжать.${done}`
+      '⚠️ Работа над целью прервалась из-за сбоя, и я не знаю, завершилось ли последнее ' +
+      `действие: ${summarizeActions(trace.open)}. ` +
+      `Проверьте результат, прежде чем продолжать.${done}`
     )
   }
   return `⚠️ Работа над целью прервалась, попыток: ${attempts}. Ошибка: ${error}${done}`
@@ -268,7 +279,12 @@ export class GoalController {
    * @param turnChat Чат идущего хода: цель от модели принадлежит ему.
    * @param goalTurn Идущий ход начал сервер ради цели.
    */
-  onNotification(method: string, params: Record<string, unknown>, turnChat: string, goalTurn: boolean): void {
+  onNotification(
+    method: string,
+    params: Record<string, unknown>,
+    turnChat: string,
+    goalTurn: boolean,
+  ): void {
     if (method === 'thread/goal/updated') {
       this.onUpdated(record(params.goal), typeof params.turnId === 'string', turnChat)
       return
@@ -283,7 +299,8 @@ export class GoalController {
     if (method !== 'thread/tokenUsage/updated' || g === undefined || !goalTurn) return
     if (g.status !== 'paused' || g.threadId !== this.deps.threadId()) return
     const last = record(record(params.tokenUsage).last)
-    g.uncounted += Math.max(0, num(last.inputTokens) - num(last.cachedInputTokens)) + num(last.outputTokens)
+    const freshInput = Math.max(0, num(last.inputTokens) - num(last.cachedInputTokens))
+    g.uncounted += freshInput + num(last.outputTokens)
     this.save()
   }
 
@@ -321,7 +338,11 @@ export class GoalController {
   }
 
   /** Модель сама поставила цель (create_goal): без бюджета её оставлять нельзя. */
-  private adoptModelGoal(server: Record<string, unknown>, threadId: string, turnChat: string): void {
+  private adoptModelGoal(
+    server: Record<string, unknown>,
+    threadId: string,
+    turnChat: string,
+  ): void {
     const chatId = turnChat !== '' ? turnChat : this.lastChat
     const own = num(server.tokenBudget)
     const budget = own > 0 ? Math.min(own, this.deps.budgetTokens) : this.deps.budgetTokens
@@ -346,7 +367,8 @@ export class GoalController {
     }
     void this.say(
       chatId,
-      `🎯 Агент поставил себе цель и будет работать над ней без напоминаний: «${preview(this.goal.objective)}»\n` +
+      '🎯 Агент поставил себе цель и будет работать над ней без напоминаний: ' +
+        `«${preview(this.goal.objective)}»\n` +
         `Бюджет: ${formatTokens(budget)} токенов. Состояние: /goal, пауза: /stop.`,
     )
   }
@@ -476,7 +498,8 @@ export class GoalController {
     this.clearOpen()
     if (!affected) return ''
     this.stopGoal(g)
-    return `⏸ Цель на паузе, сама не возобновится. Когда лимит вернётся: /goal resume. ${this.spentText(g)}`
+    const how = 'Когда лимит вернётся: /goal resume.'
+    return `⏸ Цель на паузе, сама не возобновится. ${how} ${this.spentText(g)}`
   }
 
   /** Ход цели упал на временном сбое, драйвер повторит его после паузы. */
@@ -534,14 +557,18 @@ export class GoalController {
       if (word === 'pause') return await this.pauseCommand()
       if (word === 'clear') return await this.clearCommand()
       // Нить меняется: работа началась бы в старой, и её ходы остались бы без присмотра.
-      if (this.frozen) return 'Сейчас начинается новый разговор. Повторите команду через пару минут.'
+      if (this.frozen) {
+        return 'Сейчас начинается новый разговор. Повторите команду через пару минут.'
+      }
       if (limited) return 'Сейчас исчерпан лимит подписки. Повторите команду, когда он вернётся.'
       if (word === 'resume') return await this.resumeCommand(chatId)
       return await this.setCommand(chatId, text)
     } catch (err) {
       const error = errorText(err)
       this.deps.log.warn('codex goal command failed', { error })
-      if (/goals feature is disabled/i.test(error)) return 'Цели выключены в настройках Codex этого агента.'
+      if (/goals feature is disabled/i.test(error)) {
+        return 'Цели выключены в настройках Codex этого агента.'
+      }
       return '⚠️ Не удалось выполнить команду /goal. Попробуйте ещё раз через минуту.'
     }
   }
@@ -580,7 +607,8 @@ export class GoalController {
     return (
       `🎯 Цель принята: «${preview(objective)}»\n` +
       `Работаю, пока не выполню. Бюджет: ${formatTokens(budget)} токенов. Промежуточные шаги не ` +
-      'присылаю, напишу итог или вопрос.\nСостояние: /goal, пауза: /stop или /goal pause, снять: /goal clear.'
+      'присылаю, напишу итог или вопрос.\n' +
+      'Состояние: /goal, пауза: /stop или /goal pause, снять: /goal clear.'
     )
   }
 
@@ -602,7 +630,9 @@ export class GoalController {
   }
 
   private stateLabel(g: GoalRecord): string {
-    if (g.want === 'run') return g.status === 'active' ? 'в работе' : 'в работе, сейчас ждёт своей очереди'
+    if (g.want === 'run') {
+      return g.status === 'active' ? 'в работе' : 'в работе, сейчас ждёт своей очереди'
+    }
     if (g.awaitingAnswer) return 'ждёт вашего ответа'
     switch (g.status) {
       case 'complete':
@@ -642,7 +672,9 @@ export class GoalController {
 
   private async resumeCommand(chatId: string): Promise<string> {
     const g = this.goal
-    if (g === undefined || g.status === 'complete') return 'Продолжать нечего: незавершённой цели нет.'
+    if (g === undefined || g.status === 'complete') {
+      return 'Продолжать нечего: незавершённой цели нет.'
+    }
     if (g.want === 'run') return 'Цель уже в работе. Состояние: /goal.'
     const spent = this.spentHere(g)
     // Бюджет исчерпан — человек явно разрешает ещё одну порцию.
@@ -665,7 +697,10 @@ export class GoalController {
       throw err
     }
     const left = formatTokens(g.tokenBudget - spent)
-    return `▶️ Продолжаю работу над целью: «${preview(g.objective)}»\nОсталось в бюджете: ${left} токенов.`
+    return (
+      `▶️ Продолжаю работу над целью: «${preview(g.objective)}»\n` +
+      `Осталось в бюджете: ${left} токенов.`
+    )
   }
 
   // ── перезапуск и смена нити ───────────────────────────────────────
@@ -681,7 +716,8 @@ export class GoalController {
     try {
       server = record(record(await this.deps.request('thread/goal/get', { threadId })).goal)
       if (server.status === 'active') {
-        await this.deps.request('thread/goal/set', { threadId, status: 'paused', origin: 'automatic' })
+        const params = { threadId, status: 'paused', origin: 'automatic' }
+        await this.deps.request('thread/goal/set', params)
       }
     } catch (err) {
       // Цели выключены или app-server их не знает: сам он ход не начнёт.
@@ -738,10 +774,12 @@ export class GoalController {
     }
   }
 
-  /** Цель закончилась перед самым перезапуском: итоговый текст хода пропал, сказать об этом нужно. */
+  /** Цель закончилась перед самым перезапуском, и итоговый текст хода пропал. */
   private endedBeforeRestart(g: GoalRecord): string {
     if (g.status === 'budgetLimited') return this.budgetText(g, '')
-    if (g.status === 'usageLimited') return `⏸ Лимит подписки исчерпан, цель на паузе. ${HOW_TO_RESUME}`
+    if (g.status === 'usageLimited') {
+      return `⏸ Лимит подписки исчерпан, цель на паузе. ${HOW_TO_RESUME}`
+    }
     return (
       `✅ Цель выполнена: «${preview(g.objective)}». ${this.spentText(g)}\n` +
       'Агент перезапустился раньше, чем прислал итог. Спросите о результате обычным сообщением.'
@@ -755,7 +793,8 @@ export class GoalController {
   ): { chatId: string; text: string } | undefined {
     // Запись о цели прежней нити важнее: её перенесёт attach().
     if (this.goal !== undefined || server.status === 'complete') return undefined
-    const g = this.newRecord(threadId, this.lastChat, String(server.objective ?? ''), this.deps.budgetTokens)
+    const objective = String(server.objective ?? '')
+    const g = this.newRecord(threadId, this.lastChat, objective, this.deps.budgetTokens)
     g.status = server.status === 'active' ? 'paused' : (server.status as GoalStatus)
     g.want = 'stop'
     g.tokensUsed = num(server.tokensUsed)
@@ -799,7 +838,9 @@ export class GoalController {
     } catch (err) {
       this.deps.log.error('codex goal not carried to the new thread', { error: errorText(err) })
       const chatId = g.chatId
-      const text = `⚠️ Начат новый разговор, перенести цель не удалось: «${preview(g.objective)}»\nПоставьте её заново.`
+      const text =
+        `⚠️ Начат новый разговор, перенести цель не удалось: «${preview(g.objective)}»\n` +
+        'Поставьте её заново.'
       this.drop()
       await this.say(chatId, text)
       return
@@ -816,7 +857,8 @@ export class GoalController {
       timeBefore: g.timeBefore + g.timeUsedSeconds,
     }
     this.save()
-    this.deps.log.info('codex goal carried to the new thread', { thread_id: threadId, budget, exhausted })
+    const details = { thread_id: threadId, budget, exhausted }
+    this.deps.log.info('codex goal carried to the new thread', details)
     if (interrupted !== undefined) await this.say(interrupted.chatId, interrupted.text)
     if (untold) await this.say(g.chatId, this.budgetText(this.goal, ''))
   }
@@ -864,7 +906,12 @@ export class GoalController {
 
   // ── внутреннее ────────────────────────────────────────────────────
 
-  private newRecord(threadId: string, chatId: string, objective: string, tokenBudget: number): GoalRecord {
+  private newRecord(
+    threadId: string,
+    chatId: string,
+    objective: string,
+    tokenBudget: number,
+  ): GoalRecord {
     return {
       threadId,
       chatId,
@@ -945,10 +992,12 @@ export class GoalController {
 
   private async set(params: Record<string, unknown>): Promise<void> {
     const g = this.goal
-    const res = record(await this.deps.request('thread/goal/set', { threadId: this.deps.threadId(), ...params }))
+    const full = { threadId: this.deps.threadId(), ...params }
+    const res = record(await this.deps.request('thread/goal/set', full))
     const status = record(res.goal).status
     // Пока ответ шёл, цель могли снять или заменить.
-    if (g === undefined || this.goal !== g || typeof status !== 'string' || !GOAL_STATUSES.has(status)) return
+    if (g === undefined || this.goal !== g) return
+    if (typeof status !== 'string' || !GOAL_STATUSES.has(status)) return
     g.status = status as GoalStatus
     this.save()
   }
@@ -1016,7 +1065,9 @@ export class GoalController {
       awaitingAnswer: g.awaitingAnswer === true,
       open: Array.isArray(g.open) ? g.open.map(String) : [],
     }
-    if (typeof data.outcome === 'string' && GOAL_STATUSES.has(data.outcome)) this.outcome = data.outcome
+    if (typeof data.outcome === 'string' && GOAL_STATUSES.has(data.outcome)) {
+      this.outcome = data.outcome
+    }
   }
 
   private save(): void {
