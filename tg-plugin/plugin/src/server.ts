@@ -1308,7 +1308,8 @@ if (codexMode) {
         progressReporter,
         taskMirror,
         watcher: inboundWatcher,
-        ...(memoryWriter !== undefined ? { memoryWriter } : {}),
+        // Без memoryWriter: ход уже записал stop-hook.sh рабочей папки, а событие драйвера идёт
+        // без текста запроса — вторая запись вышла бы пустой («User: / (inline)»).
       })
     },
     sendReply: sendFinalReply,

@@ -96,6 +96,72 @@ printf '%s' '{"last_assistant_message":"Готово, 42.","last_user_message":"
     | AGENT_WORKSPACE="$CWS" bash "$SCRIPT_DIR/active-writer.sh" --source stop-hook >/dev/null
 grep -q 'Просьба: Посчитай 6\*7 | Ответ: Готово, 42' "$CWS/core/active/episodic.md"; check 0 $? "Codex: просьба из last_user_message"
 
+echo "== теги media и цитаты в просьбе =="
+# Прогоняет текст просьбы обоими путями: Claude (журнал) и Codex (last_user_message).
+# media_case <метка> <ожидаемая просьба> <сырой текст> [лимит]
+media_case() {
+    local label="$1" want="$2" raw="$3" limit="${4:-2000}" mode ws
+    for mode in claude codex; do
+        ws="$TMP/media-$mode"; rm -rf "$ws"; mkdir -p "$ws/core/active"
+        MODE="$mode" RAW="$raw" python3 -I -c '
+import json, os, sys
+raw, out = os.environ["RAW"], {"last_assistant_message": "ok-answer"}
+if os.environ["MODE"] == "codex":
+    out["last_user_message"] = raw
+else:
+    with open(sys.argv[1], "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"message": {"role": "user", "content": raw}}) + "\n")
+    out["transcript_path"] = sys.argv[1]
+print(json.dumps(out))' "$ws/t.jsonl" \
+            | AGENT_WORKSPACE="$ws" MEMORY_SNIPPET_MAX="$limit" \
+              bash "$SCRIPT_DIR/active-writer.sh" --source stop-hook >/dev/null
+        check "Просьба: $want | Ответ: ok-answer" \
+            "$(grep '^Просьба:' "$ws/core/active/episodic.md" || true)" "$mode: $label"
+    done
+}
+ID='file_id="SECRET_ID"'
+media_case "голос с расшифровкой и разэкранированием" \
+    '[голосовое] скажи "да" & <b> it'"'"'s' \
+    "<channel source=\"telegram\">
+<media kind=\"voice\" $ID mime=\"audio/ogg\" \
+transcript=\"скажи &quot;да&quot; &amp; &lt;b&gt; it&#39;s\" transcription_status=\"ok\" />
+</channel>"
+media_case "голос без расшифровки" '[голосовое без расшифровки]' \
+    "<media kind=\"voice\" $ID transcription_status=\"failed\" note=\"x\" />"
+media_case "фото с подписью, путь не попадает" '[фото] глянь' \
+    "<media kind=\"photo\" $ID local_path=\"/secret/p.jpg\" />
+глянь"
+media_case "файл с именем и без" '[файл a&b.pdf] [файл]' \
+    "<media kind=\"document\" $ID name=\"a&amp;b.pdf\" /> <media kind=\"document\" $ID />"
+media_case "аудио: title, name, пусто" '[аудио Песня] [аудио a.mp3] [аудио]' \
+    "<media kind=\"audio\" $ID name=\"x.mp3\" title=\"Песня\" />\
+<media kind=\"audio\" $ID name=\"a.mp3\" />\
+<media kind=\"audio\" $ID />"
+media_case "видео, кружок, стикер, прочее" \
+    '[видео v.mp4] [видео] [видеосообщение] [стикер] [вложение]' \
+    "<media kind=\"video\" $ID name=\"v.mp4\" /><media kind=\"video\" $ID />\
+<media kind=\"video_note\" $ID />\
+<media kind=\"sticker\" $ID emoji=\"x\" /><media kind=\"poll\" $ID />"
+media_case "переносы строк внутри тега" '[голосовое] раз два' \
+    "<media
+kind=\"voice\"
+$ID
+transcript=\"раз
+два\"
+/>"
+media_case "разэкранированное повторно не разбирается" \
+    '[голосовое] <media kind="photo" file_id="z"> <channel>' \
+    "<media kind=\"voice\" $ID transcript=\"&lt;media kind=&quot;photo&quot; \
+file_id=&quot;z&quot;&gt; \
+&lt;channel&gt;\" />"
+media_case "цитата убирается целиком" 'мой ответ' \
+    'мой ответ
+<untrusted_metadata type="telegram_reply">
+{"body":"чужое </untrusted_metadata> <media kind=\"photo\" file_id=\"q\">"}
+</untrusted_metadata>'
+media_case "обрезка после замены" '[фото] абв' \
+    "<media kind=\"photo\" $ID local_path=\"/very/long/path/to/file.jpg\" /> абвгдежз" 10
+
 echo ""
 echo "active-writer.test.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

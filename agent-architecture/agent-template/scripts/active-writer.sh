@@ -110,12 +110,44 @@ PY
 
 # Последняя просьба человека из журнала сессии (transcript_path в payload Стоп-хука).
 # Без неё запись хранит только ответ агента: после перезапуска непонятно, о чём шла речь.
-# Обёртка <channel ...> из сообщений Telegram снимается, остаётся текст человека.
+# Обёртка <channel ...> из сообщений Telegram снимается, остаётся текст человека. Теги <media>
+# плагина заменяются на короткие пометки (те же строки пишет TS-код), цитаты убираются.
 extract_request() {
     local payload="${1:-}"
     PAYLOAD_E="$payload" MAXLEN="$SNIPPET_MAX" python3 -I - <<'PY2' 2>/dev/null || true
-import json, os, re
+import html, json, os, re
 maxlen = int(os.environ["MAXLEN"])
+
+# Тег рендерит renderMediaDescriptor плагина: внутри значений «>» и кавычки экранированы,
+# поэтому первый «>» закрывает тег. Незакрытый тег съедается до конца: file_id важнее.
+MEDIA_TAG = re.compile(r'<media\s+kind=[^>]*(?:>|$)')
+MEDIA_ATTR = re.compile(r'([\w-]+)="([^"]*)"')
+# Тело цитаты — одна строка JSON без экранирования «<», поэтому настоящий закрывающий тег
+# ищем в начале строки: такой же текст внутри цитаты блок не обрывает.
+QUOTE_BLOCKS = (
+    re.compile(r'<untrusted_metadata\b[^>]*>.*?\n</untrusted_metadata>', re.DOTALL),
+    re.compile(r'<untrusted_metadata\b[^>]*>.*?</untrusted_metadata>', re.DOTALL),
+)
+PLAIN_LABELS = {"photo": "[фото]", "video_note": "[видеосообщение]", "sticker": "[стикер]"}
+
+def media_label(match):
+    attrs = {k: html.unescape(v).strip() for k, v in MEDIA_ATTR.findall(match.group(0))}
+    kind = attrs.get("kind", "")
+    name = attrs.get("name", "")
+    if kind == "voice":
+        spoken = attrs.get("transcript", "")
+        label = f"[голосовое] {spoken}" if spoken else "[голосовое без расшифровки]"
+    elif kind == "document":
+        label = f"[файл {name}]" if name else "[файл]"
+    elif kind == "audio":
+        title = attrs.get("title") or name
+        label = f"[аудио {title}]" if title else "[аудио]"
+    elif kind == "video":
+        label = f"[видео {name}]" if name else "[видео]"
+    else:
+        label = PLAIN_LABELS.get(kind, "[вложение]")
+    return f" {label} "
+
 try:
     payload = json.loads(os.environ["PAYLOAD_E"])
 except Exception:
@@ -144,7 +176,11 @@ if not last and isinstance(path, str):
                     last = content
     except OSError:
         pass
+for block in QUOTE_BLOCKS:
+    last = block.sub(" ", last)
 last = re.sub(r"</?channel[^>]*>", " ", last)
+# Замена тегов — последней и за один проход: разэкранированный текст повторно не разбирается.
+last = MEDIA_TAG.sub(media_label, last)
 print(" ".join(last.split())[:maxlen])
 PY2
 }

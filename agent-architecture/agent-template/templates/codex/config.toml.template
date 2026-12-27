@@ -19,6 +19,10 @@ model_auto_compact_token_limit = 190000
 # pii-proxy не принимает сжатое тело запроса: проверить его на ПДн нельзя.
 enable_request_compression = false
 
+# Инструмент плана в codex 0.171 по умолчанию выключен; план показывается в Telegram.
+[tools.update_plan]
+enabled = true
+
 [model_providers.labops-pii]
 name = "labops-pii"
 base_url = "{{PII_PROXY_URL}}/backend-api/codex"

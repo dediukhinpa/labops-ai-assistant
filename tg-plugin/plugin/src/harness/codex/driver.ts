@@ -4,6 +4,7 @@
 // Входы (Telegram, задачи agent router, webhook) приходят в deliver() и идут в одну очередь.
 // Свободна нить — сообщение начинает ход (turn/start). Ход уже идёт и сообщение из того же
 // чата — оно доставляется вдогонку (turn/steer), как дописка человека в активный разговор.
+// Задачи с доски и webhook вдогонку не идут: каждая — отдельный ход.
 // Из другого чата — ждёт конца хода: финальный ответ хода уходит в чат, который его начал.
 //
 // Выходы: события хода → статус и прогресс в Telegram (через формат хуков Claude, см.
@@ -26,6 +27,10 @@
 // Надёжность входа: сообщения, ждущие в очереди, сквозь пишутся в файл очереди и
 // восстанавливаются на старте; задачи из папки-очереди подтверждаются (файл удаляется) только
 // после конца хода, который их взял (DeliveryHandle).
+//
+// Упавший ход (turn-retry.ts): временный сбой повторяется после паузы, но ход, который уже
+// что-то сделал, исходным текстом не повторяется — в нить идёт «продолжи», а при неизвестном
+// исходе действия решает человек. Вход идущего хода лежит в файле очереди и переживает падение.
 
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
@@ -34,6 +39,7 @@ import type { Logger } from '../../log.js'
 import type { ChannelEvent } from '../../channel/notify.js'
 import { formatChannelInbound } from '../../channel/notify.js'
 import type { ElicitationRequest, ElicitationResult } from '../../channel/elicitation.js'
+import { diaryText } from '../../memory/diary-text.js'
 import {
   clearHookNotice,
   findRequiredHookProblem,
@@ -42,6 +48,15 @@ import {
   type RequiredHook,
 } from './required-hook.js'
 import { AppServerConnection, RPC_METHOD_NOT_FOUND, RpcError, type LineTransport } from './rpc.js'
+import {
+  actionsOf,
+  classifyTurnError,
+  continuationText,
+  gaveUpNotice,
+  TURN_RETRY_PAUSES_MS,
+  uncertainNotice,
+  type TurnTrace,
+} from './turn-retry.js'
 import {
   isAsyncAgentMessage,
   lastAgentMessage,
@@ -135,13 +150,13 @@ const RETRY_UNIT_MS: Record<string, number> = { second: 1_000, minute: 60_000, h
 const DAY_MS = 86_400_000
 
 /**
- * Ход упал из-за достигнутого лимита использования модели (а не иной ошибки). Распознаётся по
- * тексту ошибки бэкенда ChatGPT/Codex («You've hit your usage limit … try again at …»).
+ * Ход упал из-за исчерпанного лимита использования модели — по одному тексту ошибки. Краткий
+ * 429 («слишком часто, повторите через секунды») лимитом не считается: см. classifyTurnError.
  *
  * @param message Текст ошибки хода (turn.error.message).
  */
 export function isUsageLimitError(message: string): boolean {
-  return /usage limit|hit your usage|rate.?limit|too many requests|quota|try again (?:at|in)\b/i.test(message)
+  return classifyTurnError({ message }).kind === 'limit'
 }
 
 /**
@@ -191,14 +206,17 @@ export function usageLimitRetryDelayMs(
 
 /**
  * Сообщение клиенту о лимите: исходный текст ошибки (в нём названо время снятия) плюс когда
- * будет авто-повтор. retryAt — абсолютное время запланированного повтора (мс эпохи).
+ * будет авто-повтор. retryAt — абсолютное время запланированного повтора (мс эпохи);
+ * willRetry = false — исход последнего действия неизвестен, запрос сам не повторится.
  */
-export function usageLimitNotice(originalMessage: string, retryAt: number): string {
+export function usageLimitNotice(originalMessage: string, retryAt: number, willRetry = true): string {
   const hhmm = new Date(retryAt).toISOString().slice(11, 16)
   return (
     `⚠️ Достигнут лимит использования модели.\n${originalMessage.trim()}\n\n` +
-    `⏳ Повторю ваш последний запрос автоматически после снятия лимита — ориентировочно ${hhmm} UTC ` +
-    `(с запасом). Пока лимит действует, новые сообщения встанут в очередь и уйдут агенту следом.`
+    (willRetry
+      ? '⏳ Повторю ваш последний запрос автоматически после снятия лимита'
+      : '⏳ Снова смогу работать после снятия лимита') +
+    ` — ориентировочно ${hhmm} UTC (с запасом). Пока лимит действует, новые сообщения встанут в очередь и уйдут агенту следом.`
   )
 }
 
@@ -222,6 +240,14 @@ export type MemoryHook = 'session-start' | 'stop' | 'precompact' | 'heartbeat' |
 export interface DeliveryHandle {
   ack(): void
   release(): void
+  /** Повторы кончились или исход неизвестен: копию отложить, а не удалять (папка failed/). */
+  fail?(): void
+  /** Записать в копию, что ход по ней уже сделал: повторная выдача не начнёт задачу сначала. */
+  touch?(trace: TurnTrace, failures: number): void
+  /** Что сделал ход прошлого процесса по этой копии. */
+  touched?: TurnTrace
+  /** Сколько раз ход по этой копии уже падал на временном сбое. */
+  failures?: number
 }
 
 /**
@@ -367,6 +393,8 @@ export interface CodexDriverDeps {
   requiredHook?: RequiredHook
   /** Файл очереди входящих; по умолчанию codex-queue.json рядом с stateFile. */
   queueFile?: string
+  /** Сколько ждать конца хода при переходе мимо прокси, мс (по умолчанию PII_INTERRUPT_TIMEOUT_MS). */
+  piiInterruptMs?: number
   /** Предел молчания хода без незавершённых элементов, мс (по умолчанию TURN_STALL_DEFAULT_MS). */
   turnStallMs?: number
   /** Предел молчания при незавершённом элементе, мс (по умолчанию ITEM_STALL_DEFAULT_MS). */
@@ -381,6 +409,8 @@ export interface CodexDriverDeps {
   limitRetryFallbackMs?: number
   /** Смещение пояса (минуты) для разбора «try again at H:MM» в тексте лимита (по умолчанию 0 = UTC). */
   limitTzOffsetMin?: number
+  /** Паузы перед повторами временного сбоя, мс (по умолчанию TURN_RETRY_PAUSES_MS). */
+  turnRetryPausesMs?: readonly number[]
   /** Ротация нити: после скольких ходов пересоздавать (по умолчанию CONTEXT_ROTATE_TURNS_DEFAULT; 0 — выкл). */
   rotateEveryTurns?: number
   /** Ротация нити: при каком размере журнала нити в байтах пересоздавать (по умолчанию CONTEXT_ROTATE_BYTES_DEFAULT; 0 — выкл). */
@@ -405,6 +435,17 @@ interface QueuedInput {
   refreshTools?: boolean
   /** Время (мс эпохи), когда подключение стало известно: app-server новее — перезапуск не нужен. */
   refreshTs?: number
+  /** Сколько раз ход с этим входом уже падал на временном сбое. */
+  attempts?: number
+  /** Ход с этим входом уже что-то сделал: вместо текста уйдёт «продолжи» (continuationText). */
+  resume?: TurnTrace
+  /** Вход возвращён в очередь после прерванного хода: /stop снимает и его. */
+  replay?: boolean
+  /**
+   * Id упавшего хода: его входы повторяются вместе. Иначе «продолжи» ушло бы отдельно от имени
+   * человека и отдельно от задачи, и второй ход не знал бы, что сделал первый.
+   */
+  group?: string
 }
 
 /** Источники входа, которые считаются человеческими (не фоновыми). */
@@ -428,6 +469,24 @@ interface ActiveTurn {
   messageIds: number[]
   /** Служебный ход: без статуса, ответа и ошибок в чат; уступает сообщению человека. */
   silent: boolean
+  /** Действия хода (id → подпись и завершено ли): от них зависит, можно ли повторять. */
+  actions: Map<string, { label: string; done: boolean }>
+  /** Id действий, оборванных нашим turn/interrupt: исход неизвестен, что бы ни сказал элемент. */
+  cutOff: Set<string>
+  /** Дописки в пути (turn/steer без ответа): конец хода разбирается после них. */
+  steers: Set<Promise<boolean>>
+  /** Входы этих дописок: судьбу каждого решает ответ на turn/steer. */
+  steering: Set<QueuedInput>
+  /** Идёт разбор ждущих дописок: второй разбор отправил бы те же сообщения ещё раз. */
+  steeringQueue: boolean
+  /** Ход закончился, итог разбирается: новых дописок не принимает. */
+  finishing: boolean
+  /** Входы, дописанные вдогонку, которые модель ещё не видела: их повторять можно и нужно. */
+  unseen: Set<QueuedInput>
+  /** Человек прислал /stop: ход не повторяется, его обрывок не отправляется. */
+  stopped: boolean
+  /** Зависший ход, от которого драйвер отказался: на старте не восстанавливается. */
+  abandoned: boolean
 }
 
 /** Сохранённое состояние нити между перезапусками драйвера. */
@@ -439,6 +498,12 @@ interface ThreadState {
   resumeFailures?: number
 }
 
+/** Сообщение человеку, найденное при старте; лежит в файле, пока не отправлено. */
+interface StartNotice {
+  chatId: string
+  text: string
+}
+
 /** Вход очереди в файле (без подтверждения: у задач есть свои файлы). */
 interface PersistedInput {
   text: string
@@ -446,6 +511,11 @@ interface PersistedInput {
   messageId?: number
   /** Старый файл без поля читается как «от человека» (раньше в очереди были почти только они). */
   human?: boolean
+  attempts?: number
+  resume?: TurnTrace
+  replay?: boolean
+  /** Только у входов идущего хода: дописка, которую модель ещё не видела. */
+  unseen?: boolean
 }
 
 /**
@@ -550,6 +620,12 @@ export class CodexDriver {
   private limitedUntil = 0
   /** Таймер авто-повтора после снятия лимита. */
   private limitRetryTimer: ReturnType<typeof setTimeout> | undefined
+  /** До какого времени (мс эпохи) ждать перед повтором после временного сбоя. */
+  private retryUntil = 0
+  /** Таймер повтора после временного сбоя. */
+  private retryTimer: ReturnType<typeof setTimeout> | undefined
+  /** Сообщения человеку, найденные при разборе файла очереди: отправляются после старта нити. */
+  private readonly startNotices: StartNotice[] = []
   /** Клиент уже уведомлён о текущем эпизоде лимита (чтобы не слать повторные уведомления). */
   private limitNotified = false
   /** Ходов с начала текущей нити — для ротации контекста (сбрасывается при создании нити). */
@@ -636,6 +712,7 @@ export class CodexDriver {
       )
       this.modeTimer.unref?.()
     }
+    await this.sendStartNotices()
     void this.pump()
   }
 
@@ -775,6 +852,9 @@ export class CodexDriver {
       // Драйвер больше не работает: новых ходов и повторного срабатывания сторожа не будет,
       // пока server.ts завершает процесс.
       this.ready = false
+      // Человеку сказано повторить запрос самому: сам зависший ход на старте не возвращается.
+      turn.abandoned = true
+      this.persistQueue()
       if (this.heartbeatTimer !== undefined) clearInterval(this.heartbeatTimer)
       this.exit(null)
     } finally {
@@ -924,15 +1004,17 @@ export class CodexDriver {
    * обрабатывается как обычно и не повторяется — ответ уже был.
    */
   private async interruptForReplay(turn: ActiveTurn): Promise<void> {
+    const limitMs = this.deps.piiInterruptMs ?? PII_INTERRUPT_TIMEOUT_MS
     this.cancelPendingAsk()
     this.cancelElicitations()
     this.interrupting = turn
+    for (const [id, action] of turn.actions) if (!action.done) turn.cutOff.add(id)
     this.deps.log.info('codex turn interrupted for direct mode', { turn_id: turn.id })
     try {
       await this.conn?.request(
         'turn/interrupt',
         { threadId: this.threadId, turnId: turn.id },
-        PII_INTERRUPT_TIMEOUT_MS,
+        limitMs,
       )
     } catch (err) {
       this.deps.log.warn('codex turn/interrupt failed — replaying anyway', {
@@ -942,21 +1024,63 @@ export class CodexDriver {
     // Ждём turn/completed прерванного хода; не пришёл — старый app-server всё равно закрывается.
     for (
       let waited = 0;
-      this.active === turn && waited < PII_INTERRUPT_TIMEOUT_MS;
+      this.active === turn && waited < limitMs;
       waited += INTERRUPT_POLL_MS
     ) {
       await new Promise(resolve => setTimeout(resolve, INTERRUPT_POLL_MS))
     }
     if (this.active === turn) {
       this.active = undefined
-      this.requeueForReplay(turn)
+      // Дописку без ответа вернёт в очередь её отправитель, когда соединение закроется.
+      turn.inputs = turn.inputs.filter(q => !turn.steering.has(q))
+      if (!turn.stopped) await this.requeueOrAsk(turn)
+      else for (const q of turn.inputs) q.handle?.ack()
     }
     this.interrupting = undefined
   }
 
-  /** Вернуть вход хода в начало очереди: повтор напрямую, реакция «прочитано» уже стоит. */
-  private requeueForReplay(turn: ActiveTurn): void {
-    const inputs = turn.inputs.map(q => ({ ...q, messageId: undefined }))
+  /** Что ход сделал к этому моменту. */
+  private traceOf(turn: ActiveTurn): TurnTrace {
+    const done: string[] = []
+    const open: string[] = []
+    for (const [id, a] of turn.actions) (a.done && !turn.cutOff.has(id) ? done : open).push(a.label)
+    return { threadId: this.threadId, done, open }
+  }
+
+  /**
+   * Вернуть вход упавшего хода в начало очереди — или отдать решение человеку. Ход ничего не
+   * сделал — вход повторяется как есть; сделал — вместо него уйдёт «продолжи»; исход последнего
+   * действия неизвестен — повтора нет, задача откладывается в failed/.
+   *
+   * @param turn Упавший или прерванный ход.
+   * @param attempts Новое число неудачных попыток; не задано — прежнее (лимит, смена прокси).
+   * @returns true — вход в очереди; false — спросили человека.
+   */
+  private async requeueOrAsk(turn: ActiveTurn, attempts?: number): Promise<boolean> {
+    const trace = this.traceOf(turn)
+    if (trace.open.length > 0) {
+      // Дописку, которую модель не видела, терять нельзя: она уйдёт обычным новым ходом.
+      const unseen = turn.inputs.filter(q => turn.unseen.has(q))
+      turn.inputs = turn.inputs.filter(q => !turn.unseen.has(q))
+      turn.messageIds = turn.messageIds.filter(id => !unseen.some(q => q.messageId === id))
+      for (const q of turn.inputs) settleFailed(q)
+      this.queue.unshift(...unseen)
+      this.persistQueue()
+      this.deps.log.warn('codex turn not replayed: action outcome unknown', { turn_id: turn.id, open: trace.open })
+      await this.deliverFrom(turn, uncertainNotice(trace))
+      await this.closeTurn(turn, turn.lastAgentText)
+      return false
+    }
+    const inputs = turn.inputs.map((q): QueuedInput => {
+      const next: QueuedInput = { ...q, messageId: undefined, replay: true }
+      if (turn.inputs.length > 1 && turn.id !== '') next.group = turn.id
+      if (attempts !== undefined) next.attempts = attempts
+      if (trace.done.length > 0 && !turn.unseen.has(q)) {
+        next.resume = { ...trace, done: [...(q.resume?.done ?? []), ...trace.done] }
+      }
+      q.handle?.touch?.(next.resume ?? { ...trace, done: [] }, next.attempts ?? 0)
+      return next
+    })
     this.queue.unshift(...inputs)
     this.persistQueue()
     if (turn.messageIds.length > 0) {
@@ -966,7 +1090,9 @@ export class CodexDriver {
     this.deps.log.info('codex turn input queued for replay', {
       chat_id: turn.chatId,
       messages: inputs.length,
+      actions_done: trace.done.length,
     })
+    return true
   }
 
   /**
@@ -974,9 +1100,8 @@ export class CodexDriver {
    * один раз уведомить клиента (исходный текст ошибки + время авто-повтора) и запланировать
    * повтор после снятия лимита с запасом. Пока лимит действует, pump() ходы не стартует.
    */
-  private handleUsageLimit(turn: ActiveTurn, message: string): void {
+  private async handleUsageLimit(turn: ActiveTurn, message: string): Promise<void> {
     this.deps.log.warn('codex turn hit usage limit', { turn_id: turn.id, chat_id: turn.chatId })
-    this.requeueForReplay(turn)
     const delay = usageLimitRetryDelayMs(message, this.now(), {
       bufferMs: this.deps.limitRetryBufferMs ?? USAGE_LIMIT_RETRY_BUFFER_DEFAULT_MS,
       fallbackMs: this.deps.limitRetryFallbackMs ?? USAGE_LIMIT_RETRY_FALLBACK_DEFAULT_MS,
@@ -984,10 +1109,6 @@ export class CodexDriver {
       tzOffsetMin: this.deps.limitTzOffsetMin ?? 0,
     })
     this.limitedUntil = this.now() + delay
-    if (!this.limitNotified) {
-      this.limitNotified = true
-      void this.safeDeliver(turn.chatId, usageLimitNotice(message, this.limitedUntil))
-    }
     if (this.limitRetryTimer !== undefined) clearTimeout(this.limitRetryTimer)
     this.limitRetryTimer = setTimeout(() => {
       this.limitRetryTimer = undefined
@@ -995,6 +1116,49 @@ export class CodexDriver {
       void this.pump()
     }, delay)
     this.limitRetryTimer.unref?.()
+    const requeued = await this.requeueOrAsk(turn)
+    if (!this.limitNotified) {
+      this.limitNotified = true
+      void this.safeDeliver(turn.chatId, usageLimitNotice(message, this.limitedUntil, requeued))
+    }
+  }
+
+  /**
+   * Временный сбой хода (сеть, перегрузка, краткий 429): повторить после паузы. Человеку о
+   * паузе не пишем — обычно повтор проходит, и сбой ему незаметен.
+   *
+   * @returns false — попытки кончились, ход закрывается как упавший.
+   */
+  private async retryTransient(turn: ActiveTurn, message: string, retryAfterMs?: number): Promise<boolean> {
+    const pauses = this.deps.turnRetryPausesMs ?? TURN_RETRY_PAUSES_MS
+    const failures = failuresOf(turn)
+    const pause = pauses[failures]
+    if (pause === undefined) return false
+    const delay = Math.max(pause, retryAfterMs ?? 0)
+    this.retryUntil = this.now() + delay
+    if (this.retryTimer !== undefined) clearTimeout(this.retryTimer)
+    this.retryTimer = setTimeout(() => {
+      this.clearRetryPause()
+      void this.pump()
+    }, delay)
+    this.retryTimer.unref?.()
+    this.deps.log.warn('codex turn failed on a transient error', {
+      turn_id: turn.id,
+      error: message,
+      attempt: failures + 1,
+      retry_in_ms: delay,
+    })
+    if (!(await this.requeueOrAsk(turn, failures + 1))) {
+      this.clearRetryPause()
+      void this.pump()
+    }
+    return true
+  }
+
+  private clearRetryPause(): void {
+    if (this.retryTimer !== undefined) clearTimeout(this.retryTimer)
+    this.retryTimer = undefined
+    this.retryUntil = 0
   }
 
   /**
@@ -1014,7 +1178,7 @@ export class CodexDriver {
     if (this.stopping) return false
     // /stop из Telegram: прервать текущий ход, а не дописывать «/stop» модели.
     if (event.meta.command === 'stop') {
-      await this.interrupt()
+      await this.stopChat(chatId)
       handle?.ack()
       return true
     }
@@ -1030,8 +1194,19 @@ export class CodexDriver {
     }
     const refreshTs = Number(event.meta.refresh_ts)
     if (input.refreshTools === true && Number.isFinite(refreshTs) && refreshTs > 0) input.refreshTs = refreshTs
-    // Ждём ответ на синхронный вопрос этого чата: это сообщение — ответ, а не новый ход/вход.
-    if (input.silent !== true && input.refreshTools !== true && this.pendingAsk !== undefined && this.pendingAsk.chatId === chatId) {
+    // Задачу уже начинал прошлый процесс: сначала её не начинаем, исход неизвестен — к человеку.
+    if (handle?.touched !== undefined) {
+      if (handle.touched.open.length > 0) {
+        await this.safeDeliver(chatId, uncertainNotice(handle.touched))
+        settleFailed(input)
+        return true
+      }
+      if (handle.touched.done.length > 0) input.resume = handle.touched
+      if (handle.failures !== undefined && handle.failures > 0) input.attempts = handle.failures
+    }
+    // Ждём ответ на синхронный вопрос этого чата: сообщение человека — ответ, а не новый
+    // ход/вход. Задача с доски и webhook ответом быть не могут.
+    if (input.human && input.silent !== true && input.refreshTools !== true && this.pendingAsk !== undefined && this.pendingAsk.chatId === chatId) {
       const resolve = this.pendingAsk.resolve
       this.pendingAsk = undefined
       this.markRead(input)
@@ -1042,12 +1217,22 @@ export class CodexDriver {
     // Вход с обновлением инструментов вдогонку не идёт: сперва перезапуск между ходами.
     const joinable =
       this.active?.silent === false &&
+      // После /stop сообщение человека — новое задание: в прерываемый ход его не дописываем.
+      !this.active.stopped &&
+      // Задача с доски или webhook идёт своим ходом, в разговор человека не вливается.
+      input.human &&
       input.silent !== true &&
       input.refreshTools !== true &&
       // За входом с обновлением инструментов сообщения не обгоняют его (порядок человека).
       !this.queue.some(q => q.refreshTools === true)
-    if (joinable && this.ready && this.active !== undefined && this.active.id !== '' && this.active.chatId === chatId) {
-      if (await this.steer(this.active, input)) return true
+    if (joinable && this.ready && this.active !== undefined && !this.active.finishing && this.active.id !== '' && this.active.chatId === chatId) {
+      const turn = this.active
+      if (await this.steer(turn, input)) return true
+      // Пока дописка была в пути, человек прислал /stop: она отменена вместе с ходом.
+      if (turn.stopped) {
+        handle?.ack()
+        return true
+      }
     }
     this.queue.push(input)
     this.persistQueue()
@@ -1192,7 +1377,28 @@ export class CodexDriver {
     }
   }
 
-  /** Прервать текущий ход (команда /stop). */
+  /**
+   * /stop: снять ждущие сообщения этого чата и отложенный повтор, прервать текущий ход. Ещё не
+   * начатые задачи с доски остаются: это другая работа, она пойдёт своим ходом.
+   */
+  private async stopChat(chatId: string): Promise<void> {
+    const dropped = this.queue.filter(
+      q => q.chatId === chatId && q.silent !== true && (q.human || isRetry(q)),
+    )
+    for (const q of dropped) {
+      this.queue.splice(this.queue.indexOf(q), 1)
+      q.handle?.ack()
+    }
+    this.replayMessageIds.delete(chatId)
+    if (!this.queue.some(isRetry)) this.clearRetryPause()
+    if (this.active !== undefined && !this.active.silent) this.active.stopped = true
+    this.persistQueue()
+    this.deps.log.info('codex stop requested', { chat_id: chatId, dropped: dropped.length })
+    await this.interrupt()
+    void this.pump()
+  }
+
+  /** Прервать текущий ход. Id ещё не известен — прервёт startTurn, как только узнает его. */
   async interrupt(): Promise<void> {
     this.cancelPendingAsk()
     this.cancelElicitations()
@@ -1218,6 +1424,7 @@ export class CodexDriver {
     this.cancelPendingAsk()
     if (this.heartbeatTimer !== undefined) clearInterval(this.heartbeatTimer)
     if (this.limitRetryTimer !== undefined) clearTimeout(this.limitRetryTimer)
+    this.clearRetryPause()
     await this.safeMemory('session-end', { hook_event_name: 'SessionEnd', reason: 'driver-stop' })
     this.conn?.close()
   }
@@ -1261,17 +1468,25 @@ export class CodexDriver {
    * штатную остановку. Входы с DeliveryHandle не пишутся: их копия — файл задачи.
    */
   private persistQueue(): void {
-    const items: PersistedInput[] = this.queue
-      .filter(q => q.handle === undefined)
-      .map(q => ({
-        text: q.text,
-        chatId: q.chatId,
-        human: q.human,
-        ...(q.messageId !== undefined ? { messageId: q.messageId } : {}),
-      }))
+    const items = this.queue.filter(q => q.handle === undefined).map(persisted)
+    const turn = this.active
+    // Вход идущего хода — отдельно, с отметкой о действиях: процесс может упасть посреди хода.
+    const inflight =
+      turn !== undefined && !turn.silent && !turn.stopped && !turn.abandoned
+        ? turn.inputs
+            .filter(q => q.handle === undefined)
+            .map(q => ({ ...persisted(q), ...(turn.unseen.has(q) ? { unseen: true } : {}) }))
+        : []
+    const notices = this.startNotices
     try {
-      if (items.length === 0) rmSync(this.queueFile, { force: true })
-      else writeJsonAtomic(this.queueFile, { items })
+      if (items.length + inflight.length + notices.length === 0) rmSync(this.queueFile, { force: true })
+      else {
+        writeJsonAtomic(this.queueFile, {
+          items,
+          ...(inflight.length > 0 ? { inflight: { items: inflight, trace: this.traceOf(turn!) } } : {}),
+          ...(notices.length > 0 ? { notices } : {}),
+        })
+      }
     } catch (err) {
       this.deps.log.warn('codex queue persist failed', { error: err instanceof Error ? err.message : String(err) })
     }
@@ -1284,44 +1499,129 @@ export class CodexDriver {
     } catch {
       return
     }
-    let items: unknown[] = []
+    let data: Record<string, unknown> = {}
     try {
-      const data = record(JSON.parse(raw))
-      items = Array.isArray(data.items) ? (data.items as unknown[]) : []
+      data = record(JSON.parse(raw))
     } catch {
       this.deps.log.warn('codex queue file unreadable — dropped')
     }
-    for (const it of items) {
-      const r = record(it)
-      if (typeof r.text !== 'string' || typeof r.chatId !== 'string' || r.chatId === '') continue
-      this.queue.push({
-        text: r.text,
-        chatId: r.chatId,
-        messageId: typeof r.messageId === 'number' ? r.messageId : undefined,
-        // Старый файл без поля — вход от Telegram.
-        human: r.human !== false,
-      })
+    for (const it of Array.isArray(data.notices) ? (data.notices as unknown[]) : []) {
+      const n = record(it)
+      if (typeof n.chatId === 'string' && typeof n.text === 'string') {
+        this.startNotices.push({ chatId: n.chatId, text: n.text })
+      }
     }
+    this.restoreInflight(record(data.inflight))
+    this.queue.push(...restoredInputs(data.items))
     if (this.queue.length > 0) this.deps.log.info('codex queue restored', { messages: this.queue.length })
     this.persistQueue()
+  }
+
+  /** Вход хода, посреди которого процесс умер: по тем же правилам, что и упавший ход. */
+  private restoreInflight(inflight: Record<string, unknown>): void {
+    const all = Array.isArray(inflight.items) ? (inflight.items as unknown[]) : []
+    // Дописка, которую модель не видела, — обычный новый вход, что бы ни случилось с ходом.
+    const unseen = restoredInputs(all.filter(it => record(it).unseen === true))
+    const inputs = restoredInputs(all.filter(it => record(it).unseen !== true))
+    this.restoreSeen(inputs, inflight)
+    this.queue.push(...unseen)
+  }
+
+  private restoreSeen(inputs: QueuedInput[], inflight: Record<string, unknown>): void {
+    const first = inputs[0]
+    if (first === undefined) return
+    const trace = parseTrace(inflight.trace) ?? { threadId: '', done: [], open: [] }
+    const failures = Math.max(...inputs.map(q => q.attempts ?? 0))
+    if (trace.open.length > 0) {
+      this.startNotices.push({ chatId: first.chatId, text: uncertainNotice(trace) })
+      return
+    }
+    if (failures >= (this.deps.turnRetryPausesMs ?? TURN_RETRY_PAUSES_MS).length) {
+      this.startNotices.push({
+        chatId: first.chatId,
+        text: gaveUpNotice('агент перезапустился посреди работы', failures + 1, trace.done),
+      })
+      return
+    }
+    for (const q of inputs) {
+      const done = [...(q.resume?.done ?? []), ...trace.done]
+      this.queue.push({
+        ...q,
+        attempts: failures + 1,
+        replay: true,
+        ...(done.length > 0 ? { resume: { ...trace, done } } : {}),
+      })
+    }
+  }
+
+  /** Отправить найденное при старте; неотправленное остаётся в файле до следующего запуска. */
+  private async sendStartNotices(): Promise<void> {
+    for (const notice of [...this.startNotices]) {
+      if (!(await this.safeDeliver(notice.chatId, notice.text))) continue
+      this.startNotices.splice(this.startNotices.indexOf(notice), 1)
+      this.persistQueue()
+    }
+  }
+
+  /** Отметить действия хода в постоянных копиях его входов (файл очереди, файлы задач). */
+  private recordActions(turn: ActiveTurn): void {
+    this.persistQueue()
+    const trace = this.traceOf(turn)
+    for (const q of turn.inputs) {
+      q.handle?.touch?.({ ...trace, done: [...(q.resume?.done ?? []), ...trace.done] }, q.attempts ?? 0)
+    }
+  }
+
+  /** Учесть действие хода: от этого зависит, можно ли повторить ход после сбоя. */
+  private trackAction(turn: ActiveTurn, method: string, item: CodexItem): void {
+    const changes = actionsOf(item, method === 'item/completed')
+    if (changes.length === 0) return
+    for (const c of changes) {
+      if (c.label === undefined) turn.actions.delete(c.id)
+      else turn.actions.set(c.id, { label: c.label, done: c.done })
+    }
+    if (!turn.silent) this.recordActions(turn)
   }
 
   private hookContext(chatId: string): HookContext {
     return { chatId, threadId: this.threadId, cwd: this.deps.workspace, transcriptPath: this.transcriptPath }
   }
 
-  private async steer(turn: ActiveTurn, input: QueuedInput): Promise<boolean> {
+  /**
+   * Дописать вход в идущий ход. Вход числится за ходом с момента отправки: упадёт ход или
+   * процесс, пока ответа нет, — дописка вернётся вместе с остальным входом.
+   *
+   * @returns false — app-server отказал (ход успел закончиться), вход снова ничей.
+   */
+  private steer(turn: ActiveTurn, input: QueuedInput): Promise<boolean> {
+    turn.inputs.push(input)
+    turn.unseen.add(input)
+    turn.steering.add(input)
+    this.persistQueue()
+    const sent = this.sendSteer(turn, input)
+    turn.steers.add(sent)
+    void sent.finally(() => {
+      turn.steers.delete(sent)
+      turn.steering.delete(input)
+    })
+    return sent
+  }
+
+  private async sendSteer(turn: ActiveTurn, input: QueuedInput): Promise<boolean> {
     try {
       await this.conn!.request('turn/steer', {
         threadId: this.threadId,
         expectedTurnId: turn.id,
         input: [textInput(input.text)],
       })
-      turn.inputs.push(input)
+      // Пока ответа не было, ход бросили (переход мимо прокси): дописка вернётся в очередь.
+      if (!turn.inputs.includes(input)) return false
       if (input.messageId !== undefined) turn.messageIds.push(input.messageId)
       this.markRead(input)
       return true
     } catch (err) {
+      turn.inputs = turn.inputs.filter(q => q !== input)
+      turn.unseen.delete(input)
       // Ход успел закончиться — сообщение начнёт следующий.
       this.deps.log.info('codex steer refused — queued for the next turn', {
         error: err instanceof Error ? err.message : String(err),
@@ -1336,13 +1636,19 @@ export class CodexDriver {
     if (!this.hookReady()) return
     // Действует лимит использования модели: ходы не стартуем, вход копится в очереди до авто-повтора.
     if (this.now() < this.limitedUntil) return
+    // Пауза перед повтором после временного сбоя: сбой общий, новый ход упал бы так же.
+    if (this.now() < this.retryUntil) return
     // Режим сменился — сначала переключиться: сообщение уйдёт уже в нужном режиме.
     if (this.desiredMode() !== this.appliedMode) {
       void this.maybeSwitchMode()
       return
     }
     // Служебный вход ждёт, пока в очереди есть сообщения людей и задачи, и идёт отдельным ходом.
-    const first = this.queue.find(q => q.silent !== true) ?? this.queue[0]!
+    // Человек — раньше задач: он ждёт ответа в чате.
+    const first =
+      this.queue.find(q => q.human && q.silent !== true) ??
+      this.queue.find(q => q.silent !== true) ??
+      this.queue[0]!
     // Вход с обновлением инструментов: app-server перезапускается между ходами (нить та же).
     // Если app-server уже новее подключения — перезапуск не нужен.
     if (first.refreshTools === true) {
@@ -1353,13 +1659,22 @@ export class CodexDriver {
       }
     }
     const silent = first.silent === true
-    // В один ход идут все ожидающие сообщения того же чата: человек дописал несколько подряд.
-    let batch = this.queue.filter(q => q.chatId === first.chatId && (q.silent === true) === silent)
+    // В один ход идут все ожидающие сообщения человека из того же чата: он дописал несколько
+    // подряд. Задача с доски или webhook — всегда отдельный ход.
+    let batch =
+      first.human || silent
+        ? this.queue.filter(
+            q => q.chatId === first.chatId && (q.silent === true) === silent && (silent || q.human),
+          )
+        : [first]
+    // Входы одного упавшего хода повторяются вместе, даже если это задача и дописка человека.
+    if (first.group !== undefined) {
+      batch = this.queue.filter(q => batch.includes(q) || q.group === first.group)
+    }
     // Вход с обновлением инструментов открывает свой ход после перезапуска: батч обрывается перед ним.
     const cut = batch.findIndex((q, i) => i > 0 && q.refreshTools === true)
     if (cut > 0) batch = batch.slice(0, cut)
     for (const q of batch) this.queue.splice(this.queue.indexOf(q), 1)
-    this.persistQueue()
     const turn: ActiveTurn = {
       id: '',
       chatId: first.chatId,
@@ -1371,9 +1686,19 @@ export class CodexDriver {
         ...batch.flatMap(q => (q.messageId !== undefined ? [q.messageId] : [])),
       ],
       silent,
+      actions: new Map(),
+      cutOff: new Set(),
+      steers: new Set(),
+      steering: new Set(),
+      steeringQueue: false,
+      finishing: false,
+      unseen: new Set(),
+      stopped: false,
+      abandoned: false,
     }
     if (!silent) this.replayMessageIds.delete(first.chatId)
     this.active = turn
+    this.persistQueue()
     this.openItems.clear()
     this.lastTurnActivity = this.now()
     const input: Array<Record<string, unknown>> = []
@@ -1381,24 +1706,56 @@ export class CodexDriver {
       input.push(textInput(this.sessionContext))
       this.sessionContext = ''
     }
-    for (const q of batch) input.push(textInput(q.text))
+    const resumed = batch.filter(q => q.resume !== undefined)
+    if (resumed.length > 0) {
+      const trace = resumed[0]!.resume!
+      input.push(textInput(continuationText(trace, this.threadId, resumed.map(q => q.text))))
+    }
+    for (const q of batch) if (q.resume === undefined) input.push(textInput(q.text))
     if (!silent) void this.emitStatus(promptHook(this.hookContext(turn.chatId)))
     try {
       const res = record(await this.conn!.request('turn/start', { threadId: this.threadId, input }))
       const id = record(res.turn).id
       if (turn.id === '' && typeof id === 'string') turn.id = id
       for (const q of batch) this.markRead(q)
-      await this.steerWaiting(turn)
+      if (turn.stopped) await this.interrupt()
+      else await this.steerWaiting(turn)
     } catch (err) {
-      this.deps.log.error('codex turn/start failed', {
-        error: err instanceof Error ? err.message : String(err),
-      })
+      const error = err instanceof Error ? err.message : String(err)
+      this.deps.log.error('codex turn/start failed', { error })
+      // Соединение закрыто — драйвер выходит, вход остаётся в файле очереди. Id хода уже есть —
+      // ход идёт, потерялся только ответ на запрос: повтор запустил бы его второй раз.
+      if (this.conn === undefined || this.conn.isClosed || turn.id !== '') return
+      if (!(err instanceof RpcError)) {
+        // Ответа нет, начался ли ход — неизвестно. Чистый перезапуск снимет его в любом случае,
+        // а вход лежит в файле и повторится по общим правилам.
+        this.ready = false
+        this.exit(null)
+        return
+      }
       if (this.active === turn) this.active = undefined
-      // Задачи отдаются папке-очереди обратно: повторит она (с пределом попыток).
-      for (const q of turn.inputs) q.handle?.release()
-      await this.deliverFrom(turn, '⚠️ Не удалось передать сообщение агенту, повторите позже.')
-      void this.pump()
+      await this.onStartRefused(turn, error)
     }
+  }
+
+  /** app-server не принял ход: модель вход не видела, повторить его безопасно. */
+  private async onStartRefused(turn: ActiveTurn, error: string): Promise<void> {
+    if (turn.silent) {
+      // Служебный вход вернёт папка-очередь (с пределом попыток).
+      for (const q of turn.inputs) q.handle?.release()
+    } else if (turn.stopped) {
+      for (const q of turn.inputs) q.handle?.ack()
+    } else if (classifyTurnError({ message: error }).kind === 'limit') {
+      await this.handleUsageLimit(turn, error)
+      return
+    } else {
+      if (await this.retryTransient(turn, error)) return
+      for (const q of turn.inputs) settleFailed(q)
+      await this.deliverFrom(turn, gaveUpNotice(error, failuresOf(turn) + 1, []))
+    }
+    this.persistQueue()
+    await this.closeTurn(turn, '')
+    void this.pump()
   }
 
   /**
@@ -1436,15 +1793,25 @@ export class CodexDriver {
       await this.yieldSilentTurn()
       return
     }
-    while (this.active === turn && turn.id !== '') {
-      const idx = this.queue.findIndex(q => q.chatId === turn.chatId && q.silent !== true)
-      if (idx < 0) return
-      const next = this.queue[idx]!
-      // Вход с обновлением инструментов ждёт своего хода, и всё, что за ним, — тоже (порядок).
-      if (next.refreshTools === true) return
-      if (!(await this.steer(turn, next))) return
-      this.queue.splice(this.queue.indexOf(next), 1)
-      this.persistQueue()
+    if (turn.steeringQueue) return
+    turn.steeringQueue = true
+    try {
+      while (this.active === turn && turn.id !== '' && !turn.stopped && !turn.finishing) {
+        const idx = this.queue.findIndex(q => q.chatId === turn.chatId && q.human && q.silent !== true)
+        if (idx < 0) return
+        const next = this.queue[idx]!
+        // Вход с обновлением инструментов ждёт своего хода, и всё, что за ним, — тоже (порядок).
+        if (next.refreshTools === true) return
+        // Из очереди — до ожидания: пока ответа нет, её меняют /stop и новые сообщения.
+        this.queue.splice(idx, 1)
+        if (await this.steer(turn, next)) continue
+        if (turn.stopped) next.handle?.ack()
+        else this.queue.splice(Math.min(idx, this.queue.length), 0, next)
+        this.persistQueue()
+        return
+      }
+    } finally {
+      turn.steeringQueue = false
     }
   }
 
@@ -1475,7 +1842,8 @@ export class CodexDriver {
         const id = record(p.turn).id
         if (turn !== undefined && turn.id === '' && typeof id === 'string') {
           turn.id = id
-          void this.steerWaiting(turn)
+          if (turn.stopped) void this.interrupt()
+          else void this.steerWaiting(turn)
         }
         return
       }
@@ -1488,6 +1856,8 @@ export class CodexDriver {
           return
         }
         if (turn === undefined) return
+        if (item.type === 'userMessage') markSeen(turn, item)
+        this.trackAction(turn, method, item)
         if (isAsyncAgentMessage(item)) {
           if (method === 'item/completed') this.onAsyncAgentMessage(turn, item)
           return
@@ -1543,6 +1913,9 @@ export class CodexDriver {
     const out = questions.length > 0 ? questionsToText(text, questions) : text
     if (out.trim() !== '') {
       turn.replies.add(normalizeForDedup(out))
+      // Человек это уже прочитал: повтор хода прислал бы то же сообщение второй раз.
+      turn.actions.set(item.id, { label: 'сообщение человеку', done: true })
+      if (!turn.silent) this.recordActions(turn)
       void this.deliverFrom(turn, out)
     }
   }
@@ -1560,6 +1933,14 @@ export class CodexDriver {
     if (turn === undefined) return
     const id = typeof turnData.id === 'string' ? turnData.id : ''
     if (turn.id !== '' && id !== '' && id !== turn.id) return
+    // Остановка драйвера оборвала ход: его вход лежит в файле и продолжится после запуска.
+    if (this.stopping && turnData.status === 'interrupted' && !turn.stopped) return
+    if (turn.finishing) return
+    turn.finishing = true
+    // Судьба дописок в пути должна решиться до разбора: принята — она часть хода, отказ —
+    // вернётся в очередь. Иначе сообщение попало бы и туда, и туда или пропало.
+    while (turn.steers.size > 0) await Promise.allSettled(turn.steers)
+    if (this.active !== turn) return
     this.cancelPendingAsk()
     this.cancelElicitations()
     this.active = undefined
@@ -1570,8 +1951,8 @@ export class CodexDriver {
     // не ошибка для пользователя — вход повторится напрямую после смены app-server.
     const proxyDead = this.desiredMode() === 'direct' && this.appliedMode !== 'direct'
     const interrupted = this.interrupting === turn && status === 'interrupted'
-    if (interrupted || (proxyDead && status === 'failed')) {
-      this.requeueForReplay(turn)
+    if (!turn.stopped && (interrupted || (proxyDead && status === 'failed'))) {
+      await this.requeueOrAsk(turn)
       void this.pump()
       return
     }
@@ -1580,36 +1961,45 @@ export class CodexDriver {
     // повторяем автоматически после снятия лимита. Вход не подтверждаем (нужен для повтора).
     // Служебный ход паузу не включает: иначе следующее сообщение человека легло бы в очередь
     // молча. Лимит обнаружит и объявит первый обычный ход, а разбор повторит новая побудка.
-    if (!turn.silent && status === 'failed' && isUsageLimitError(String(record(turnData.error).message ?? ''))) {
-      this.handleUsageLimit(turn, String(record(turnData.error).message ?? ''))
-      return
+    const message = String(record(turnData.error).message ?? 'неизвестная ошибка')
+    if (!turn.silent && !turn.stopped && status === 'failed') {
+      const failure = classifyTurnError(turnData.error)
+      if (failure.kind === 'limit') {
+        await this.handleUsageLimit(turn, message)
+        return
+      }
+      if (failure.kind === 'transient' && (await this.retryTransient(turn, message, failure.retryAfterMs))) return
     }
 
     const items = Array.isArray(turnData.items) ? (turnData.items as unknown[]) : []
     const finalText = lastAgentMessage(items) || turn.lastAgentText
-    // Ход закончился (любым статусом) — задачи, которые он взял, выполнены: удалить их файлы.
-    for (const q of turn.inputs) q.handle?.ack()
+    // Ход закончился — файлы его задач удаляются; упавшая задача откладывается в failed/.
+    const failed = status === 'failed' && !turn.stopped && !turn.silent
+    for (const q of turn.inputs) {
+      if (failed) settleFailed(q)
+      else q.handle?.ack()
+    }
+    this.persistQueue()
     // Ход дошёл до конца не по лимиту — эпизод лимита (если был) закрыт: следующий снова уведомит.
     if (status !== 'failed') this.limitNotified = false
     if (status === 'failed') {
-      const message = String(record(turnData.error).message ?? 'неизвестная ошибка')
       this.deps.log.error('codex turn failed', { turn_id: id, error: message })
-      await this.deliverFrom(turn, `⚠️ Ход агента завершился ошибкой: ${message}`)
+      if (!turn.stopped) {
+        const { done } = this.traceOf(turn)
+        const attempts = failuresOf(turn) + 1
+        const text =
+          attempts > 1 || done.length > 0
+            ? gaveUpNotice(message, attempts, done)
+            : `⚠️ Ход агента завершился ошибкой: ${message}`
+        await this.deliverFrom(turn, text)
+      }
+    } else if (status === 'interrupted') {
+      // Обрывок прерванного хода — не ответ: человек сам остановил работу или уже предупреждён.
+      this.deps.log.info('codex interrupted turn text dropped', { turn_id: id, chars: finalText.length })
     } else if (finalText.trim() !== '' && !turn.replies.has(normalizeForDedup(finalText))) {
       await this.deliverFrom(turn, finalText)
     }
-    for (const messageId of turn.messageIds) this.markDone(turn.chatId, messageId)
-
-    const ctx = this.hookContext(turn.chatId)
-    if (!turn.silent) await this.emitStatus(stopHook(ctx))
-    void this.safeMemory('stop', {
-      hook_event_name: 'Stop',
-      session_id: this.threadId,
-      transcript_path: this.transcriptPath,
-      cwd: this.deps.workspace,
-      last_assistant_message: finalText,
-      last_user_message: turn.inputs.map(q => q.text).join('\n'),
-    })
+    await this.closeTurn(turn, finalText)
     // Ход завершён — учтём его для ротации. Контекст раздулся и очередь пуста → пересоздаём
     // нить в этом затишье (не между вопросом и ответом); иначе продолжаем очередь.
     this.turnsSinceThreadStart++
@@ -1625,13 +2015,27 @@ export class CodexDriver {
     void this.pump()
   }
 
+  /** Закрыть ход для человека и памяти: реакции, статус, одна запись в дневник. */
+  private async closeTurn(turn: ActiveTurn, finalText: string): Promise<void> {
+    for (const messageId of turn.messageIds) this.markDone(turn.chatId, messageId)
+    if (!turn.silent) await this.emitStatus(stopHook(this.hookContext(turn.chatId)))
+    void this.safeMemory('stop', {
+      hook_event_name: 'Stop',
+      session_id: this.threadId,
+      transcript_path: this.transcriptPath,
+      cwd: this.deps.workspace,
+      last_assistant_message: finalText,
+      last_user_message: turn.inputs.map(q => diaryText(q.text)).join('\n'),
+    })
+  }
+
   /**
    * Пора ли ротировать нить сейчас: контекст раздут И драйвер в простое. Очередь обязана быть
    * пустой — не рвём живой диалог между вопросом и ответом; при лимите/остановке тоже не трогаем.
    */
   private shouldRotateThread(): boolean {
     if (!this.ready || this.active !== undefined || this.stopping) return false
-    if (this.queue.length > 0 || this.now() < this.limitedUntil) return false
+    if (this.queue.length > 0 || this.now() < Math.max(this.limitedUntil, this.retryUntil)) return false
     return rotationDue({
       turns: this.turnsSinceThreadStart,
       bytes: this.rolloutBytes(),
@@ -1825,14 +2229,17 @@ export class CodexDriver {
     }
   }
 
-  private async safeDeliver(chatId: string, text: string): Promise<void> {
+  /** @returns false — отправить не удалось (ошибка в журнале). */
+  private async safeDeliver(chatId: string, text: string): Promise<boolean> {
     try {
       await this.deps.effects.deliverFinal(chatId, text)
+      return true
     } catch (err) {
       this.deps.log.error('codex final message delivery failed', {
         chat_id: chatId,
         error: err instanceof Error ? err.message : String(err),
       })
+      return false
     }
   }
 
@@ -1859,6 +2266,68 @@ export class CodexDriver {
     this.lastHeartbeat = t
     await this.safeMemory('heartbeat', { hook_event_name: 'Heartbeat' })
   }
+}
+
+/** Сколько раз вход хода уже падал на временном сбое. */
+function failuresOf(turn: ActiveTurn): number {
+  return Math.max(0, ...turn.inputs.map(q => q.attempts ?? 0))
+}
+
+/** Вход ждёт повтора, а не первого хода. */
+function isRetry(q: QueuedInput): boolean {
+  return q.replay === true || q.attempts !== undefined || q.resume !== undefined
+}
+
+/** Закрыть вход, который повторять нельзя: файл задачи откладывается, а не пропадает. */
+function settleFailed(q: QueuedInput): void {
+  if (q.handle?.fail !== undefined) q.handle.fail()
+  else q.handle?.ack()
+}
+
+/** Модель получила дописку: app-server записал её в историю нити элементом userMessage. */
+function markSeen(turn: ActiveTurn, item: CodexItem): void {
+  const parts = Array.isArray(item.content) ? (item.content as unknown[]) : []
+  const texts = new Set(parts.map(c => record(c).text))
+  for (const q of turn.unseen) if (texts.has(q.text)) turn.unseen.delete(q)
+}
+
+function persisted(q: QueuedInput): PersistedInput {
+  return {
+    text: q.text,
+    chatId: q.chatId,
+    human: q.human,
+    ...(q.messageId !== undefined ? { messageId: q.messageId } : {}),
+    ...(q.attempts !== undefined ? { attempts: q.attempts } : {}),
+    ...(q.resume !== undefined ? { resume: q.resume } : {}),
+    ...(q.replay === true ? { replay: true } : {}),
+  }
+}
+
+/** Прочитать записанный TurnTrace; чужой формат — undefined. */
+export function parseTrace(value: unknown): TurnTrace | undefined {
+  const r = record(value)
+  if (typeof r.threadId !== 'string' || !Array.isArray(r.done) || !Array.isArray(r.open)) return undefined
+  return { threadId: r.threadId, done: r.done.map(String), open: r.open.map(String) }
+}
+
+function restoredInputs(items: unknown): QueuedInput[] {
+  const out: QueuedInput[] = []
+  for (const it of Array.isArray(items) ? (items as unknown[]) : []) {
+    const r = record(it)
+    if (typeof r.text !== 'string' || typeof r.chatId !== 'string' || r.chatId === '') continue
+    const resume = parseTrace(r.resume)
+    out.push({
+      text: r.text,
+      chatId: r.chatId,
+      messageId: typeof r.messageId === 'number' ? r.messageId : undefined,
+      // Старый файл без поля — вход от Telegram.
+      human: r.human !== false,
+      ...(typeof r.attempts === 'number' ? { attempts: r.attempts } : {}),
+      ...(resume !== undefined ? { resume } : {}),
+      ...(r.replay === true ? { replay: true } : {}),
+    })
+  }
+  return out
 }
 
 /** Записать JSON атомарно (временный файл + rename), права 0600. */

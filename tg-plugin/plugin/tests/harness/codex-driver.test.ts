@@ -922,7 +922,7 @@ describe('живучесть хода', () => {
   })
 
   test('прерывание не помогло — выход драйвера для перезапуска', async () => {
-    const { driver, server, rec } = setup({ turnStallMs: 40, turnWatchMs: 5, stallGraceMs: 60 })
+    const { driver, server, rec, dir } = setup({ turnStallMs: 40, turnWatchMs: 5, stallGraceMs: 60 })
     let code: number | null | undefined
     driver.onExit(c => {
       code = c
@@ -933,6 +933,8 @@ describe('живучесть хода', () => {
     expect(server.requests('turn/interrupt')).toHaveLength(1)
     expect(code).toBeNull()
     expect(rec.finals.map(f => f.text).join('\n')).toContain('перезапускаю')
+    // Человека попросили повторить запрос: сам зависший ход после перезапуска не вернётся.
+    expect(existsSync(join(dir, 'state', 'codex-queue.json'))).toBe(false)
   })
 
   test('пока человек отвечает на вопрос, ход не считается зависшим', async () => {
@@ -1012,15 +1014,18 @@ describe('доставка хотя бы раз', () => {
     expect(h.acks).toBe(0)
   })
 
-  test('turn/start отклонён — задача отдаётся папке обратно (release)', async () => {
-    const { driver, server } = setup()
+  test('turn/start отклонён — задача ждёт повтора в драйвере, а не крутится через папку', async () => {
+    const { driver, server, rec } = setup()
     await driver.start()
     server.failTurnStart = true
     const h = handle()
     await driver.deliver(msg('7', 'задача'), h)
     await tick()
     expect(h.acks).toBe(0)
-    expect(h.releases).toBe(1)
+    expect(h.releases).toBe(0)
+    expect(rec.finals).toEqual([])
+    expect(server.requests('turn/start')).toHaveLength(1)
+    await driver.stop()
   })
 
   test('сообщения в очереди переживают перезапуск драйвера', async () => {
@@ -1040,10 +1045,22 @@ describe('доставка хотя бы раз', () => {
     const second = setup({ dir: first.dir, saved: 'thr-new' })
     await second.driver.start()
     await tick()
+    // Сначала вход прерванного хода (он ничего не успел сделать), затем очередь.
+    expect(JSON.stringify(second.server.requests('turn/start')[0]!.params)).toContain('идёт ход')
+    second.server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: 'turn-1', status: 'completed', items: [] },
+    })
+    await tick()
     const starts = second.server.requests('turn/start')
-    expect(starts).toHaveLength(1)
-    expect(JSON.stringify(starts[0]!.params)).toContain('ждёт в очереди')
-    expect(second.rec.reads).toEqual([{ chatId: '99', messageId: 2 }])
+    expect(starts).toHaveLength(2)
+    expect(JSON.stringify(starts[1]!.params)).toContain('ждёт в очереди')
+    expect(second.rec.reads.at(-1)).toEqual({ chatId: '99', messageId: 2 })
+    second.server.notify('turn/completed', {
+      threadId: 'thr-new',
+      turn: { id: 'turn-2', status: 'completed', items: [] },
+    })
+    await tick()
     // Взят ходом — из файла очереди ушёл.
     expect(existsSync(queueFile)).toBe(false)
   })
@@ -1331,8 +1348,6 @@ describe('лимит использования: чистые функции', (
   test('реальный текст ChatGPT и прочие формулировки — лимит', () => {
     const limits = [
       "You've hit your usage limit. Upgrade to Pro or try again at 5:49 PM.",
-      'rate limit exceeded',
-      'Too Many Requests',
       'quota exceeded',
       'please try again in 20 minutes',
     ]
@@ -1340,7 +1355,7 @@ describe('лимит использования: чистые функции', (
   })
 
   test('обычные ошибки — не лимит', () => {
-    for (const m of ['boom', 'внутренняя ошибка', 'connection reset', '']) {
+    for (const m of ['boom', 'внутренняя ошибка', 'connection reset', 'rate limit exceeded', 'Too Many Requests', '']) {
       expect(isUsageLimitError(m)).toBe(false)
     }
   })

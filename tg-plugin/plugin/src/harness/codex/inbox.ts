@@ -16,7 +16,8 @@ import { join } from 'path'
 
 import type { ChannelEvent } from '../../channel/notify.js'
 import type { Logger } from '../../log.js'
-import type { DeliveryHandle } from './driver.js'
+import { parseTrace, type DeliveryHandle } from './driver.js'
+import type { TurnTrace } from './turn-retry.js'
 
 /** Каталог очереди внутри рабочей папки агента. */
 export const INBOX_DIR = join('state', 'codex-inbox')
@@ -50,6 +51,10 @@ export interface InboxItem {
   refresh_tools?: boolean
   /** Время события, мс эпохи: app-server, запущенный позже, перезапуска не требует. */
   ts?: number
+  /** Что по задаче уже сделано прошлым ходом (пишет сам плагин): заново её не начинать. */
+  touched?: TurnTrace
+  /** Сколько раз ход по задаче упал на временном сбое (пишет сам плагин). */
+  failures?: number
 }
 
 export interface InboxOptions {
@@ -81,6 +86,9 @@ function parseItem(raw: string): InboxItem | undefined {
     if (typeof rec.chat_id === 'string' && rec.chat_id.trim() !== '') item.chat_id = rec.chat_id.trim()
     if (rec.refresh_tools === true) item.refresh_tools = true
     if (typeof rec.ts === 'number' && Number.isFinite(rec.ts) && rec.ts > 0) item.ts = rec.ts
+    const touched = parseTrace(rec.touched)
+    if (touched !== undefined) item.touched = touched
+    if (typeof rec.failures === 'number' && Number.isFinite(rec.failures)) item.failures = rec.failures
     return item
   } catch {
     return undefined
@@ -92,6 +100,14 @@ function rewriteItem(dir: string, name: string, item: InboxItem): void {
   const tmp = join(dir, `.${name}.attempt`)
   writeFileSync(tmp, JSON.stringify(item), { mode: 0o600 })
   renameSync(tmp, join(dir, name))
+}
+
+/** Отложить файл задачи в failed/: оператор сможет вернуть её вручную. */
+function moveToFailed(dir: string, name: string): string {
+  const failedDir = join(dir, INBOX_FAILED_DIR)
+  mkdirSync(failedDir, { recursive: true, mode: 0o700 })
+  renameSync(join(dir, name), join(failedDir, name))
+  return failedDir
 }
 
 /**
@@ -126,9 +142,7 @@ export async function drainInbox(opts: InboxOptions): Promise<number> {
     }
     const attempts = (item.attempts ?? 0) + 1
     if (attempts > MAX_TASK_ATTEMPTS) {
-      const failedDir = join(dir, INBOX_FAILED_DIR)
-      mkdirSync(failedDir, { recursive: true, mode: 0o700 })
-      renameSync(path, join(failedDir, name))
+      const failedDir = moveToFailed(dir, name)
       opts.log.error('codex inbox: task failed too many times — moved aside', {
         file: name,
         attempts: item.attempts ?? 0,
@@ -152,6 +166,27 @@ export async function drainInbox(opts: InboxOptions): Promise<number> {
         settled = true
         claimed.delete(name)
       },
+      fail: () => {
+        if (settled) return
+        settled = true
+        const failedDir = moveToFailed(dir, name)
+        claimed.delete(name)
+        opts.log.error('codex inbox: task failed — moved aside', { file: name, dir: failedDir })
+      },
+      touch: (trace, failures) => {
+        if (settled) return
+        // Сбой записи отметки не должен ронять ход: без неё задача лишь повторится как раньше.
+        try {
+          rewriteItem(dir, name, { ...item, attempts, touched: trace, failures })
+        } catch (err) {
+          opts.log.warn('codex inbox: action mark not saved', {
+            file: name,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
+      },
+      ...(item.touched !== undefined ? { touched: item.touched } : {}),
+      ...(item.failures !== undefined ? { failures: item.failures } : {}),
     }
     let ok = false
     try {

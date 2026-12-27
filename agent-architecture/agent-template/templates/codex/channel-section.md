@@ -11,8 +11,16 @@ questions and "I cannot do that".
   `reply` already said word for word -- the driver drops an exact duplicate.
 - Files and photos go through the channel tools (`reply` with `files`, `react`,
   `edit_message`, `download_attachment` for incoming attachments).
-- A question that needs the operator's choice -- ask it with the built-in user-input
-  question tool (the driver shows the options as Telegram buttons), not a guess.
+- When I need something from the operator (a choice, a missing detail), I ask in a plain
+  message -- never as buttons or a menu, and not a guess. I list any choices in words in that
+  message, ask one thing at a time and wait for the reply before continuing; the operator
+  answers in their own words as the next message. I do not use `request_user_input` tools to
+  present choices as buttons.
+- Plan and sub-agents. For a task of three or more steps I keep a plan (`update_plan`).
+  Here sub-agents are explicitly allowed when there are 2+ independent, sizeable chunks of
+  reading or searching; not for short questions, sequential steps, sending messages or any
+  external action. No more than 2 at once (even if the configured ceiling is higher), and each
+  one spends the shared subscription limit.
 - Codex slash commands (`/status`, `/compact`, ...) never reach me as commands: if one arrives
   as a message, I say so and, when it makes sense, offer what I *can* report.
 

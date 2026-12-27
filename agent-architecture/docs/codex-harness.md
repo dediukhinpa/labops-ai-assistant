@@ -114,6 +114,40 @@ CODEX_HOME=~/.claude-lab/shared/codex ~/.local/bin/codex login status   # "Logge
 - the second-brain MCP servers. Their Bearer is read from the `AGENT_BEARER` environment
   variable (from the agent's `agent.env`); the token itself is not written into this file.
 
+### Bringing template changes to existing agents
+
+An update does **not** rebuild an existing `AGENTS.src.md` and does not overwrite an existing
+`config.toml`: the installer only creates missing files. Both are changed by hand, as the agents'
+user.
+
+**Channel section.** `ARCH` is the updated `agent-architecture` directory (checkout or the
+runtime copy). Take `codex_workspace.py` from there: the copy in the agent's `scripts/` may be old.
+
+```bash
+ARCH=/opt/labops/ai-assistant/agent-architecture
+ID=<agent>
+cd ~/.claude-lab/"$ID"/.claude
+cp -p AGENTS.src.md AGENTS.src.md.bak-"$(date +%Y%m%d-%H%M%S)"
+python3 -I "$ARCH/agent-template/codex_workspace.py" identity --agent-id "$ID" \
+  --channel-section "$ARCH/agent-template/templates/codex/channel-section.md" \
+  --channel-span 2 AGENTS.src.md AGENTS.src.md
+```
+
+Only the channel section (with the web search section) is replaced; running it again changes
+nothing. Then restart the agent: the driver assembles `AGENTS.md` itself on start.
+
+**Plan tool (`update_plan`).** Codex 0.171 has it off by default. Back up
+`~/.claude-lab/<agent>/.codex/config.toml`, append these lines at the end of the file (skip if
+the table is already there) and restart the agent:
+
+```toml
+[tools.update_plan]
+enabled = true
+```
+
+**Warning:** when `AGENTS.md` changes, the driver starts a **new thread** on the next start —
+the current conversation is not continued (memory is kept).
+
 ## 5. PII masking is mandatory at install time
 
 On Claude the pii-proxy is on by default but can be turned off. On Codex it cannot:
@@ -198,7 +232,17 @@ systemd → watchdog.sh → start-agent.sh → tmux session labops-<agent>
   turn automatically — the agent does not have to call `reply`. `reply` is used for progress
   notes and files; text already sent with `reply` is not repeated. If the turn fails, the chat
   gets a short warning with the error.
-- **Questions.** When Codex asks the user a question, it appears as buttons in Telegram.
+- **Failed turns.** The driver retries a transient failure (network, overload, a brief 429) after
+  15 and 60 seconds. A turn that has already done something is never replayed with the original
+  text: the agent is told to continue from where it stopped. If the outcome of the last action is
+  unknown, the driver asks the operator and moves a board task file to `state/codex-inbox/failed/`.
+- **Queue.** Board tasks and webhooks run as separate turns and never join the operator's
+  conversation. `/stop` interrupts the turn and drops the chat's waiting messages and the pending
+  retry; board tasks that have not started stay queued.
+- **Questions.** The agent asks in a plain message — never as buttons or a menu: choices are
+  listed in words, one question at a time, and it waits for the reply. The operator answers
+  with an ordinary message. If Codex calls its question tool anyway, the driver sends the
+  question as plain text too.
   Approval requests are not expected (`approval_policy = never`); if one comes, the driver
   declines it and logs it.
 - **Memory hooks.** On Claude the hooks are called by Claude Code; on Codex the driver calls
