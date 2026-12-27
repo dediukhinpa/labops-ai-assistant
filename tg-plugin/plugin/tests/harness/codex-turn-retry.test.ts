@@ -507,7 +507,7 @@ describe('границы повторов', () => {
   })
 
   test('/stop снимает паузу: новое сообщение не ждёт её конца', async () => {
-    const { driver, server } = await setup()
+    const { driver, server } = await setup({ retryPausesMs: [LONG_PAUSE_MS] })
     await driver.deliver(say('Упадёт'))
     await tick()
     server.end('failed', OVERLOADED)
