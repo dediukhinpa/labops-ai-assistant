@@ -114,6 +114,7 @@ async function setup(opts: SetupOptions = {}) {
     stateFile: join(dir, 'state', 'codex-thread.json'),
     log,
     ...(opts.piiMode !== undefined ? { piiMode: opts.piiMode, piiModePollMs: 5 } : {}),
+    piiInterruptMs: PAUSE_MS,
     turnRetryPausesMs: [PAUSE_MS, PAUSE_MS],
     limitRetryBufferMs: PAUSE_MS,
     limitRetryFallbackMs: 0,
@@ -366,6 +367,24 @@ describe('дописка в пути', () => {
       expect(all.split('Дописка').length - 1).toBe(1)
       expect(all).toContain('Начало')
     }
+  })
+
+  test('ход брошен при переходе мимо прокси, ответа на дописку нет: она уходит ровно один раз', async () => {
+    let mode: PiiMode = 'proxy'
+    const { driver, server } = await setup({ piiMode: () => mode })
+    server.steerMode = 'hold'
+    await driver.deliver(say('Начало'))
+    await tick()
+    const sent = driver.deliver(say('Дописка'))
+    await tick()
+    mode = 'direct'
+    for (let i = 0; i < 60 && server.calls('turn/start').length < 2; i++) await tick()
+    server.releaseSteer(true)
+    await sent
+    server.end('completed', undefined, 'ок')
+    await afterPause()
+    const all = [...server.calls('turn/start').slice(1), ...server.calls('turn/steer').slice(1)]
+    expect(JSON.stringify(all).split('Дописка').length - 1).toBe(1)
   })
 
   test('увиденная моделью дописка после действия исходным текстом не повторяется', async () => {

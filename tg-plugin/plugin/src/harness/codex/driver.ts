@@ -393,6 +393,8 @@ export interface CodexDriverDeps {
   requiredHook?: RequiredHook
   /** Файл очереди входящих; по умолчанию codex-queue.json рядом с stateFile. */
   queueFile?: string
+  /** Сколько ждать конца хода при переходе мимо прокси, мс (по умолчанию PII_INTERRUPT_TIMEOUT_MS). */
+  piiInterruptMs?: number
   /** Предел молчания хода без незавершённых элементов, мс (по умолчанию TURN_STALL_DEFAULT_MS). */
   turnStallMs?: number
   /** Предел молчания при незавершённом элементе, мс (по умолчанию ITEM_STALL_DEFAULT_MS). */
@@ -1002,6 +1004,7 @@ export class CodexDriver {
    * обрабатывается как обычно и не повторяется — ответ уже был.
    */
   private async interruptForReplay(turn: ActiveTurn): Promise<void> {
+    const limitMs = this.deps.piiInterruptMs ?? PII_INTERRUPT_TIMEOUT_MS
     this.cancelPendingAsk()
     this.cancelElicitations()
     this.interrupting = turn
@@ -1011,7 +1014,7 @@ export class CodexDriver {
       await this.conn?.request(
         'turn/interrupt',
         { threadId: this.threadId, turnId: turn.id },
-        PII_INTERRUPT_TIMEOUT_MS,
+        limitMs,
       )
     } catch (err) {
       this.deps.log.warn('codex turn/interrupt failed — replaying anyway', {
@@ -1021,7 +1024,7 @@ export class CodexDriver {
     // Ждём turn/completed прерванного хода; не пришёл — старый app-server всё равно закрывается.
     for (
       let waited = 0;
-      this.active === turn && waited < PII_INTERRUPT_TIMEOUT_MS;
+      this.active === turn && waited < limitMs;
       waited += INTERRUPT_POLL_MS
     ) {
       await new Promise(resolve => setTimeout(resolve, INTERRUPT_POLL_MS))
@@ -1611,6 +1614,8 @@ export class CodexDriver {
         expectedTurnId: turn.id,
         input: [textInput(input.text)],
       })
+      // Пока ответа не было, ход бросили (переход мимо прокси): дописка вернётся в очередь.
+      if (!turn.inputs.includes(input)) return false
       if (input.messageId !== undefined) turn.messageIds.push(input.messageId)
       this.markRead(input)
       return true
