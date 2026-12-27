@@ -47,6 +47,7 @@ import {
   DIALOG_ALONE_CHARS,
   DIALOG_MAX_PAGES,
   DIALOG_PAGE_TURNS,
+  MESSAGE_MAX_CHARS,
   DIALOG_WITH_SUMMARY_CHARS,
   dialogFromTurns,
   freshDiary,
@@ -676,6 +677,8 @@ export class CodexDriver {
   private diaryRestore: Promise<void> = Promise.resolve()
   /** Историю сжали посреди служебного хода. */
   private missedCompaction = false
+  /** /stop пришёл во время смены нити, возможно, между двумя попытками сводки. */
+  private stoppedWhileChanging = false
   private readonly participants: ThreadParticipants
   private readonly mcpWatch: McpWatch
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined
@@ -1411,6 +1414,7 @@ export class CodexDriver {
   ): Promise<ThreadChangeResult> {
     const oldId = this.threadId
     this.missedCompaction = false
+    this.stoppedWhileChanging = false
     let changed = false
     this.changing = true
     try {
@@ -1498,7 +1502,9 @@ export class CodexDriver {
     let result = await this.runServiceTurn(HANDOFF_PROMPT, holds)
     // Сменился режим pii-proxy: дождаться нового app-server и спросить ещё раз.
     if (result.cut === 'mode' && (await this.untilReady())) {
-      result = await this.runServiceTurn(HANDOFF_PROMPT, holds)
+      result = this.stoppedWhileChanging
+        ? { ...result, cut: 'stop' }
+        : await this.runServiceTurn(HANDOFF_PROMPT, holds)
     }
     const summary = result.status === 'completed' ? acceptSummary(result.text) : undefined
     if (summary !== undefined) return summary
@@ -1613,7 +1619,7 @@ export class CodexDriver {
         const res = record(await this.conn!.request('thread/turns/list', params))
         lines = [...dialogFromTurns(res.data), ...lines]
         cursor = typeof res.nextCursor === 'string' ? res.nextCursor : null
-        const size = lines.reduce((sum, l) => sum + l.text.length, 0)
+        const size = lines.reduce((sum, l) => sum + Math.min(l.text.length, MESSAGE_MAX_CHARS), 0)
         if (cursor === null || size >= maxChars) break
       }
     } catch (err) {
@@ -1847,7 +1853,9 @@ export class CodexDriver {
     this.replayMessageIds.delete(chatId)
     if (!this.queue.some(isRetry)) this.clearRetryPause()
     if (this.active !== undefined && !this.active.silent) this.active.stopped = true
-    if (this.active?.service !== undefined) this.active.cut ??= 'stop'
+    if (this.changing) this.stoppedWhileChanging = true
+    // Слово человека важнее прочих причин: иначе после смены режима сводка пошла бы заново.
+    if (this.active?.service !== undefined) this.active.cut = 'stop'
     this.persistQueue()
     this.deps.log.info('codex stop requested', { chat_id: chatId, dropped: dropped.length })
     await this.interrupt()
@@ -2093,7 +2101,10 @@ export class CodexDriver {
       if (input.messageId !== undefined) turn.messageIds.push(input.messageId)
       this.markRead(input)
       // Вдогонку пишет только человек: его ответ снимает ожидание, как и обычное сообщение.
-      if (input.human) this.awaiting.delete(input.chatId)
+      if (input.human) {
+        this.awaiting.delete(input.chatId)
+        turn.asked = false
+      }
       return true
     } catch (err) {
       turn.inputs = turn.inputs.filter(q => q !== input)

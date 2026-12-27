@@ -25,7 +25,7 @@ export const DIALOG_WITH_SUMMARY_CHARS = 6_000
 /** Предел дословных реплик, когда сводки нет: они заменяют её целиком. */
 export const DIALOG_ALONE_CHARS = 24_000
 /** Предел одной реплики, символов. */
-const MESSAGE_MAX_CHARS = 2_000
+export const MESSAGE_MAX_CHARS = 2_000
 /**
  * Ходов на странице thread/turns/list. Нужен itemsView = full: в кратком виде app-server отдаёт
  * только первое сообщение человека, и дописки в идущий ход теряются (проверено на 0.171.0). В

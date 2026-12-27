@@ -559,6 +559,60 @@ describe('находки ревью: ничего не теряется тихо
     expect(codex.visible('thr-2')).toContain(PROMISE)
   })
 
+  test('/stop между двумя попытками сводки тоже отменяет /reset', async () => {
+    const codex = new FakeCodex()
+    let mode: 'proxy' | 'direct' = 'proxy'
+    const r = rig(codex, newDir(), { piiMode: () => mode, piiModePollMs: 5 })
+    await r.driver.start()
+    await talk(r.driver, 1)
+    codex.summary = 'hang'
+    const reset = r.driver.resetThread().catch((e: unknown) => e)
+    await tick()
+    codex.summary = 'ok'
+    mode = 'direct'
+    // Прокси-режим уже меняется: служебный ход прерван, новый ещё не начат.
+    for (let i = 0; i < 200 && r.driver.inServiceTurn; i++) await Bun.sleep(1)
+    expect(r.driver.inServiceTurn).toBe(false)
+    const stop = { source: 'telegram', chat_id: '42', command: 'stop' }
+    await r.driver.deliver({ content: '/stop', meta: stop })
+    expect(await reset).toBeInstanceOf(ResetCancelledError)
+    expect([codex.serviceTurns, r.driver.thread]).toEqual([1, 'thr-1'])
+  })
+
+  test('асинхронный вопрос, отвеченный вдогонку в том же ходу, нить не держит', async () => {
+    const codex = new FakeCodex()
+    const dir = newDir()
+    codex.manual = true
+    const r = rig(codex, dir)
+    await r.driver.start()
+    await say(r.driver, 'подготовь документ')
+    await tick()
+    const questions = [{ title: 'Отправлять?', options: null }]
+    const item = { type: 'agentMessage', id: 'q', delivery: 'async', text: 'Уточнение', questions }
+    codex.notify('item/completed', { threadId: 'thr-1', item })
+    await tick()
+    await say(r.driver, 'да')
+    await tick()
+    codex.finish('completed', 'Отправил.')
+    await tick()
+    expect(state(dir).awaiting).toBeUndefined()
+  })
+
+  test('один длинный отчёт не мешает дочитать более ранние реплики', async () => {
+    const codex = new FakeCodex()
+    codex.answer = u => (u.includes('отчёт') ? 'о'.repeat(30_000) : 'сделано')
+    const r = rig(codex, newDir())
+    await r.driver.start()
+    await say(r.driver, 'ранняя просьба')
+    await tick()
+    await talk(r.driver, 10)
+    await say(r.driver, 'пришли отчёт')
+    await tick()
+    codex.summary = 'failed'
+    await r.driver.resetThread()
+    expect(codex.visible('thr-2')).toContain('ранняя просьба')
+  })
+
   test('сжатие посреди неудачной сводки: дневник возвращается в прежнюю нить', async () => {
     const codex = new FakeCodex()
     codex.summary = 'hang'

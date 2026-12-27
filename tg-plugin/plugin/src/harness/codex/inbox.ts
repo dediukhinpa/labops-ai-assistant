@@ -298,7 +298,8 @@ export async function serveResetRequest(opts: ResetWatchOptions): Promise<boolea
   }
   try {
     const result = await opts.reset()
-    if (chatId !== '') await opts.notify(chatId, result === 'dialog' ? RESET_DIALOG_ONLY : RESET_DONE)
+    const done = result === 'dialog' ? RESET_DIALOG_ONLY : RESET_DONE
+    if (chatId !== '') await opts.notify(chatId, done)
   } catch (err) {
     if (err instanceof ResetCancelledError) {
       if (chatId !== '') await opts.notify(chatId, 'Сброс отменён по /stop: разговор продолжается.')
