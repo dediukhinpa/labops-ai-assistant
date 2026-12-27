@@ -20,6 +20,7 @@ import {
   handleInboundVideoNote,
   type HandlerDeps,
 } from '../../src/telegram/handlers.js'
+import { setInboundSink, type ChannelEvent } from '../../src/channel/notify.js'
 import {
   InboundWatcher,
   type ProgressReporterForWatcher,
@@ -416,6 +417,35 @@ describe('handleInboundText — OOB allowed_chat_ids gate (Fix 6)', () => {
     // OOB handled inline — no channel notify for /help.
     expect(serverSpy.calls.length).toBe(0)
     rmSync(statePaths.root, { recursive: true, force: true })
+  })
+})
+
+// /goal управляет главной сессией: допуск тот же, что у /stop и /reset.
+describe('handleInboundText — /goal admission (codex)', () => {
+  const OWNER = 100000001
+  const STRANGER = 555
+  const OTHER_CHAT = 99999
+
+  test.each([
+    { who: 'allowed DM', fromId: OWNER, chatId: OWNER, chatType: 'private', goals: 1 },
+    { who: 'stranger', fromId: STRANGER, chatId: STRANGER, chatType: 'private', goals: 0 },
+    { who: 'foreign chat', fromId: OWNER, chatId: OTHER_CHAT, chatType: 'private', goals: 0 },
+    { who: 'group', fromId: OWNER, chatId: OWNER, chatType: 'supergroup', goals: 0 },
+  ] as const)('$who: $goals goal command(s) reach the driver', async (c) => {
+    const events: ChannelEvent[] = []
+    setInboundSink(async (event) => {
+      events.push(event)
+      return true
+    })
+    const { deps, statePaths } = makeDeps({})
+    try {
+      const { fromId, chatId, chatType } = c
+      await handleInboundText(makeCtx({ text: '/goal fix', chatId, chatType, fromId }), deps)
+      expect(events.filter((e) => e.meta.command === 'goal')).toHaveLength(c.goals)
+    } finally {
+      setInboundSink(undefined)
+      rmSync(statePaths.root, { recursive: true, force: true })
+    }
   })
 })
 

@@ -3,6 +3,7 @@
 // _handle_oob_command + handle_command (status/help/reset/new branches).
 //
 // Scope A commands: /help, /status, /stop, /reset, /doctor.
+// Позже добавлены /provider и /goal (цели, только Codex).
 // /new убран 15.09.2026: он дублировал /reset — в Claude Code «новая сессия» и
 // «сброс» это одно действие, /clear.
 // Explicitly NOT included: /compact, /halt (Scope B per PLAN.md T10).
@@ -29,6 +30,10 @@
 //     забирает сам плагин (watchResetRequest) и начинает новую нить драйвера.
 //     Раньше команда пересылала модели текст «/reset force» и сразу отвечала
 //     «сброшено», хотя сброса не было.
+//   - /goal. Codex: аргументы как есть (пусто — показать состояние) уходят драйверу с
+//     meta.command=goal, отвечает он сам; модели этот текст не пересылается. Claude Code:
+//     честный отказ без уведомления канала — его команды разбирает только собственный
+//     интерфейс. В /help и меню (botCommands) команда видна только на Codex.
 
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
@@ -40,7 +45,7 @@ import type { TelegramApi } from '../channel/tools.js'
 import { inboundSinkActive, sendChannelNotification, type ChannelEvent } from '../channel/notify.js'
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js'
 
-export type OobCommandName = 'help' | 'status' | 'stop' | 'reset' | 'doctor' | 'provider'
+export type OobCommandName = 'help' | 'status' | 'stop' | 'reset' | 'doctor' | 'provider' | 'goal'
 
 const KNOWN_COMMANDS = new Set<OobCommandName>([
   'help',
@@ -49,6 +54,7 @@ const KNOWN_COMMANDS = new Set<OobCommandName>([
   'reset',
   'doctor',
   'provider',
+  'goal',
 ])
 
 export interface ParsedOobCommand {
@@ -152,7 +158,12 @@ function codexHarness(): boolean {
 }
 
 function helpText(): string {
-  const stopNote = codexHarness()
+  const codex = codexHarness()
+  const goalLine = codex
+    ? '<code>/goal текст</code> — цель на много шагов; <code>/goal</code> — состояние; '
+      + '<code>/goal pause|resume|clear</code>\n'
+    : ''
+  const stopNote = codex
     ? '<i>примечание: /stop прерывает текущий ход агента сразу.</i>'
     : '<i>примечание: /stop — best-effort: плагин передаёт сигнал остановки через '
       + 'канал, но не может гарантировать прерывание посреди вызова инструмента.</i>'
@@ -162,6 +173,7 @@ function helpText(): string {
     + '<code>/status</code> — снимок плагина и сессии\n'
     + '<code>/doctor</code> — проверить агента и починить, если сломан\n'
     + '<code>/stop</code> — остановить текущую задачу агента\n'
+    + goalLine
     + '<code>/reset</code> — начать сессию с чистого контекста, память сохраняется\n'
     + '<code>/provider</code> — на каком ИИ сейчас агенты (Claude или GPT)\n\n'
     + stopNote
@@ -263,6 +275,20 @@ export const BOT_COMMANDS: ReadonlyArray<BotCommandSpec> = [
   { command: 'reset', description: 'очистить контекст сессии' },
   { command: 'provider', description: 'на каком ИИ сейчас агенты (Claude или GPT)' },
 ]
+
+const CODEX_BOT_COMMANDS: ReadonlyArray<BotCommandSpec> = [
+  { command: 'goal', description: 'цель на много шагов: задать, пауза, состояние' },
+]
+
+/**
+ * Меню команд бота для харнеса.
+ *
+ * @param codex - Агент работает на Codex.
+ * @returns BOT_COMMANDS, на Codex дополненный /goal.
+ */
+export function botCommands(codex: boolean): ReadonlyArray<BotCommandSpec> {
+  return codex ? [...BOT_COMMANDS, ...CODEX_BOT_COMMANDS] : BOT_COMMANDS
+}
 
 function statusText(ctx: OobContext): string {
   const lines: string[] = ['<b>статус</b>']
@@ -425,6 +451,29 @@ export async function handleOobCommand(
           content: '/stop',
           meta: baseMeta,
         },
+      }
+    }
+
+    case 'goal': {
+      // Текст цели в журнал не пишем: в нём может быть что угодно.
+      ctx.log.info('oob /goal', { chat_id: ctx.chatId })
+      if (!codexHarness()) {
+        return {
+          handled: true,
+          command: 'goal',
+          replyToTelegram: {
+            text: '<b>goal</b> — из Telegram на Claude не поддерживается: команды Claude Code '
+              + 'разбирает только его собственный интерфейс, а сюда приходит обычный текст. '
+              + 'Опишите задачу обычным сообщением.',
+            parseMode: 'HTML',
+          },
+        }
+      }
+      // Без ответа здесь: состояние цели знает только драйвер, он и отвечает.
+      return {
+        handled: true,
+        command: 'goal',
+        notifyChannel: { content: parsed.args, meta: baseMeta },
       }
     }
 

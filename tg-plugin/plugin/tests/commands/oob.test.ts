@@ -6,6 +6,7 @@ import { join } from 'node:path'
 
 import {
   BOT_COMMANDS,
+  botCommands,
   executeOobResult,
   handleOobCommand,
   parseOobCommand,
@@ -604,5 +605,67 @@ describe('/provider', () => {
     const help = await handleOobCommand(parseOobCommand('/help')!, makeCtx())
     expect(help.replyToTelegram!.text).toContain('/provider')
     expect(BOT_COMMANDS.some((c) => c.command === 'provider')).toBe(true)
+  })
+})
+
+// /goal — цели Codex. Плагин только передаёт аргументы драйверу; на Claude честно отказывает.
+describe('/goal', () => {
+  afterEach(() => setInboundSink(undefined))
+  const codexOn = (): void => setInboundSink(async () => true)
+  const run = async (text: string) => handleOobCommand(parseOobCommand(text)!, makeCtx())
+  const helpReply = async (): Promise<string> => (await run('/help')).replyToTelegram!.text
+
+  test('parses /goal and /goal@bot with text', () => {
+    expect(parseOobCommand('/goal')!.args).toBe('')
+    const parsed = parseOobCommand('/goal@christopher_coderbot починить тесты')!
+    expect(parsed.name).toBe('goal')
+    expect(parsed.args).toBe('починить тесты')
+  })
+
+  test('keeps inner line breaks, trims only the edges', () => {
+    const body = 'починить тесты:\n  1. unit\n\n  2. e2e'
+    expect(parseOobCommand(`/goal ${body}  \n`)!.args).toBe(body)
+    expect(parseOobCommand(`/goal\n${body}`)!.args).toBe(body)
+  })
+
+  test.each([
+    { text: '/goal', content: '' },
+    { text: '/goal pause', content: 'pause' },
+    { text: '/goal@somebot первая строка\nвторая', content: 'первая строка\nвторая' },
+  ])('codex: $text goes to the driver without a plugin reply', async ({ text, content }) => {
+    codexOn()
+    const result = await run(text)
+    expect(result.command).toBe('goal')
+    expect(result.replyToTelegram).toBeUndefined()
+    expect(result.writeRequest).toBeUndefined()
+    expect(result.notifyChannel!.content).toBe(content)
+    expect(result.notifyChannel!.meta.command).toBe('goal')
+    expect(result.notifyChannel!.meta.chat_id).toBe('100000001')
+    expect(result.notifyChannel!.meta.source).toBe('telegram')
+  })
+
+  test.each(['/goal', '/goal починить тесты'])(
+    'claude: %p is answered honestly and the model is not woken',
+    async (text) => {
+      const result = await run(text)
+      expect(result.notifyChannel).toBeUndefined()
+      expect(result.writeRequest).toBeUndefined()
+      expect(result.replyToTelegram!.text).toContain('не поддерживается')
+      expect(result.replyToTelegram!.text).toContain('обычным сообщением')
+    },
+  )
+
+  test('/help mentions /goal only on codex', async () => {
+    expect(await helpReply()).not.toContain('/goal')
+    codexOn()
+    expect(await helpReply()).toContain('/goal pause|resume|clear')
+  })
+
+  test('bot menu has /goal only on codex', () => {
+    expect(botCommands(false)).toEqual(BOT_COMMANDS)
+    expect(BOT_COMMANDS.some((c) => c.command === 'goal')).toBe(false)
+    expect(botCommands(true).map((c) => c.command)).toEqual(
+      [...BOT_COMMANDS.map((c) => c.command), 'goal'],
+    )
   })
 })
