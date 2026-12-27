@@ -195,6 +195,9 @@ unit "start-agent.sh: прокси молчит — старт напрямую 
 unit "watchdog: systemctl stop останавливает агента (маркер, ловушка SIGTERM) — юнит-тест зелёный" \
      "watchdog: после systemctl stop агент поднимается снова (orchestration/watchdog-stop.test.sh)" \
      bash orchestration/watchdog-stop.test.sh
+unit "watchdog codex: разбор памяти в простое, один раз за период — юнит-тест зелёный" \
+     "watchdog codex: разбор памяти в простое сломан (orchestration/watchdog-codex-idle.test.sh)" \
+     bash orchestration/watchdog-codex-idle.test.sh
 # 4b. create-agent flow спрашивает и пробрасывает PRIMARY_MODEL
 if grep -qE '^ask +PRIMARY_MODEL' skills/create-agent/new-agent.sh \
    && grep -qE 'PRIMARY_MODEL="\$PRIMARY_MODEL"' skills/create-agent/new-agent.sh; then

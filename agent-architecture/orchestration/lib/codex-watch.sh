@@ -15,6 +15,10 @@
 #
 # Функции без побочных эффектов, кроме чтения; решения принимает watchdog.
 
+# agent_channel_var для codex_state_root (если вызывающий ещё не подтянул ростер).
+# shellcheck source=agents.sh
+command -v agent_channel_var >/dev/null 2>&1 || . "$(dirname "${BASH_SOURCE[0]}")/agents.sh"
+
 # Каталог CODEX_HOME агента.
 codex_home_of() {   # <agent>
   printf '%s/%s/.codex' "${CLAUDE_LAB:-$HOME/.claude-lab}" "$1"
@@ -160,4 +164,35 @@ codex_heartbeat_stale() {
   case "$hb" in ''|*[!0-9]*) return 0 ;; esac
   now="$(date +%s)"
   [ "$((now - hb))" -gt "$2" ]
+}
+
+# codex_state_root <agent> — каталог состояния плагина (statePaths.root), где драйвер держит
+# codex-queue.json. Порядок тот же, что у resolve_agent_env: channel.env главнее окружения,
+# без обоих — shared/state/<agent>/telegram.
+codex_state_root() {
+  local dir
+  dir="$(agent_channel_var "$1" TELEGRAM_STATE_DIR 2>/dev/null || true)"
+  dir="${dir:-${TELEGRAM_STATE_DIR:-${CLAUDE_LAB:-$HOME/.claude-lab}/shared/state/$1/telegram}}"
+  printf '%s\n' "$dir"
+}
+
+# codex_episodic_stamp <workspace> — отметка дневника «время:размер». Дневник пишет stop-hook в
+# конце каждого хода, поэтому новая отметка = был новый ход. Нет дневника — код 1.
+codex_episodic_stamp() {
+  stat -c '%Y:%s' "$1/core/active/episodic.md" 2>/dev/null
+}
+
+# codex_agent_idle <agent> <workspace> <минут> — 0, если агент простаивает: в очереди драйвера
+# нет ни ждущих входов, ни входа идущего хода, в папке-очереди нет задач, а дневник не менялся
+# не меньше заданного числа минут. Нет дневника — разбирать нечего, простоя нет. Идущий тихий
+# (фоновый) ход в codex-queue.json не виден — это допустимо.
+codex_agent_idle() {
+  local agent="$1" ws="$2" minutes="$3" task stamp
+  [ ! -e "$(codex_state_root "$agent")/codex-queue.json" ] || return 1
+  # Маска не берёт имена с точкой (недописанные файлы) и не заходит в failed/.
+  for task in "$ws/state/codex-inbox"/*.json; do
+    [ ! -f "$task" ] || return 1
+  done
+  stamp="$(codex_episodic_stamp "$ws")" || return 1
+  [ $(( $(date +%s) - ${stamp%%:*} )) -ge $(( minutes * 60 )) ]
 }
