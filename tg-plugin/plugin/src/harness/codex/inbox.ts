@@ -287,7 +287,7 @@ export async function serveResetRequest(opts: ResetWatchOptions): Promise<boolea
   }
   try {
     await opts.reset()
-    if (chatId !== '') await opts.notify(chatId, '✅ Сессия сброшена: начинаю с чистого контекста.')
+    if (chatId !== '') await opts.notify(chatId, '✅ Сессия сброшена: контекст чистый, незаконченные дела перенесены.')
   } catch (err) {
     opts.log.error('codex /reset failed', { error: err instanceof Error ? err.message : String(err) })
     if (chatId !== '') await opts.notify(chatId, '⚠️ Сбросить сессию не удалось — пришлите /doctor.')

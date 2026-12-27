@@ -145,8 +145,10 @@ the table is already there) and restart the agent:
 enabled = true
 ```
 
-**Warning:** when `AGENTS.md` changes, the driver starts a **new thread** on the next start —
-the current conversation is not continued (memory is kept).
+After the restart the conversation continues in the same thread: Codex appends the new text to it.
+If the instructions changed, the driver moves to a new thread at the next quiet moment and hands
+the open work over (section 6). If only `core/passive/decisions.md` or `preferences.md` changed,
+the thread stays the same.
 
 ## 5. PII masking is mandatory at install time
 
@@ -217,7 +219,20 @@ systemd → watchdog.sh → start-agent.sh → tmux session labops-<agent>
   a random token that changes on every start.
 - **One long-lived thread.** The driver keeps one Codex thread for the agent, like one long
   Claude session. Its id is saved; after a restart the driver resumes the same thread, and only
-  if that fails starts a new one.
+  if that fails starts a new one, with the last messages of the old one.
+- **Handover when the thread changes.** The thread changes after 60 turns or a 6 MB log
+  (`LABOPS_CODEX_ROTATE_TURNS`, `LABOPS_CODEX_ROTATE_BYTES`, 0 turns it off), when the
+  instructions change, and on `/reset`. Before that the agent writes a summary in a hidden turn:
+  unfinished work, promises, decisions, drafts, what it expects from the person. The new thread
+  gets all of it plus the last messages; a copy is kept in `codex-handoff.md` next to
+  `codex-thread.json`. The change waits until the person answers the agent's question and gives
+  way to new messages. If the summary fails, the thread stays and the driver tries again 5 turns
+  later. At twice the limit the change is no longer postponed, and after three failed summaries
+  in a row it goes ahead without one: the operator gets one warning.
+- **After compaction** the driver puts back the diary entries the thread has not seen yet.
+- **Second-brain unavailable.** Codex does not reconnect a memory server that was down when the
+  thread started. The driver reconnects it between turns, tells the agent that shared memory is
+  missing, and warns the operator once after two failed attempts.
 - **One queue for all input.** Telegram messages, tasks from the task board / agent router and
   webhook deliveries all go into the same queue. If the agent is idle, a message starts a new
   turn. If a turn is running and the message comes from the same chat, it is added to the
@@ -261,6 +276,8 @@ The watchdog does not look at a screen. It checks:
 
 - the driver process is alive and its port `6000+` listens (three misses in a row → restart);
 - the heartbeat is fresh (older than 5 minutes → the driver hung → restart);
+- the agent has been idle for 10 minutes (`MEMORY_IDLE_CONSOLIDATE_MIN`) → asks it once per idle
+  period to process its diary, as on Claude; nothing is posted to the chat;
 - the swarm is signed in to ChatGPT. If not, the operator gets **one** alert with the sign-in
   command and the watchdog waits instead of restarting in a loop; when the sign-in is back,
   the agent is restarted automatically;
@@ -269,9 +286,9 @@ The watchdog does not look at a screen. It checks:
 ## 7. `/reset` and `/doctor` on Codex
 
 - **`/reset`** — starts the agent from a clean context, memory is kept. On Codex the
-  plugin does it itself: it waits until the current turn ends, saves memory to the
-  second-brain, rebuilds `AGENTS.md` and starts a new thread. No confirmation needed
-  (`/reset force` is still accepted).
+  plugin does it itself: it waits until the current turn ends, asks the agent for a summary of
+  unfinished work, saves memory to the second-brain, rebuilds `AGENTS.md` and starts a new
+  thread with that summary. No confirmation needed (`/reset force` is still accepted).
 - **`/doctor`** — checks the agent and fixes what it can, as on Claude. On Codex it checks the
   ChatGPT sign-in, the systemd unit, the tmux session, the driver (process, port, heartbeat —
   restarts it if broken), the plumbing and the second-brain. If the plugin itself is down, the
