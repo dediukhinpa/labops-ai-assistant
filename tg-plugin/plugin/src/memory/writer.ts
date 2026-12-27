@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import type { Logger } from '../log.js'
 import type { ClaudeHookPayload } from '../schemas.js'
 import { appendActiveEntry, snippet } from './active-writer.js'
+import { diaryText } from './diary-text.js'
 import { appendVerbose, type VerboseRecord } from './verbose-writer.js'
 import { PromptBuffer } from './prompt-buffer.js'
 import { readLastAssistantText } from './transcript-reader.js'
@@ -67,7 +68,8 @@ export class MemoryWriter {
   ): Promise<void> {
     const chatId = String(payload.chatId)
     const buffered = this.buffer.take(chatId)
-    const userText = buffered?.prompt ?? '(no prompt)'
+    // Вложения — понятным текстом, до обрезки: file_id в дневнике не нужен.
+    const userText = buffered === undefined ? '(no prompt)' : diaryText(buffered.prompt)
     if (!buffered) {
       // Stop without a prior UserPromptSubmit can happen on resume/clear
       // hooks, restart races, or when the buffer expired. We never drop
