@@ -57,13 +57,18 @@ export const INSTRUCTION_FILES = ['AGENTS.override.md', 'AGENTS.md'] as const
 
 /**
  * Отпечаток инструкций нити: sha256 по AGENTS.md рабочей папки и глобальным файлам
- * инструкций в CODEX_HOME (каких нет — пропускаются). Драйвер сравнивает его с сохранённым:
- * Codex перечитывает инструкции только при создании нити, а thread/resume их не обновляет.
+ * инструкций в CODEX_HOME (каких нет — пропускаются). Сохраняется для старых версий плагина:
+ * новая сравнивает только stableInstructionsHash.
  *
  * @param workspace Рабочая папка агента.
  * @param codexHome CODEX_HOME агента; пусто — только рабочая папка.
+ * @param normalize Что сделать с текстом файла перед подсчётом.
  */
-export function instructionsHash(workspace: string, codexHome: string): string {
+export function instructionsHash(
+  workspace: string,
+  codexHome: string,
+  normalize: (body: string) => string = body => body,
+): string {
   const h = createHash('sha256')
   const files = [
     ...(codexHome !== '' ? INSTRUCTION_FILES.map(name => join(codexHome, name)) : []),
@@ -76,9 +81,23 @@ export function instructionsHash(workspace: string, codexHome: string): string {
     } catch {
       continue
     }
-    h.update(path).update('\0').update(body).update('\0')
+    h.update(path).update('\0').update(normalize(body)).update('\0')
   }
   return h.digest('hex')
+}
+
+/** Файлы памяти, вставленные в AGENTS.md сборщиком codex_workspace.py (строки @core/passive/…). */
+const MEMORY_BLOCK = /<!-- begin (core\/passive\/\S+) -->\n[\s\S]*?\n<!-- end \1 -->/g
+
+/**
+ * Отпечаток инструкций без памяти. Решения и предпочтения агент дописывает сам, обычно раз в
+ * день: по отпечатку всего AGENTS.md каждый такой перезапуск обрывал разговор.
+ *
+ * @param workspace Рабочая папка агента.
+ * @param codexHome CODEX_HOME агента; пусто — только рабочая папка.
+ */
+export function stableInstructionsHash(workspace: string, codexHome: string): string {
+  return instructionsHash(workspace, codexHome, body => body.replace(MEMORY_BLOCK, '<!-- $1 -->'))
 }
 
 /**
@@ -337,7 +356,8 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
     stateFile: join(deps.stateRoot, 'codex-thread.json'),
     queueFile: join(deps.stateRoot, 'codex-queue.json'),
     log: deps.log,
-    identityHash: () => instructionsHash(deps.workspace, codexHome),
+    identityHash: () => stableInstructionsHash(deps.workspace, codexHome),
+    fullIdentityHash: () => instructionsHash(deps.workspace, codexHome),
     elicitationMode: elicitationModeFromEnv(env),
     ...(hookCommand !== ''
       ? {

@@ -41,12 +41,36 @@ import { formatChannelInbound } from '../../channel/notify.js'
 import type { ElicitationRequest, ElicitationResult } from '../../channel/elicitation.js'
 import { diaryText } from '../../memory/diary-text.js'
 import {
+  acceptSummary,
+  awaitsAnswer,
+  composeHandoff,
+  DIALOG_ALONE_CHARS,
+  DIALOG_TURNS_LIMIT,
+  DIALOG_WITH_SUMMARY_CHARS,
+  dialogFromTurns,
+  freshDiary,
+  HANDOFF_PROMPT,
+  HANDOFF_TIMEOUT_MS,
+  historyItem,
+  renderDialog,
+} from './handoff.js'
+import { McpWatch } from './mcp-watch.js'
+import {
   clearHookNotice,
   findRequiredHookProblem,
   hookNoticeDue,
   markHookNotice,
   type RequiredHook,
 } from './required-hook.js'
+import {
+  changeReason,
+  HANDOFF_RETRY_TURNS,
+  MAX_HANDOFF_FAILURES,
+  ThreadParticipants,
+  type ThreadBudget,
+  type ThreadChangeReason,
+  type ThreadParticipant,
+} from './thread-change.js'
 import { AppServerConnection, RPC_METHOD_NOT_FOUND, RpcError, type LineTransport } from './rpc.js'
 import {
   actionsOf,
@@ -70,6 +94,8 @@ import {
   type HookContext,
   type PlanStep,
 } from './events.js'
+
+export { rotationDue } from './thread-change.js'
 
 /** Минимальный интервал между вызовами heartbeat-хука. */
 export const HEARTBEAT_MIN_INTERVAL_MS = 15_000
@@ -385,10 +411,17 @@ export interface CodexDriverDeps {
   /** Интервал сверки режима, мс (тесты ставят меньше). */
   piiModePollMs?: number
   /**
-   * Отпечаток файлов инструкций (AGENTS.md рабочей папки и CODEX_HOME). Codex читает их только
-   * при создании нити; изменился отпечаток — нужна новая нить. Не задан — не сравнивается.
+   * Отпечаток инструкций агента без вставленных файлов памяти. Изменился — в удобный момент
+   * начинается новая нить с передачей дел. Память нить не меняет: новый AGENTS.md Codex сам
+   * дописывает в неё при thread/resume (проверено на 0.171.0). Не задан — не сравнивается.
    */
   identityHash?: () => string
+  /** Отпечаток AGENTS.md целиком: пишется только для старых версий плагина (откат). */
+  fullIdentityHash?: () => string
+  /** Модули со своим состоянием в нити: участвуют в её смене. */
+  participants?: ThreadParticipant[]
+  /** Сколько ждать служебный ход со сводкой, мс (по умолчанию HANDOFF_TIMEOUT_MS). */
+  handoffTimeoutMs?: number
   /** Обязательный защитный хук: без него в загруженной нити ходы не начинаются. */
   requiredHook?: RequiredHook
   /** Файл очереди входящих; по умолчанию codex-queue.json рядом с stateFile. */
@@ -487,13 +520,41 @@ interface ActiveTurn {
   stopped: boolean
   /** Зависший ход, от которого драйвер отказался: на старте не восстанавливается. */
   abandoned: boolean
+  /** Служебный ход самого драйвера (сводка перед сменой нити): итог забирает changeThread. */
+  service?: 'handoff'
+  /** Служебный ход не уступает сообщениям человека: нить меняется, они уйдут уже в новую. */
+  holds?: boolean
+  /** Ход прерван ради сообщения человека. */
+  yielded?: boolean
+  /** Агент задал вопрос асинхронным сообщением. */
+  asked?: boolean
+}
+
+/** Чем закончился служебный ход. */
+interface ServiceResult {
+  status: string
+  text: string
+  /** Прерван ради человека: неудачей не считается. */
+  yielded: boolean
 }
 
 /** Сохранённое состояние нити между перезапусками драйвера. */
 interface ThreadState {
   threadId: string
-  /** Отпечаток инструкций, с которыми нить создана (или впервые замечена). */
+  /** Отпечаток AGENTS.md целиком; сами его не сравниваем, он нужен старым версиям плагина. */
   identityHash?: string
+  /** Отпечаток инструкций (без памяти), с которыми нить создана или впервые замечена. */
+  instructionsHash?: string
+  /** Ходов в нити: без него счётчик обнулялся при каждом перезапуске. */
+  turns?: number
+  /** Неудачные сводки подряд. */
+  handoffFailures?: number
+  /** Раньше какого хода сводку не повторять. */
+  handoffRetryAt?: number
+  /** Чаты, где агент ждёт ответа человека. */
+  awaiting?: string[]
+  /** Последняя запись дневника, переданная в нить (freshDiary). */
+  diaryMark?: string
   /** Неудачные thread/resume подряд (не «нити нет»). */
   resumeFailures?: number
 }
@@ -525,22 +586,6 @@ interface PersistedInput {
  */
 export function isThreadMissingError(err: unknown): boolean {
   return err instanceof RpcError && /no rollout|not found/i.test(err.message)
-}
-
-/**
- * Пора ли пересоздать нить (контекст раздулся). Срабатывает по числу ходов ИЛИ по размеру
- * журнала нити — что наступит раньше. Нулевой порог отключает свой сигнал; оба нуля — ротация
- * выключена. Чистая функция: решение здесь, а «в простое ли драйвер» проверяет вызывающий.
- */
-export function rotationDue(params: {
-  turns: number
-  bytes: number
-  turnsBudget: number
-  bytesBudget: number
-}): boolean {
-  const byTurns = params.turnsBudget > 0 && params.turns >= params.turnsBudget
-  const byBytes = params.bytesBudget > 0 && params.bytes >= params.bytesBudget
-  return byTurns || byBytes
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -603,6 +648,21 @@ export class CodexDriver {
   private pendingAsk: { chatId: string; resolve: (text: string | null) => void } | undefined
   /** Отпечаток инструкций текущей нити. */
   private identityHash: string | undefined
+  /** Инструкции изменились после создания нити: сменить её в удобный момент. */
+  private identityStale = false
+  /** Идёт смена нити: новых ходов не начинать. */
+  private changing = false
+  /** Кто ждёт конца служебного хода. */
+  private serviceDone: ((r: ServiceResult) => void) | undefined
+  /** Чаты, где последнее слово агента — вопрос человеку. */
+  private readonly awaiting = new Set<string>()
+  private handoffFailures = 0
+  private handoffRetryAt = 0
+  private diaryMark: string | undefined
+  /** Хвост очереди вставок дневника после сжатия: параллельные вставили бы одно и то же. */
+  private diaryRestore: Promise<void> = Promise.resolve()
+  private readonly participants: ThreadParticipants
+  private readonly mcpWatch: McpWatch
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined
   private modeTimer: ReturnType<typeof setInterval> | undefined
   /** Нить, в которой проверен обязательный хук; сбрасывается с каждым app-server. */
@@ -635,6 +695,17 @@ export class CodexDriver {
 
   constructor(private readonly deps: CodexDriverDeps) {
     this.now = deps.now ?? Date.now
+    this.participants = new ThreadParticipants([...(deps.participants ?? [])], deps.log)
+    this.mcpWatch = new McpWatch({
+      request: (method, params) =>
+        this.conn === undefined
+          ? Promise.reject(new Error('app-server is not running'))
+          : this.conn.request(method, params),
+      canReload: () => this.ready && !this.switching && !this.busy,
+      notifyOperator: text => this.deps.effects.notifyOperator(text),
+      log: deps.log,
+      now: this.now,
+    })
     this.queueFile = deps.queueFile ?? join(dirname(deps.stateFile), 'codex-queue.json')
     // Очередь прошлого процесса — до любого deliver(): иначе первая же запись её затрёт.
     this.restoreQueue()
@@ -645,9 +716,19 @@ export class CodexDriver {
     return this.threadId
   }
 
-  /** Идёт ли ход. */
+  /** Идёт ли ход или смена нити. */
   get busy(): boolean {
-    return this.active !== undefined
+    return this.active !== undefined || this.changing
+  }
+
+  /** Идёт служебный ход: инструменты канала в нём не должны ничего писать человеку. */
+  get inServiceTurn(): boolean {
+    return this.active?.service !== undefined
+  }
+
+  /** Подключить модуль со своим состоянием в нити. */
+  registerParticipant(participant: ThreadParticipant): void {
+    this.participants.add(participant)
   }
 
   /** Подписка на смерть app-server: процесс драйвера должен завершиться и подняться заново. */
@@ -683,25 +764,20 @@ export class CodexDriver {
         await this.onResumeFailure(saved, err)
       }
     }
-    // Смена нити по отпечатку — только после удачного resume: ошибка resume решается выше
-    // (выход или счётчик), а не маскируется «всё равно нужна новая нить». Нить старой версии
-    // сперва сбрасывается в общую память, как при /reset force.
-    const identityChanged =
-      resumed && hash !== undefined && saved.identityHash !== undefined && saved.identityHash !== hash
-    if (identityChanged) {
-      this.deps.log.info('codex instructions changed — starting a new thread', { old_thread_id: this.threadId })
-      await this.safeMemory('session-end', { hook_event_name: 'SessionEnd', reason: 'clear' })
-      await this.startNewThread('startup')
-    } else if (!resumed) {
-      await this.startNewThread('startup')
+    if (resumed) {
+      this.adoptState(saved)
+      // Состояние старой версии отпечатка инструкций не знает: он только запоминается, чтобы
+      // обновление плагина не обнулило разговор всем агентам сразу.
+      this.identityHash = saved.instructionsHash ?? hash
+      this.identityStale = hash !== undefined && this.identityHash !== hash
+    } else {
+      this.identityHash = hash
+      await this.startReplacementThread(saved.threadId)
     }
-    // Старая нить без отпечатка (до этой версии) не сбрасывается: отпечаток только
-    // запоминается, чтобы обновление драйвера не обнулило контекст всем агентам сразу.
-    this.identityHash = hash ?? saved.identityHash
     this.saveThread()
     await this.checkRequiredHook()
     this.ready = true
-    this.deps.log.info('codex thread ready', { thread_id: this.threadId, resumed: resumed && !identityChanged })
+    this.deps.log.info('codex thread ready', { thread_id: this.threadId, resumed, instructions_changed: this.identityStale })
     void this.heartbeat(true)
     this.heartbeatTimer = setInterval(() => void this.watchTick(), this.deps.turnWatchMs ?? TURN_WATCH_INTERVAL_MS)
     this.heartbeatTimer.unref?.()
@@ -713,7 +789,24 @@ export class CodexDriver {
       this.modeTimer.unref?.()
     }
     await this.sendStartNotices()
-    void this.pump()
+    // Сводка может идти минуты: старт плагина (и приём Telegram) её не ждёт.
+    void this.maybeChangeThread().then(started => {
+      if (!started) void this.pump()
+    })
+  }
+
+  /** Новая нить на старте; старую (если была) продолжить нельзя — берём из неё, что удастся. */
+  private async startReplacementThread(oldThreadId: string): Promise<void> {
+    if (oldThreadId === '') {
+      await this.startNewThread('startup')
+      return
+    }
+    const dialog = await this.recentDialog(oldThreadId, DIALOG_ALONE_CHARS)
+    const sections = this.participants.sections()
+    const handoff =
+      dialog !== '' ? composeHandoff({ summary: undefined, dialog, sections }) : this.savedHandoff()
+    await this.startNewThread('startup', handoff)
+    await this.participants.after('lost', oldThreadId, this.threadId)
   }
 
   /**
@@ -754,7 +847,7 @@ export class CodexDriver {
     try {
       await this.deps.effects.notifyOperator(
         `⚠️ Агент ${failures} раз подряд не смог продолжить свою нить Codex (${error.slice(0, 200)}). ` +
-          'Начинаю новую — контекст разговора потерян, id старой нити сохранён в codex-thread.backup.jsonl.',
+          'Начинаю новую: в неё перейдут последние реплики, остального агент не помнит. Id старой нити сохранён в codex-thread.backup.jsonl.',
       )
     } catch (notifyErr) {
       this.deps.log.warn('codex operator notice failed', {
@@ -788,6 +881,7 @@ export class CodexDriver {
     if (!this.ready || this.stopping || this.switching) return
     const t = this.now()
     const turn = this.active
+    void this.mcpWatch.tick(this.threadId)
     if (turn === undefined) {
       if (t - this.lastHeartbeat >= IDLE_HEARTBEAT_INTERVAL_MS) await this.heartbeat(true)
       return
@@ -877,6 +971,7 @@ export class CodexDriver {
     this.serverStartedAt = this.now()
     this.hookCheckedThread = undefined
     this.appliedMode = mode
+    this.mcpWatch.onServerRestart()
     conn.onNotification((method, params) => {
       if (this.conn === conn) this.onNotification(method, params)
     })
@@ -918,6 +1013,8 @@ export class CodexDriver {
     if (!this.ready || this.stopping || this.switching) return false
     const want = this.desiredMode()
     if (want === this.appliedMode) return false
+    // Нить как раз создаётся: app-server закрывать нельзя, режим сменится следующим шагом.
+    if (this.changing && this.active === undefined) return false
     if (this.active !== undefined) {
       if (want !== 'direct' || this.active.id === '') return false
       this.switching = true
@@ -979,12 +1076,9 @@ export class CodexDriver {
   private async refreshTools(): Promise<void> {
     this.switching = true
     this.ready = false
-    const turns = this.turnsSinceThreadStart
     this.deps.log.info('codex app-server restart for new tools', { thread_id: this.threadId })
     try {
       await this.reopenAppServer()
-      // Ротация считает ходы нити: перезапуск сервера её не начинает заново.
-      this.turnsSinceThreadStart = turns
       this.ready = true
     } catch (err) {
       this.deps.log.error('codex tools refresh failed — driver exits for a clean restart', {
@@ -1029,6 +1123,10 @@ export class CodexDriver {
     ) {
       await new Promise(resolve => setTimeout(resolve, INTERRUPT_POLL_MS))
     }
+    if (this.active === turn && turn.service !== undefined) {
+      this.active = undefined
+      this.settleService(turn, 'interrupted', '')
+    }
     if (this.active === turn) {
       this.active = undefined
       // Дописку без ответа вернёт в очередь её отправитель, когда соединение закроется.
@@ -1067,6 +1165,7 @@ export class CodexDriver {
       this.queue.unshift(...unseen)
       this.persistQueue()
       this.deps.log.warn('codex turn not replayed: action outcome unknown', { turn_id: turn.id, open: trace.open })
+      if (!turn.silent) this.awaiting.add(turn.chatId)
       await this.deliverFrom(turn, uncertainNotice(trace))
       await this.closeTurn(turn, turn.lastAgentText)
       return false
@@ -1242,31 +1341,310 @@ export class CodexDriver {
   }
 
   /**
-   * Сбросить контекст (/reset force): память сбрасывается в общий мозг, затем новая нить с
-   * пересобранной идентичностью. Во время хода не выполняется — вызывающий ждёт простоя.
+   * Сбросить контекст (/reset): нить меняется всегда, но незаконченные дела переходят в новую.
+   * Во время хода не выполняется — вызывающий ждёт простоя.
    */
   async resetThread(): Promise<void> {
-    if (!this.ready || this.active !== undefined) throw new Error('codex thread is busy')
-    this.ready = false
+    if (!this.ready || this.busy) throw new Error('codex thread is busy')
+    if (!(await this.changeThread('reset'))) throw new Error('codex thread was not changed')
+  }
+
+  /**
+   * Сменить нить, если пора и ничто не мешает.
+   *
+   * @returns true — смена была (удачная или нет), очередь уже запущена.
+   */
+  private async maybeChangeThread(): Promise<boolean> {
+    if (!this.ready || this.busy || this.stopping || this.switching) return false
+    if (this.now() < Math.max(this.limitedUntil, this.retryUntil)) return false
+    const budget = this.threadBudget()
+    const reason = changeReason({
+      ...budget,
+      identityStale: this.identityStale,
+      queued: this.queue.length > 0,
+      awaitingHuman: this.awaiting.size > 0,
+      retryAtTurn: this.handoffRetryAt,
+    })
+    if (reason === undefined) return false
+    if (reason !== 'limit') {
+      const blocker = this.participants.blocker(reason)
+      if (blocker !== undefined) {
+        this.deps.log.info('codex thread change postponed', { reason, blocker })
+        return false
+      }
+    }
+    this.deps.log.info('codex thread change', {
+      reason,
+      thread_id: this.threadId,
+      turns: budget.turns,
+      bytes: budget.bytes,
+    })
+    await this.changeThread(reason)
+    return true
+  }
+
+  /**
+   * Сменить нить с передачей дел: сводка служебным ходом старой нити, последние реплики
+   * дословно, затем новая нить. До её создания старая остаётся рабочей при любом сбое.
+   *
+   * @returns false — нить прежняя.
+   */
+  private async changeThread(reason: Exclude<ThreadChangeReason, 'lost'>): Promise<boolean> {
+    const oldId = this.threadId
+    let changed = false
+    this.changing = true
     try {
+      await this.participants.before(reason, oldId)
+      // Сервер мог успеть начать свой ход до паузы: смена подождёт его конца.
+      if (this.active !== undefined) {
+        await this.participants.aborted(oldId)
+        return false
+      }
+      const summary = await this.requestSummary(reason)
+      if (!(await this.untilReady())) throw new Error('driver is not ready')
+      if (summary === undefined && !this.mayChangeWithoutSummary(reason)) {
+        await this.participants.aborted(oldId)
+        return false
+      }
+      const dialog = await this.recentDialog(
+        oldId,
+        summary !== undefined ? DIALOG_WITH_SUMMARY_CHARS : DIALOG_ALONE_CHARS,
+      )
+      const handoff = composeHandoff({ summary, dialog, sections: this.participants.sections() })
+      this.ready = false
+      this.saveHandoff(handoff)
       await this.safeMemory('session-end', { hook_event_name: 'SessionEnd', reason: 'clear' })
       await this.deps.effects.rebuildIdentity()
-      // Новая нить читает только что собранный AGENTS.md — его отпечаток и сохраняем. Раньше
-      // в состоянии оставался отпечаток со старта драйвера: если AGENTS.md с тех пор менялся,
-      // первый же перезапуск после /reset принимал инструкции за изменившиеся и начинал ещё
-      // одну нить — переписка после сброса терялась (HRV, 26.11.2026).
+      await this.startNewThread('clear', handoff)
+      // Новая нить прочитала только что собранный AGENTS.md — его отпечаток и сохраняем.
       this.identityHash = this.deps.identityHash?.() ?? this.identityHash
-      await this.startNewThread('clear')
       this.saveThread()
+      this.backupThreadId(oldId, reason)
+      changed = true
       await this.checkRequiredHook().catch((err: unknown) => {
         this.exit(null)
         throw err
       })
-      this.deps.log.info('codex thread reset', { thread_id: this.threadId })
+      await this.participants.after(reason, oldId, this.threadId)
+      this.deps.log.info('codex thread changed', {
+        reason,
+        old_thread_id: oldId,
+        thread_id: this.threadId,
+        summary_chars: summary?.length ?? 0,
+        handoff_chars: handoff.length,
+      })
+      if (summary === undefined && reason === 'limit') await this.warnNoSummary()
+      return true
+    } catch (err) {
+      this.deps.log.warn('codex thread change failed', {
+        reason,
+        changed,
+        error: err instanceof Error ? err.message : String(err),
+      })
+      if (!changed) await this.participants.aborted(oldId)
+      // Человек ждёт ответа на /reset: причина должна дойти до вызывающего.
+      if (reason === 'reset') throw err
+      return false
     } finally {
-      this.ready = true
+      this.changing = false
+      if (this.conn?.isClosed === false && !this.switching) this.ready = true
       void this.pump()
     }
+  }
+
+  /** Сводка не удалась: можно ли менять нить без неё. */
+  private mayChangeWithoutSummary(reason: ThreadChangeReason): boolean {
+    return (
+      reason === 'reset' ||
+      (reason === 'limit' && this.handoffFailures >= MAX_HANDOFF_FAILURES)
+    )
+  }
+
+  private async warnNoSummary(): Promise<void> {
+    try {
+      await this.deps.effects.notifyOperator(
+        '⚠️ Разговор агента стал слишком длинным, а сводку для продолжения получить не удалось. ' +
+          'Агент начал новую нить и видит только последние реплики: напомните ему о давних ' +
+          'незаконченных делах.',
+      )
+    } catch (err) {
+      this.deps.log.warn('codex operator notice failed', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  /** Попросить старую нить написать сводку; undefined — не вышло или уступили человеку. */
+  private async requestSummary(reason: ThreadChangeReason): Promise<string | undefined> {
+    const holds = reason === 'reset' || reason === 'limit'
+    const result = await this.runServiceTurn(HANDOFF_PROMPT, holds)
+    const summary = result.status === 'completed' ? acceptSummary(result.text) : undefined
+    if (summary !== undefined) return summary
+    if (result.yielded) {
+      this.deps.log.info('codex handoff yielded to an inbound message')
+      return undefined
+    }
+    this.handoffFailures += 1
+    this.handoffRetryAt = this.turnsSinceThreadStart + HANDOFF_RETRY_TURNS
+    this.saveThread()
+    this.deps.log.warn('codex handoff summary failed', {
+      status: result.status,
+      chars: result.text.length,
+      failures: this.handoffFailures,
+    })
+    return undefined
+  }
+
+  /**
+   * Ход самого драйвера в текущей нити: без чата, статуса и дневника.
+   *
+   * @param prompt Текст запроса.
+   * @param holds Не уступать сообщениям человека.
+   */
+  private async runServiceTurn(prompt: string, holds: boolean): Promise<ServiceResult> {
+    const failed: ServiceResult = { status: 'failed', text: '', yielded: false }
+    if (this.conn === undefined || !this.hookReady()) return failed
+    const turn = newTurn('', [], true)
+    turn.service = 'handoff'
+    turn.holds = holds
+    const done = new Promise<ServiceResult>(resolve => {
+      this.serviceDone = resolve
+    })
+    this.active = turn
+    this.openItems.clear()
+    this.lastTurnActivity = this.now()
+    const timer = setTimeout(
+      () => void this.stopServiceTurn(turn),
+      this.deps.handoffTimeoutMs ?? HANDOFF_TIMEOUT_MS,
+    )
+    timer.unref?.()
+    try {
+      const res = record(
+        await this.conn.request('turn/start', {
+          threadId: this.threadId,
+          input: [textInput(prompt)],
+        }),
+      )
+      const id = record(res.turn).id
+      if (turn.id === '' && typeof id === 'string') turn.id = id
+      await this.yieldSilentTurn()
+    } catch (err) {
+      this.deps.log.warn('codex handoff turn/start failed', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+      if (err instanceof RpcError && this.active === turn) {
+        this.active = undefined
+        this.settleService(turn, 'failed', '')
+      } else if (this.active === turn && turn.id === '' && !this.conn?.isClosed) {
+        // Ответа нет, начался ли ход — неизвестно: чистый перезапуск, нить прежняя.
+        this.ready = false
+        this.exit(null)
+      }
+    }
+    try {
+      return await done
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /** Служебный ход идёт слишком долго: прервать; не остановился — чистый перезапуск. */
+  private async stopServiceTurn(turn: ActiveTurn): Promise<void> {
+    if (this.active !== turn) return
+    this.deps.log.warn('codex handoff turn timed out — interrupting', { turn_id: turn.id })
+    await this.interrupt()
+    const grace = this.deps.stallGraceMs ?? STALL_INTERRUPT_GRACE_MS
+    for (let waited = 0; this.active === turn && waited < grace; waited += INTERRUPT_POLL_MS) {
+      await new Promise(resolve => setTimeout(resolve, INTERRUPT_POLL_MS))
+    }
+    if (this.active !== turn) return
+    this.ready = false
+    this.exit(null)
+  }
+
+  private settleService(turn: ActiveTurn, status: string, text: string): void {
+    const done = this.serviceDone
+    this.serviceDone = undefined
+    done?.({ status, text, yielded: turn.yielded === true })
+  }
+
+  /** Дождаться конца смены режима pii-proxy, если она началась посреди служебного хода. */
+  private async untilReady(): Promise<boolean> {
+    for (let waited = 0; waited < THREAD_START_TIMEOUT_MS; waited += INTERRUPT_POLL_MS) {
+      if (this.stopping || this.conn?.isClosed === true) return false
+      if (this.ready && !this.switching) return true
+      await new Promise(resolve => setTimeout(resolve, INTERRUPT_POLL_MS))
+    }
+    return false
+  }
+
+  /** Последние реплики нити дословно; не достать — пусто. */
+  private async recentDialog(threadId: string, maxChars: number): Promise<string> {
+    try {
+      const params = { threadId, limit: DIALOG_TURNS_LIMIT }
+      const res = record(await this.conn!.request('thread/turns/list', params))
+      return renderDialog(dialogFromTurns(res.data), maxChars)
+    } catch (err) {
+      this.deps.log.warn('codex thread dialog not read', {
+        thread_id: threadId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+      return ''
+    }
+  }
+
+  private handoffFile(): string {
+    return join(dirname(this.deps.stateFile), 'codex-handoff.md')
+  }
+
+  /** Последняя передача дел на диске: пригодится, если файл нити пропадёт. */
+  private saveHandoff(text: string): void {
+    if (text === '') return
+    try {
+      writeFileSync(this.handoffFile(), text, { mode: 0o600 })
+    } catch (err) {
+      this.deps.log.warn('codex handoff not saved', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  private savedHandoff(): string {
+    try {
+      return readFileSync(this.handoffFile(), 'utf8')
+    } catch {
+      return ''
+    }
+  }
+
+  /** Вставить текст в историю нити; не вышло — он уйдёт с первым же ходом. */
+  private async injectOrQueue(threadId: string, text: string): Promise<void> {
+    try {
+      await this.conn!.request('thread/inject_items', { threadId, items: [historyItem(text)] })
+    } catch (err) {
+      this.deps.log.warn('codex inject refused — text goes with the next turn', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+      this.sessionContext = [this.sessionContext, text].filter(t => t !== '').join('\n\n')
+    }
+  }
+
+  /**
+   * История нити сжата: вернуть записи дневника, которых в ней ещё не было. AGENTS.md Codex
+   * после сжатия кладёт сам, а ответы агента заменяет сводкой — их и напоминает дневник.
+   */
+  private async restoreDiary(threadId: string): Promise<void> {
+    const recap = await this.safeMemory('session-start', {
+      hook_event_name: 'SessionStart',
+      source: 'compact',
+    })
+    if (this.threadId !== threadId || this.stopping) return
+    const fresh = freshDiary(recap, this.diaryMark)
+    if (fresh.text === '') return
+    this.diaryMark = fresh.mark
+    await this.injectOrQueue(threadId, fresh.text)
+    this.saveThread()
+    this.deps.log.info('codex diary restored after compaction', { chars: fresh.text.length })
   }
 
   /**
@@ -1324,7 +1702,7 @@ export class CodexDriver {
     return { threadId, excludeTurns: true, approvalPolicy: this.approvalPolicy() }
   }
 
-  private async startNewThread(source: 'startup' | 'clear'): Promise<void> {
+  private async startNewThread(source: 'startup' | 'clear', handoff = ''): Promise<void> {
     const res = record(
       await this.conn!.request(
         'thread/start',
@@ -1333,9 +1711,25 @@ export class CodexDriver {
       ),
     )
     this.adoptThread(record(res.thread))
-    this.sessionContext = (
+    this.adoptState({ threadId: this.threadId })
+    this.identityStale = false
+    this.sessionContext = ''
+    if (handoff !== '') await this.injectOrQueue(this.threadId, handoff)
+    const recap = (
       await this.safeMemory('session-start', { hook_event_name: 'SessionStart', source })
     ).trim()
+    this.diaryMark = freshDiary(recap, undefined).mark
+    this.sessionContext = [this.sessionContext, recap].filter(t => t !== '').join('\n\n')
+  }
+
+  /** Счётчики нити из файла состояния (у новой нити — нулевые). */
+  private adoptState(state: ThreadState): void {
+    this.turnsSinceThreadStart = state.turns ?? 0
+    this.handoffFailures = state.handoffFailures ?? 0
+    this.handoffRetryAt = state.handoffRetryAt ?? 0
+    this.diaryMark = state.diaryMark
+    this.awaiting.clear()
+    for (const chatId of state.awaiting ?? []) this.awaiting.add(chatId)
   }
 
   /** Снять ожидание ответа на синхронный вопрос: вызов request_user_input получит пустой ответ. */
@@ -1434,8 +1828,6 @@ export class CodexDriver {
     if (id === '') throw new Error('app-server returned a thread without id')
     this.threadId = id
     this.transcriptPath = typeof thread.path === 'string' && thread.path !== '' ? thread.path : this.deps.stateFile
-    // Новая/переподключённая нить — счётчик ходов для ротации с нуля.
-    this.turnsSinceThreadStart = 0
   }
 
   private readState(): ThreadState {
@@ -1444,6 +1836,12 @@ export class CodexDriver {
       return {
         threadId: typeof data.threadId === 'string' ? data.threadId : '',
         ...(typeof data.identityHash === 'string' ? { identityHash: data.identityHash } : {}),
+        ...(typeof data.instructionsHash === 'string' ? { instructionsHash: data.instructionsHash } : {}),
+        ...(typeof data.turns === 'number' ? { turns: data.turns } : {}),
+        ...(typeof data.handoffFailures === 'number' ? { handoffFailures: data.handoffFailures } : {}),
+        ...(typeof data.handoffRetryAt === 'number' ? { handoffRetryAt: data.handoffRetryAt } : {}),
+        ...(typeof data.diaryMark === 'string' ? { diaryMark: data.diaryMark } : {}),
+        ...(Array.isArray(data.awaiting) ? { awaiting: (data.awaiting as unknown[]).map(String) } : {}),
         ...(typeof data.resumeFailures === 'number' ? { resumeFailures: data.resumeFailures } : {}),
       }
     } catch {
@@ -1451,11 +1849,25 @@ export class CodexDriver {
     }
   }
 
+  /**
+   * Отпечаток AGENTS.md целиком. Файл меняет только пересборка, а она бывает на старте и при
+   * смене нити, поэтому значение на момент записи и есть то, что нить прочитала.
+   */
+  private get fullHash(): string | undefined {
+    return this.deps.fullIdentityHash?.()
+  }
+
   /** Сохранить текущую нить: счётчик неудачных resume обнуляется. */
   private saveThread(): void {
     this.writeState({
       threadId: this.threadId,
-      ...(this.identityHash !== undefined ? { identityHash: this.identityHash } : {}),
+      ...(this.fullHash !== undefined ? { identityHash: this.fullHash } : {}),
+      ...(this.identityHash !== undefined ? { instructionsHash: this.identityHash } : {}),
+      turns: this.turnsSinceThreadStart,
+      ...(this.handoffFailures > 0 ? { handoffFailures: this.handoffFailures } : {}),
+      ...(this.handoffRetryAt > 0 ? { handoffRetryAt: this.handoffRetryAt } : {}),
+      ...(this.awaiting.size > 0 ? { awaiting: [...this.awaiting] } : {}),
+      ...(this.diaryMark !== undefined ? { diaryMark: this.diaryMark } : {}),
     })
   }
 
@@ -1632,7 +2044,7 @@ export class CodexDriver {
 
   /** Начать ход из очереди, если нить свободна. */
   private async pump(): Promise<void> {
-    if (!this.ready || this.stopping || this.active !== undefined || this.queue.length === 0) return
+    if (!this.ready || this.stopping || this.busy || this.queue.length === 0) return
     if (!this.hookReady()) return
     // Действует лимит использования модели: ходы не стартуем, вход копится в очереди до авто-повтора.
     if (this.now() < this.limitedUntil) return
@@ -1675,27 +2087,10 @@ export class CodexDriver {
     const cut = batch.findIndex((q, i) => i > 0 && q.refreshTools === true)
     if (cut > 0) batch = batch.slice(0, cut)
     for (const q of batch) this.queue.splice(this.queue.indexOf(q), 1)
-    const turn: ActiveTurn = {
-      id: '',
-      chatId: first.chatId,
-      replies: new Set(),
-      inputs: [...batch],
-      lastAgentText: '',
-      messageIds: [
-        ...(silent ? [] : (this.replayMessageIds.get(first.chatId) ?? [])),
-        ...batch.flatMap(q => (q.messageId !== undefined ? [q.messageId] : [])),
-      ],
-      silent,
-      actions: new Map(),
-      cutOff: new Set(),
-      steers: new Set(),
-      steering: new Set(),
-      steeringQueue: false,
-      finishing: false,
-      unseen: new Set(),
-      stopped: false,
-      abandoned: false,
-    }
+    const turn = newTurn(first.chatId, batch, silent)
+    if (!silent) turn.messageIds.unshift(...(this.replayMessageIds.get(first.chatId) ?? []))
+    // Человек ответил: вопрос этого чата закрыт.
+    if (!silent && batch.some(q => q.human)) this.awaiting.delete(first.chatId)
     if (!silent) this.replayMessageIds.delete(first.chatId)
     this.active = turn
     this.persistQueue()
@@ -1706,6 +2101,8 @@ export class CodexDriver {
       input.push(textInput(this.sessionContext))
       this.sessionContext = ''
     }
+    const memoryNote = silent ? undefined : this.mcpWatch.takeAgentNote()
+    if (memoryNote !== undefined) input.push(textInput(`[служебно] ${memoryNote}`))
     const resumed = batch.filter(q => q.resume !== undefined)
     if (resumed.length > 0) {
       const trace = resumed[0]!.resume!
@@ -1767,6 +2164,8 @@ export class CodexDriver {
     const turn = this.active
     if (turn === undefined || !turn.silent || turn.id === '') return
     if (!this.queue.some(q => q.silent !== true)) return
+    if (turn.holds === true) return
+    turn.yielded = true
     this.deps.log.info('codex silent turn yields to an inbound message', { turn_id: turn.id })
     try {
       await this.conn?.request('turn/interrupt', { threadId: this.threadId, turnId: turn.id })
@@ -1817,6 +2216,9 @@ export class CodexDriver {
 
   private onNotification(method: string, params: unknown): void {
     const p = record(params)
+    // Событие о сервере новой нити может прийти раньше, чем ответ на thread/start.
+    const settling = !this.ready && typeof p.threadId === 'string'
+    this.mcpWatch.onNotification(method, params, settling ? String(p.threadId) : this.threadId)
     if (typeof p.threadId === 'string' && p.threadId !== this.threadId) return
     // Признак жизни — только уведомление своей нити: глобальные (лимиты, статус MCP) могут
     // идти и при зависшем ходе.
@@ -1853,6 +2255,13 @@ export class CodexDriver {
         if (typeof item.type !== 'string') return
         if (method === 'item/started' && item.type === 'contextCompaction') {
           void this.safeMemory('precompact', { hook_event_name: 'PreCompact', trigger: 'auto' })
+          return
+        }
+        if (method === 'item/completed' && item.type === 'contextCompaction') {
+          // Нить со сводкой сейчас закроется: возвращать в неё дневник незачем.
+          if (turn?.service !== undefined) return
+          const threadId = this.threadId
+          this.diaryRestore = this.diaryRestore.then(() => this.restoreDiary(threadId))
           return
         }
         if (turn === undefined) return
@@ -1911,6 +2320,7 @@ export class CodexDriver {
     // Вопрос — обычным текстом (заголовок + варианты списком), без кнопок: ответ оператора
     // придёт обычным сообщением и начнёт/продолжит ход. Без вопросов — просто текст сообщения.
     const out = questions.length > 0 ? questionsToText(text, questions) : text
+    if (questions.length > 0) turn.asked = true
     if (out.trim() !== '') {
       turn.replies.add(normalizeForDedup(out))
       // Человек это уже прочитал: повтор хода прислал бы то же сообщение второй раз.
@@ -1946,6 +2356,11 @@ export class CodexDriver {
     this.active = undefined
     this.openItems.clear()
     const status = String(turnData.status ?? '')
+    if (turn.service !== undefined) {
+      const items = Array.isArray(turnData.items) ? (turnData.items as unknown[]) : []
+      this.settleService(turn, status, lastAgentMessage(items) || turn.lastAgentText)
+      return
+    }
 
     // Ход прерван ради перехода напрямую или упал, пока прокси уже признан мёртвым: не ответ и
     // не ошибка для пользователя — вход повторится напрямую после смены app-server.
@@ -2000,19 +2415,13 @@ export class CodexDriver {
       await this.deliverFrom(turn, finalText)
     }
     await this.closeTurn(turn, finalText)
-    // Ход завершён — учтём его для ротации. Контекст раздулся и очередь пуста → пересоздаём
-    // нить в этом затишье (не между вопросом и ответом); иначе продолжаем очередь.
-    this.turnsSinceThreadStart++
-    if (this.shouldRotateThread()) {
-      this.deps.log.info('codex rotating thread — context budget reached', {
-        thread_id: this.threadId,
-        turns: this.turnsSinceThreadStart,
-        bytes: this.rolloutBytes(),
-      })
-      await this.rotateThread()
-      return
+    // Вопрос без ответа держит нить: сменить её сейчас — значит забыть, о чём спросили.
+    if (!turn.silent && status !== 'failed' && !turn.stopped) {
+      if (turn.asked === true || awaitsAnswer(finalText)) this.awaiting.add(turn.chatId)
     }
-    void this.pump()
+    this.turnsSinceThreadStart++
+    this.saveThread()
+    if (!(await this.maybeChangeThread())) void this.pump()
   }
 
   /** Закрыть ход для человека и памяти: реакции, статус, одна запись в дневник. */
@@ -2029,19 +2438,13 @@ export class CodexDriver {
     })
   }
 
-  /**
-   * Пора ли ротировать нить сейчас: контекст раздут И драйвер в простое. Очередь обязана быть
-   * пустой — не рвём живой диалог между вопросом и ответом; при лимите/остановке тоже не трогаем.
-   */
-  private shouldRotateThread(): boolean {
-    if (!this.ready || this.active !== undefined || this.stopping) return false
-    if (this.queue.length > 0 || this.now() < Math.max(this.limitedUntil, this.retryUntil)) return false
-    return rotationDue({
+  private threadBudget(): ThreadBudget {
+    return {
       turns: this.turnsSinceThreadStart,
       bytes: this.rolloutBytes(),
       turnsBudget: this.deps.rotateEveryTurns ?? CONTEXT_ROTATE_TURNS_DEFAULT,
       bytesBudget: this.deps.rotateAtBytes ?? CONTEXT_ROTATE_BYTES_DEFAULT,
-    })
+    }
   }
 
   /** Размер журнала текущей нити в байтах; 0 — путь не журнал, файла нет или не прочитать. */
@@ -2051,21 +2454,6 @@ export class CodexDriver {
       return statSync(this.transcriptPath).size
     } catch {
       return 0
-    }
-  }
-
-  /**
-   * Ротация: пересоздать нить ради свежего контекста. resetThread сбрасывает память в second-brain
-   * (session-end), пересобирает идентичность и стартует новую нить, а в finally возвращает ready и
-   * дёргает pump — поэтому после успеха ничего больше не делаем, а при сбое лишь логируем.
-   */
-  private async rotateThread(): Promise<void> {
-    try {
-      await this.resetThread()
-    } catch (err) {
-      this.deps.log.warn('codex thread rotation failed — staying on current thread', {
-        error: err instanceof Error ? err.message : String(err),
-      })
     }
   }
 
@@ -2265,6 +2653,27 @@ export class CodexDriver {
     if (!force && t - this.lastHeartbeat < HEARTBEAT_MIN_INTERVAL_MS) return
     this.lastHeartbeat = t
     await this.safeMemory('heartbeat', { hook_event_name: 'Heartbeat' })
+  }
+}
+
+function newTurn(chatId: string, inputs: readonly QueuedInput[], silent: boolean): ActiveTurn {
+  return {
+    id: '',
+    chatId,
+    replies: new Set(),
+    inputs: [...inputs],
+    lastAgentText: '',
+    messageIds: inputs.flatMap(q => (q.messageId !== undefined ? [q.messageId] : [])),
+    silent,
+    actions: new Map(),
+    cutOff: new Set(),
+    steers: new Set(),
+    steering: new Set(),
+    steeringQueue: false,
+    finishing: false,
+    unseen: new Set(),
+    stopped: false,
+    abandoned: false,
   }
 }
 
