@@ -13,11 +13,16 @@ import { actionLabel, actionsOf, classifyTurnError, TURN_RETRY_PAUSES_MS } from 
 import { createLogger } from '../../src/log.js'
 
 const log = createLogger('test', { stream: new Writable({ write: (_c, _e, cb) => cb() }) })
-const PAUSE_MS = 20
+// С запасом: под нагрузкой таймеры опаздывают на десятки миллисекунд.
+const PAUSE_MS = 100
 const LONG_PAUSE_MS = 60_000
 const wait = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
 const tick = (): Promise<void> => wait(2)
-const afterPause = (): Promise<void> => wait(PAUSE_MS + 15)
+/** Дождаться условия; не дождались — дальше упадёт сама проверка. */
+const until = async (ok: () => boolean): Promise<void> => {
+  for (let i = 0; i < 1_000 && !ok(); i += 1) await tick()
+}
+const afterPause = (): Promise<void> => wait(PAUSE_MS + 50)
 
 interface Request {
   id?: number
@@ -192,13 +197,13 @@ describe('упавший ход', () => {
     server.end('failed', OVERLOADED)
     await tick()
     expect(server.calls('turn/start')).toHaveLength(1)
-    await afterPause()
+    await until(() => server.calls('turn/start').length === 2)
     expect(server.inputOf(1)).toContain('Посчитай')
     expect(finals).toEqual([])
     server.end('failed', OVERLOADED)
-    await afterPause()
+    await until(() => server.calls('turn/start').length === 3)
     server.end('failed', OVERLOADED)
-    await afterPause()
+    await until(() => finals.length > 0)
     expect(server.calls('turn/start')).toHaveLength(3)
     expect(finals).toHaveLength(1)
     expect(finals[0]).toContain('попыток: 3')
