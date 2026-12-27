@@ -35,4 +35,10 @@ describe('diaryText', () => {
     expect(diaryText(tag)).toBe('[голосовое] <media kind="photo">')
     expect(diaryText('Да\n<untrusted_metadata type="telegram_reply">\n{"t":"x </untrusted_metadata> y"}\n</untrusted_metadata>')).toBe('Да')
   })
+
+  test('два вложения подряд разделены; «<media» без kind — слова человека', () => {
+    expect(diaryText('<media kind="photo" file_id="A">\n<media kind="photo" file_id="B">')).toBe('[фото]\n[фото]')
+    expect(diaryText('<media kind="photo" file_id="A"><media kind="photo" file_id="B">')).toBe('[фото] [фото]')
+    expect(diaryText('что такое <media query>?')).toBe('что такое <media query>?')
+  })
 })

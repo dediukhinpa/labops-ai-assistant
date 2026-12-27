@@ -53,6 +53,8 @@ export interface InboxItem {
   ts?: number
   /** Что по задаче уже сделано прошлым ходом (пишет сам плагин): заново её не начинать. */
   touched?: TurnTrace
+  /** Сколько раз ход по задаче упал на временном сбое (пишет сам плагин). */
+  failures?: number
 }
 
 export interface InboxOptions {
@@ -86,6 +88,7 @@ function parseItem(raw: string): InboxItem | undefined {
     if (typeof rec.ts === 'number' && Number.isFinite(rec.ts) && rec.ts > 0) item.ts = rec.ts
     const touched = parseTrace(rec.touched)
     if (touched !== undefined) item.touched = touched
+    if (typeof rec.failures === 'number' && Number.isFinite(rec.failures)) item.failures = rec.failures
     return item
   } catch {
     return undefined
@@ -170,11 +173,11 @@ export async function drainInbox(opts: InboxOptions): Promise<number> {
         claimed.delete(name)
         opts.log.error('codex inbox: task failed — moved aside', { file: name, dir: failedDir })
       },
-      touch: trace => {
+      touch: (trace, failures) => {
         if (settled) return
         // Сбой записи отметки не должен ронять ход: без неё задача лишь повторится как раньше.
         try {
-          rewriteItem(dir, name, { ...item, attempts, touched: trace })
+          rewriteItem(dir, name, { ...item, attempts, touched: trace, failures })
         } catch (err) {
           opts.log.warn('codex inbox: action mark not saved', {
             file: name,
@@ -183,6 +186,7 @@ export async function drainInbox(opts: InboxOptions): Promise<number> {
         }
       },
       ...(item.touched !== undefined ? { touched: item.touched } : {}),
+      ...(item.failures !== undefined ? { failures: item.failures } : {}),
     }
     let ok = false
     try {

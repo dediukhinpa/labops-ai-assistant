@@ -5,8 +5,11 @@
 // записи не доживает. Здесь тег заменяется понятным текстом. Те же строки пишет
 // agent-template/scripts/active-writer.sh для просьб из журнала Claude — менять вместе.
 
-/** Тег вложения: «>» внутри значений экранирован, поэтому до первого «>». */
-const MEDIA_TAG = /<media\b([^>]*)>/g
+/**
+ * Тег вложения плагина: «>» внутри значений экранирован, поэтому до первого «>». Незакрытый
+ * тег съедается до конца; «<media …» без kind человек набрал сам — это его слова.
+ */
+const MEDIA_TAG = /<media\s+(kind=[^>]*)(?:>|$)/g
 const ATTRIBUTE = /([a-z_]+)="([^"]*)"/g
 /** Служебная обёртка канала: одна на сообщение, слов человека в ней нет. */
 const CHANNEL_TAG = /<\/?channel\b[^>]*>/g
@@ -70,6 +73,8 @@ export function diaryText(text: string): string {
   return text
     .replace(METADATA_BLOCK, ' ')
     .replace(CHANNEL_TAG, ' ')
-    .replace(MEDIA_TAG, (_tag, attrs: string) => describeMedia(attrs))
+    .replace(MEDIA_TAG, (_tag, attrs: string) => ` ${describeMedia(attrs)} `)
+    .replace(/[ \t]+/g, ' ')
+    .replace(/ ?\n ?/g, '\n')
     .trim()
 }

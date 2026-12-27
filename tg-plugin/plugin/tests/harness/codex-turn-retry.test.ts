@@ -6,10 +6,10 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { Writable } from 'stream'
 
-import { CodexDriver, type DeliveryHandle } from '../../src/harness/codex/driver.js'
+import { CodexDriver, type DeliveryHandle, type PiiMode } from '../../src/harness/codex/driver.js'
 import { drainInbox, INBOX_DIR } from '../../src/harness/codex/inbox.js'
 import type { LineTransport } from '../../src/harness/codex/rpc.js'
-import { actionLabel, classifyTurnError } from '../../src/harness/codex/turn-retry.js'
+import { actionLabel, actionsOf, classifyTurnError, TURN_RETRY_PAUSES_MS } from '../../src/harness/codex/turn-retry.js'
 import { createLogger } from '../../src/log.js'
 
 const log = createLogger('test', { stream: new Writable({ write: (_c, _e, cb) => cb() }) })
@@ -28,6 +28,9 @@ class FakeServer implements LineTransport {
   readonly sent: Request[] = []
   refuseStart = false
   holdStart = false
+  /** turn/steer: ответить сразу, отказать или держать до releaseSteer. */
+  steerMode: 'ok' | 'refuse' | 'hold' = 'ok'
+  private heldSteers: number[] = []
   turns = 0
   private onLineCb: (line: string) => void = () => undefined
   private onCloseCb: (code: number | null) => void = () => undefined
@@ -53,11 +56,24 @@ class FakeServer implements LineTransport {
         if (this.holdStart) return
         return this.emit({ id: m.id, result: { turn: { id: `t${this.turns}` } } })
       }
+      if (m.method === 'turn/steer') {
+        if (this.steerMode === 'hold') return void this.heldSteers.push(m.id!)
+        if (this.steerMode === 'refuse') return this.emit({ id: m.id, error: { code: -32000, message: 'no turn' } })
+      }
       this.emit({ id: m.id, result: m.method?.startsWith('thread/') ? { thread: { id: this.threadId } } : {} })
     })
   }
   emit(obj: Record<string, unknown>): void {
     this.onLineCb(JSON.stringify({ jsonrpc: '2.0', ...obj }))
+  }
+  releaseSteer(ok: boolean): void {
+    for (const id of this.heldSteers.splice(0)) {
+      this.emit(ok ? { id, result: {} } : { id, error: { code: -32000, message: 'no turn' } })
+    }
+  }
+  /** Модель получила сообщение: app-server записал его в историю. */
+  seen(text: string): void {
+    this.item('completed', { type: 'userMessage', id: `u${text.length}`, content: [{ type: 'text', text }] })
   }
   item(phase: 'started' | 'completed', item: Record<string, unknown>): void {
     this.emit({ method: `item/${phase}`, params: { threadId: this.threadId, item } })
@@ -78,22 +94,35 @@ class FakeServer implements LineTransport {
 const OVERLOADED = { message: 'overloaded', codexErrorInfo: 'serverOverloaded' }
 const MAIL = { type: 'mcpToolCall', id: 'm1', server: 'mail', tool: 'send', arguments: {} }
 
-async function setup(opts: { dir?: string; threadId?: string } = {}) {
+interface SetupOptions {
+  dir?: string
+  threadId?: string
+  /** Отправка человеку не работает. */
+  mute?: boolean
+  piiMode?: () => PiiMode
+}
+
+async function setup(opts: SetupOptions = {}) {
   const dir = opts.dir ?? mkdtempSync(join(tmpdir(), 'codex-retry-'))
   const server = new FakeServer(opts.threadId)
   const finals: string[] = []
   const memory: Array<Record<string, unknown>> = []
+  const status: unknown[] = []
   const driver = new CodexDriver({
     connect: () => server,
     workspace: dir,
     stateFile: join(dir, 'state', 'codex-thread.json'),
     log,
+    ...(opts.piiMode !== undefined ? { piiMode: opts.piiMode, piiModePollMs: 5 } : {}),
     turnRetryPausesMs: [PAUSE_MS, PAUSE_MS],
     limitRetryBufferMs: PAUSE_MS,
     limitRetryFallbackMs: 0,
     effects: {
-      status: async () => undefined,
-      deliverFinal: async (_chat, text) => void finals.push(text),
+      status: async p => void status.push(p.hook_event_name),
+      deliverFinal: async (_chat, text) => {
+        if (opts.mute === true) throw new Error('telegram недоступен')
+        finals.push(text)
+      },
       memory: async (hook, payload) => {
         if (hook === 'stop') memory.push(payload)
         return ''
@@ -106,7 +135,7 @@ async function setup(opts: { dir?: string; threadId?: string } = {}) {
   })
   driver.onExit(() => undefined)
   await driver.start()
-  return { dir, server, finals, memory, driver }
+  return { dir, server, finals, memory, status, driver }
 }
 
 const say = (content: string, meta: Record<string, string> = {}) => ({
@@ -276,6 +305,223 @@ describe('упавший ход', () => {
     const second = await setup({ dir: first.dir })
     await tick()
     expect(second.server.inputOf(0)).toContain('Не потеряй')
+  })
+})
+
+describe('дописка в пути', () => {
+  test('ответ turn/start и turn/started вместе: дописка уходит один раз, задача в очереди цела', async () => {
+    const { driver, server } = await setup()
+    server.holdStart = true
+    server.steerMode = 'hold'
+    await driver.deliver(say('Начало'))
+    await tick()
+    await driver.deliver(say('Дописка'))
+    await driver.deliver(task('Задача доски'))
+    const startId = server.calls('turn/start')[0]!.id
+    server.emit({ method: 'turn/started', params: { threadId: 'thr', turn: { id: 't1' } } })
+    server.emit({ id: startId, result: { turn: { id: 't1' } } })
+    await tick()
+    server.releaseSteer(true)
+    await tick()
+    expect(server.calls('turn/steer')).toHaveLength(1)
+    server.holdStart = false
+    server.end('completed', undefined, 'ок')
+    await tick()
+    expect(server.inputOf(1)).toContain('Задача доски')
+  })
+
+  test('/stop, пока дописка в пути: отменена она, а не задача', async () => {
+    const { driver, server } = await setup()
+    server.holdStart = true
+    server.steerMode = 'hold'
+    await driver.deliver(say('Начало'))
+    await tick()
+    await driver.deliver(say('Дописка'))
+    await driver.deliver(task('Задача доски'))
+    server.emit({ method: 'turn/started', params: { threadId: 'thr', turn: { id: 't1' } } })
+    await tick()
+    await driver.deliver(STOP)
+    server.releaseSteer(false)
+    server.holdStart = false
+    server.end('interrupted')
+    await tick()
+    expect(server.calls('turn/start')).toHaveLength(2)
+    expect(server.inputOf(1)).toContain('Задача доски')
+    expect(server.inputOf(1)).not.toContain('Дописка')
+  })
+
+  test('ход упал раньше ответа на дописку: принятая повторяется, отвергнутая не пропадает', async () => {
+    for (const accepted of [true, false]) {
+      const { driver, server } = await setup()
+      server.steerMode = 'hold'
+      await driver.deliver(say('Начало'))
+      await tick()
+      const sent = driver.deliver(say('Дописка'))
+      await tick()
+      server.end('failed', OVERLOADED)
+      server.releaseSteer(accepted)
+      await sent
+      await afterPause()
+      const all = server.calls('turn/start').slice(1).map(c => JSON.stringify(c.params)).join('')
+      expect(all.split('Дописка').length - 1).toBe(1)
+      expect(all).toContain('Начало')
+    }
+  })
+
+  test('увиденная моделью дописка после действия исходным текстом не повторяется', async () => {
+    const { driver, server } = await setup()
+    await driver.deliver(say('Отправь письмо'))
+    await tick()
+    await driver.deliver(say('И второе'))
+    await tick()
+    const steered = server.calls('turn/steer')[0]!.params!.input as Array<{ text: string }>
+    server.seen(steered[0]!.text)
+    server.item('completed', MAIL)
+    server.end('failed', OVERLOADED)
+    await afterPause()
+    expect(server.inputOf(1)).not.toContain('И второе')
+  })
+
+  test('перезапуск после действия: непрочитанная дописка уходит обычным входом', async () => {
+    const first = await setup()
+    await first.driver.deliver(say('Отправь письмо'))
+    await tick()
+    first.server.item('completed', MAIL)
+    await first.driver.deliver(say('И посчитай итог'))
+    await tick()
+    const second = await setup({ dir: first.dir })
+    await tick()
+    expect(second.server.inputOf(0)).toContain('И посчитай итог')
+    expect(second.server.inputOf(0)).not.toContain('Отправь письмо')
+  })
+
+  test('дописка человека в ход задачи: после сбоя — один общий ход «продолжи»', async () => {
+    const { driver, server } = await setup()
+    const { h, calls } = handle()
+    await driver.deliver(task('Задача'), h)
+    await tick()
+    await driver.deliver(say('Уточнение'))
+    await tick()
+    server.item('completed', MAIL)
+    server.end('failed', OVERLOADED)
+    await afterPause()
+    expect(server.calls('turn/start')).toHaveLength(2)
+    expect(server.inputOf(1)).toContain('mail.send')
+    expect(server.inputOf(1)).toContain('Уточнение')
+    server.end('completed', undefined, 'ок')
+    await tick()
+    expect(calls).toEqual(['ack'])
+    expect(server.calls('turn/start')).toHaveLength(2)
+  })
+})
+
+describe('границы повторов', () => {
+  test('паузы по умолчанию — 15 и 60 секунд', () => {
+    expect(TURN_RETRY_PAUSES_MS).toEqual([15_000, 60_000])
+  })
+
+  test('перезапуски засчитываются как попытки: ход, который валит процесс, не крутится вечно', async () => {
+    let run = await setup()
+    await run.driver.deliver(say('Роняет агента'))
+    await tick()
+    for (let i = 0; i < 2; i++) {
+      run = await setup({ dir: run.dir })
+      await tick()
+      expect(run.server.calls('turn/start')).toHaveLength(1)
+    }
+    run = await setup({ dir: run.dir })
+    await tick()
+    expect(run.server.calls('turn/start')).toHaveLength(0)
+    expect(run.finals[0]).toContain('попыток: 3')
+  })
+
+  test('предупреждение, которое не удалось отправить, доходит после следующего запуска', async () => {
+    const first = await setup()
+    await first.driver.deliver(say('Письмо'))
+    await tick()
+    first.server.item('started', MAIL)
+    await tick()
+    const muted = await setup({ dir: first.dir, mute: true })
+    expect(muted.finals).toEqual([])
+    const next = await setup({ dir: first.dir })
+    expect(next.finals[0]).toContain('mail.send')
+    const last = await setup({ dir: first.dir })
+    expect(last.finals).toEqual([])
+  })
+
+  test('счётчик сбоев задачи переживает перезапуск', async () => {
+    const { dir, driver, server } = await setup()
+    const inbox = join(dir, INBOX_DIR)
+    mkdirSync(inbox, { recursive: true })
+    writeFileSync(join(inbox, '1.json'), JSON.stringify({ text: 'Задача' }))
+    const opts = { workspace: dir, chatId: '42', log }
+    await drainInbox({ ...opts, deliver: (e, h) => driver.deliver(e, h) })
+    await tick()
+    server.end('failed', OVERLOADED)
+    await afterPause()
+    server.end('failed', OVERLOADED)
+    await tick()
+    const next = await setup({ dir })
+    await drainInbox({ ...opts, deliver: (e, h) => next.driver.deliver(e, h) })
+    await tick()
+    next.server.end('failed', OVERLOADED)
+    await afterPause()
+    expect(next.server.calls('turn/start')).toHaveLength(1)
+    expect(next.finals[0]).toContain('попыток: 3')
+    expect(readdirSync(join(inbox, 'failed'))).toEqual(['1.json'])
+  })
+
+  test('/stop снимает паузу: новое сообщение не ждёт её конца', async () => {
+    const { driver, server } = await setup()
+    await driver.deliver(say('Упадёт'))
+    await tick()
+    server.end('failed', OVERLOADED)
+    await tick()
+    await driver.deliver(STOP)
+    await driver.deliver(say('Новое'))
+    await tick()
+    expect(server.inputOf(1)).toContain('Новое')
+    expect(server.inputOf(1)).not.toContain('Упадёт')
+  })
+})
+
+describe('исход действия', () => {
+  test('решает человек — статус закрыт и запись в дневнике одна', async () => {
+    const { driver, server, status, memory } = await setup()
+    await driver.deliver(say('Письмо'))
+    await tick()
+    server.item('started', MAIL)
+    server.end('failed', OVERLOADED)
+    await tick()
+    expect(status.at(-1)).toBe('Stop')
+    expect(memory).toHaveLength(1)
+  })
+
+  test('действие, оборванное сменой прокси, не считается выполненным', async () => {
+    let mode: PiiMode = 'proxy'
+    const { driver, server, finals } = await setup({ piiMode: () => mode })
+    await driver.deliver(say('Письмо'))
+    await tick()
+    server.item('started', MAIL)
+    mode = 'direct'
+    for (let i = 0; i < 20 && server.calls('turn/interrupt').length === 0; i++) await tick()
+    server.item('completed', { ...MAIL, status: 'failed' })
+    server.end('interrupted')
+    await afterPause()
+    expect(finals).toHaveLength(1)
+    expect(finals[0]).toContain('не знаю, завершилось ли последнее действие: mail.send (с ошибкой).')
+    expect(finals[0]).not.toContain('Выполнено')
+  })
+
+  test('субагент открыт, пока работает; отказ — не действие; ошибка помечена', () => {
+    const agent = (status: string) => ({
+      type: 'collabAgentToolCall', id: 'c', status: 'completed', receiverThreadIds: ['a1'],
+      agentsStates: { a1: { status, message: null } },
+    })
+    expect(actionsOf(agent('running'), true).find(c => c.id === 'agent:a1')?.done).toBe(false)
+    expect(actionsOf(agent('completed'), true).find(c => c.id === 'agent:a1')?.done).toBe(true)
+    expect(actionsOf({ type: 'commandExecution', id: 'x', status: 'declined' }, true)[0]!.label).toBeUndefined()
+    expect(actionsOf({ ...MAIL, status: 'failed' }, true)[0]!.label).toBe('mail.send (с ошибкой)')
   })
 })
 

@@ -136,6 +136,48 @@ export function actionLabel(item: Record<string, unknown>): string | undefined {
   }
 }
 
+/** Изменение в списке действий хода; label не задан — действие не состоялось, убрать. */
+export interface ActionChange {
+  id: string
+  label: string | undefined
+  done: boolean
+}
+
+/** Субагент ещё работает: его действия идут в чужой нити, и их исход нам не виден. */
+const AGENT_RUNNING: ReadonlySet<string> = new Set(['pendingInit', 'running'])
+
+/**
+ * Что элемент нити меняет в списке действий хода.
+ *
+ * Вызов инструмента субагентов завершается сразу после запуска, поэтому действием считается
+ * сам субагент: он открыт, пока app-server не назовёт его состояние конечным.
+ *
+ * @param item Элемент из item/started или item/completed.
+ * @param completed Элемент завершён.
+ */
+export function actionsOf(item: Record<string, unknown>, completed: boolean): ActionChange[] {
+  const label = actionLabel(item)
+  if (label === undefined) return []
+  const id = String(item.id)
+  if (item.status === 'declined') return [{ id, label: undefined, done: true }]
+  if (item.type === 'collabAgentToolCall' && completed) {
+    const states = record(item.agentsStates)
+    const receivers = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.map(String) : []
+    const agents = new Set([...Object.keys(states), ...receivers])
+    if (agents.size > 0) {
+      return [
+        { id, label: undefined, done: true },
+        ...[...agents].map(agent => {
+          const status = record(states[agent]).status
+          return { id: `agent:${agent}`, label, done: typeof status === 'string' && !AGENT_RUNNING.has(status) }
+        }),
+      ]
+    }
+  }
+  // Ошибка инструмента не значит «ничего не произошло»: модель должна это проверить.
+  return [{ id, label: completed && item.status === 'failed' ? `${label} (с ошибкой)` : label, done: completed }]
+}
+
 /** Подписи действий одной строкой: «команда ×3, правка файлов». */
 export function summarizeActions(labels: readonly string[]): string {
   const counts = new Map<string, number>()

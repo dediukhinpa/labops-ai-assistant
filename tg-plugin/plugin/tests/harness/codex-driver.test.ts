@@ -922,7 +922,7 @@ describe('живучесть хода', () => {
   })
 
   test('прерывание не помогло — выход драйвера для перезапуска', async () => {
-    const { driver, server, rec } = setup({ turnStallMs: 40, turnWatchMs: 5, stallGraceMs: 60 })
+    const { driver, server, rec, dir } = setup({ turnStallMs: 40, turnWatchMs: 5, stallGraceMs: 60 })
     let code: number | null | undefined
     driver.onExit(c => {
       code = c
@@ -933,6 +933,8 @@ describe('живучесть хода', () => {
     expect(server.requests('turn/interrupt')).toHaveLength(1)
     expect(code).toBeNull()
     expect(rec.finals.map(f => f.text).join('\n')).toContain('перезапускаю')
+    // Человека попросили повторить запрос: сам зависший ход после перезапуска не вернётся.
+    expect(existsSync(join(dir, 'state', 'codex-queue.json'))).toBe(false)
   })
 
   test('пока человек отвечает на вопрос, ход не считается зависшим', async () => {
@@ -1012,15 +1014,18 @@ describe('доставка хотя бы раз', () => {
     expect(h.acks).toBe(0)
   })
 
-  test('turn/start отклонён — задача отдаётся папке обратно (release)', async () => {
-    const { driver, server } = setup()
+  test('turn/start отклонён — задача ждёт повтора в драйвере, а не крутится через папку', async () => {
+    const { driver, server, rec } = setup()
     await driver.start()
     server.failTurnStart = true
     const h = handle()
     await driver.deliver(msg('7', 'задача'), h)
     await tick()
     expect(h.acks).toBe(0)
-    expect(h.releases).toBe(1)
+    expect(h.releases).toBe(0)
+    expect(rec.finals).toEqual([])
+    expect(server.requests('turn/start')).toHaveLength(1)
+    await driver.stop()
   })
 
   test('сообщения в очереди переживают перезапуск драйвера', async () => {

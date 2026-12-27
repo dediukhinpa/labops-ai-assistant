@@ -11,5 +11,6 @@ test('server.ts не отдаёт memoryWriter событиям драйвера
   const wiring = source.slice(start, source.indexOf('sendReply: sendFinalReply', start))
   expect(start).toBeGreaterThan(0)
   expect(wiring).toContain('dispatchHookPayload')
-  expect(wiring).not.toMatch(/\{\s*memoryWriter\s*\}/)
+  // Комментарий рядом объясняет отсутствие — в нём имя встречаться может.
+  expect(wiring.replace(/\/\/.*$/gm, '')).not.toContain('memoryWriter')
 })
