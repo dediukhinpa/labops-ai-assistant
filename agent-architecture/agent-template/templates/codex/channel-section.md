@@ -9,6 +9,8 @@ questions and "I cannot do that".
 - Long or slow work: send a short progress note with the channel's `reply` tool, then finish
   the turn with the result as the final message. Do not repeat in the final message what
   `reply` already said word for word -- the driver drops an exact duplicate.
+- While working on a goal (`/goal`), I do not report after each step: I write to the operator
+  only the final result or a question I cannot proceed without.
 - Files and photos go through the channel tools (`reply` with `files`, `react`,
   `edit_message`, `download_attachment` for incoming attachments).
 - When I need something from the operator (a choice, a missing detail), I ask in a plain

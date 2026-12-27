@@ -276,9 +276,87 @@ The watchdog does not look at a screen. It checks:
   ChatGPT sign-in, the systemd unit, the tmux session, the driver (process, port, heartbeat —
   restarts it if broken), the plumbing and the second-brain. If the plugin itself is down, the
   watchdog reads `/doctor` from Telegram directly.
-- **`/stop`** — interrupts the current turn.
+- **`/stop`** — interrupts the current turn. An active goal is paused (section 8).
 
-## 8. Tasks from other agents (webhook-listener)
+## 8. Goals: /goal
+
+A goal is a task the agent keeps working on by itself, turn after turn, until it is done. A
+normal message gives one turn and one answer. With a goal the next turn starts as soon as the
+previous one ends, and you do not have to say "go on".
+
+**Use it** for multi-step work with a checkable end: get the tests green, move every file to a new
+format, work through a list of twenty items.
+
+**Do not use it** for a short question (a normal message is enough); for ongoing monitoring
+("watch the server"), which has no end and would only burn the limit; or for a task where nobody
+can tell when it is finished ("make it better").
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `/goal text` | set a goal and start working (4000 characters at most) |
+| `/goal` | goal state: status, tokens spent, budget, time |
+| `/goal pause` | pause: no new turns start, the running one finishes |
+| `/goal resume` | continue |
+| `/goal clear` | drop the goal |
+
+While a goal is unfinished a new one does not silently replace it: run `/goal clear` first. The
+commands are accepted only in a private chat from an allowed user, like `/stop` and `/reset`.
+
+An example of a good goal (what to do, how to check it, what to leave alone):
+
+```
+/goal Get the tests in services/billing green. Done when `pytest -q services/billing` passes
+with no failures and no skips. Do not change the tests or the public functions.
+At the end, tell me what was broken.
+```
+
+### While a goal is running
+
+- **Your messages.** If a goal turn is running, the message is added to it and the answer comes
+  at the end of that turn. Between turns, the message gets a turn of its own. Then the goal goes
+  on.
+- **Board tasks** and tasks from other agents: the goal is held, the task runs as a separate turn,
+  and after the queue is empty the goal continues by itself.
+- **Intermediate steps are not sent.** You get the result, a question, or a message saying why
+  the work stopped.
+- **`/stop`** interrupts the turn and pauses the goal. Continue with `/goal resume`.
+- **Complete** — one message with the result and the tokens spent.
+- **Blocked** — the agent asks a question in text. Answer with a normal message in the same chat
+  and the work continues.
+- **A transient failure** of a turn is retried by the driver (after 15 and 60 seconds, at most
+  twice in a row), then the goal is paused and you are told. If it is unknown whether the last
+  action happened, there is no retry: the goal is paused and the agent asks you.
+- **An agent restart, `/reset` and a thread change keep the goal**, along with the remaining
+  budget. A paused goal stays paused after a restart. If the agent restarted in the middle of
+  an action and it is unknown whether it finished, the goal is paused: check the result and send
+  `/goal resume`.
+
+The agent may also set a goal itself if you ask it to in a normal message; you get a message about it. Such a goal
+never gets more than the normal budget.
+
+### Budget and subscription limit
+
+Every goal has a budget, **500,000 tokens** by default (uncached input plus output). That is
+roughly 20–35 ordinary turns. When the budget runs out the goal is paused and you get one
+message; `/goal resume` grants another portion of the same size.
+
+The ChatGPT subscription limit is **shared by the whole swarm**: a long goal of one agent spends
+everyone's allowance. When the limit is hit the goal is paused and **does not resume by itself**,
+even after the limit resets: send `/goal resume`.
+
+To change the budget size, set `LABOPS_CODEX_GOAL_BUDGET` (a whole number of tokens) in the
+agent's `channel.env` — `/etc/labops-plugin/<agent>/channel.env`, or, if that does not exist,
+`~/.claude-lab/shared/state/<agent>/telegram/channel.env`. Restart the agent after editing. On a
+plan with a small limit, lower the value.
+
+### On Claude
+
+`/goal` from Telegram does not work on the `claude` harness: Claude Code commands are parsed only
+by its own interface, while the chat delivers plain text. Describe the task in a normal message.
+
+## 9. Tasks from other agents (webhook-listener)
 
 The `webhook-listener` runs one-off agent-to-agent jobs. In a Codex swarm it runs
 **`codex exec` instead of `claude -p`** — in the agent's workspace, with the agent's
@@ -287,7 +365,7 @@ access as the agent. If the proxy does not answer, the job still runs, directly 
 `base_url` override as the driver), and the owner gets a warning at most once an hour. `codex exec` with a ChatGPT sign-in is an officially supported way to use
 the subscription, so it is allowed; the ban on headless `claude -p` stays for Claude.
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 | Symptom | What to do |
 |---|---|
