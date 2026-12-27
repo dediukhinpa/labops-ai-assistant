@@ -106,6 +106,7 @@ CODEX_HOME=~/.claude-lab/shared/codex ~/.local/bin/codex login status   # "Logge
 `config.toml` (mode `600`) holds:
 
 - `model` — the model (default `gpt-6.2-sol`);
+- `model_reasoning_effort = "medium"` — the reasoning level of new threads;
 - `model_provider = "labops-pii"` — **all model requests go through the agent's local
   pii-proxy** (`http://127.0.0.1:<port>/backend-api/codex`), signed in via ChatGPT;
 - `approval_policy = "never"` and `sandbox_mode = "danger-full-access"` — the Codex equivalent
@@ -147,6 +148,16 @@ enabled = true
 
 **Warning:** when `AGENTS.md` changes, the driver starts a **new thread** on the next start —
 the current conversation is not continued (memory is kept).
+
+**Reasoning level (`model_reasoning_effort`).** The update does not rewrite `config.toml`. Back it
+up and add `model_reasoning_effort = "medium"` at the top level, right after `model` (before the
+first `[...]` table, not at the end of the file). Whether to apply it to agents on other models is
+the operator's decision.
+
+The line affects **new threads only**: the current thread keeps its previous level. To change it
+too, stop the agent and send app-server (with the agent's `CODEX_HOME`) one `thread/resume`
+request with the `threadId` from `codex-thread.json` in the channel state directory and
+`config: {"model_reasoning_effort": "medium"}`. It does not start a turn. Then start the agent.
 
 ## 5. PII masking is mandatory at install time
 
