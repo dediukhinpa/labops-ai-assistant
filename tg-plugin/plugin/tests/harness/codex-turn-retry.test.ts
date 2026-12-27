@@ -14,6 +14,7 @@ import { createLogger } from '../../src/log.js'
 
 const log = createLogger('test', { stream: new Writable({ write: (_c, _e, cb) => cb() }) })
 const PAUSE_MS = 20
+const LONG_PAUSE_MS = 60_000
 const wait = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
 const tick = (): Promise<void> => wait(2)
 const afterPause = (): Promise<void> => wait(PAUSE_MS + 15)
@@ -95,6 +96,8 @@ const OVERLOADED = { message: 'overloaded', codexErrorInfo: 'serverOverloaded' }
 const MAIL = { type: 'mcpToolCall', id: 'm1', server: 'mail', tool: 'send', arguments: {} }
 
 interface SetupOptions {
+  /** Паузы перед повторами, если обычные слишком коротки для теста. */
+  retryPausesMs?: readonly number[]
   dir?: string
   threadId?: string
   /** Отправка человеку не работает. */
@@ -115,7 +118,7 @@ async function setup(opts: SetupOptions = {}) {
     log,
     ...(opts.piiMode !== undefined ? { piiMode: opts.piiMode, piiModePollMs: 5 } : {}),
     piiInterruptMs: PAUSE_MS,
-    turnRetryPausesMs: [PAUSE_MS, PAUSE_MS],
+    turnRetryPausesMs: opts.retryPausesMs ?? [PAUSE_MS, PAUSE_MS],
     limitRetryBufferMs: PAUSE_MS,
     limitRetryFallbackMs: 0,
     effects: {
@@ -594,7 +597,8 @@ describe('/stop', () => {
   })
 
   test('снимает отложенный повтор; задача доски остаётся', async () => {
-    const { driver, server } = await setup()
+    // Пауза заведомо длиннее теста: под нагрузкой повтор не должен успеть раньше /stop.
+    const { driver, server } = await setup({ retryPausesMs: [LONG_PAUSE_MS] })
     await driver.deliver(say('Упадёт'))
     await tick()
     server.end('failed', OVERLOADED)
