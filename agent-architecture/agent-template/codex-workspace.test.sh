@@ -68,6 +68,8 @@ assert d["model"] == "gpt-6.2-sol", d["model"]
 assert d["model_provider"] == "labops-pii"
 p = d["model_providers"]["labops-pii"]
 assert p["base_url"] == "http://127.0.0.1:6391/backend-api/codex", p["base_url"]
+assert d["tools"]["update_plan"]["enabled"] is True
+assert d["approval_policy"] == "never" and d["project_doc_max_bytes"] == 262144
 assert p["requires_openai_auth"] is True and p["wire_api"] == "responses"
 assert d["features"]["enable_request_compression"] is False
 servers = d["mcp_servers"]
@@ -220,6 +222,45 @@ python3 "$HERE/codex_workspace.py" adapt --agent-id dev "$RT/doc.md" 2>/dev/null
 check "adapt: путь стал codex" grep -q "\.codex/AGENTS.md" "$RT/doc.md"
 python3 "$HERE/codex_workspace.py" adapt --reverse --agent-id dev "$RT/doc.md" 2>/dev/null
 check "deadapt: путь вернулся к claude" grep -q "~/.claude/CLAUDE.md" "$RT/doc.md"
+
+# --- раздел о канале: что обещано агенту ---
+SEC="$HERE/templates/codex/channel-section.md"
+check "канал: секций ровно 2" test "$(grep -c '^## ' "$SEC")" = "2"
+check "канал: кнопки не обещаны" bash -c "! grep -qiE 'telegram buttons|shows the options' '$SEC'"
+check "канал: вопрос обычным текстом" grep -q "never as buttons or a menu" "$SEC"
+check "канал: субагенты разрешены явно" grep -q "sub-agents are explicitly allowed" "$SEC"
+check "канал: план" grep -q "update_plan" "$SEC"
+check "docs: вопросы не кнопками" bash -c \
+  "! grep -qE 'as buttons in Telegram|приходит кнопками' '$HERE'/../docs/codex-harness*.md"
+
+# --- обновление раздела о канале у существующего агента (команда из docs/codex-harness) ---
+U="$TMP/update"; mkdir -p "$U"
+# upd <файл> — заменить раздел о канале на месте, как велят docs.
+upd() {
+  python3 -I "$HERE/codex_workspace.py" identity --agent-id dev --channel-section "$SEC" \
+    --channel-span 2 "$1" "$1" 2>/dev/null
+}
+# старый двухсекционный вариант и односекционный (агенты до раздела о веб-поиске)
+for old in two one; do
+  F="$U/$old.md"
+  {
+    printf '# Dev\n\nправка владельца: ~/.claude/CLAUDE.md\n\n'
+    printf '## Talking to the operator (channel) -- mandatory\nстарое про кнопки\n\n'
+    if [ "$old" = two ]; then
+      printf '## Web search and personal data -- mandatory\nстарый поиск\n\n'
+    fi
+    printf '## Writing to the operator -- mandatory\nважный текст\n\n## Tail\nхвост\n'
+  } > "$F"
+  chmod 600 "$F"
+  check "обновление ($old): команда проходит" upd "$F"
+  { printf '# Dev\n\nправка владельца: ~/.claude/CLAUDE.md\n\n'; cat "$SEC"; printf '\n'
+    printf '## Writing to the operator -- mandatory\nважный текст\n\n## Tail\nхвост\n'
+  } > "$U/want.md"
+  check "обновление ($old): изменён только раздел о канале" diff "$U/want.md" "$F"
+  upd "$F"
+  check "обновление ($old): идемпотентно" diff "$U/want.md" "$F"
+  check "обновление ($old): права сохранены" test "$(stat -c %a "$F")" = "600"
+done
 
 echo "codex-workspace.test.sh: $PASS ok, $FAIL fail"
 [ "$FAIL" -eq 0 ]

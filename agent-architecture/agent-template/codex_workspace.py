@@ -36,6 +36,9 @@ logger = logging.getLogger("codex_workspace")
 
 # Заголовок раздела о канале в CLAUDE.md.template: раздел идёт до следующего «## ».
 CHANNEL_HEADING = "## Talking to the operator (channel)"
+# Вторая секция Codex-варианта. Сверх первой заменяется только она: у агентов, созданных до её
+# появления, раздел о канале односекционный, и span=2 молча стёр бы следующий раздел.
+WEB_SEARCH_HEADING = "## Web search and personal data"
 SECTION_HEADING = re.compile(r"^## ", re.MULTILINE)
 IMPORT_LINE = re.compile(r"^@(\S+)\s*$")
 # Путь импорта: только «путевые» символы. Так «@christopher_coderbot» или «@dataclass» не путь,
@@ -150,7 +153,8 @@ def swap_channel_section(identity: str, section: str, span: int = 1) -> str:
     Args:
         identity: Текст идентичности (CLAUDE.md или AGENTS.src.md).
         section: Текст вставляемого раздела (с заголовком).
-        span: Сколько подряд ``## ``-секций занимает заменяемый раздел.
+        span: Не более скольких ``## ``-секций занимает заменяемый раздел; сверх первой
+            снимается только ``WEB_SEARCH_HEADING``.
 
     Returns:
         Текст идентичности с подменённым разделом.
@@ -164,7 +168,9 @@ def swap_channel_section(identity: str, section: str, span: int = 1) -> str:
         raise ValueError(f"нет раздела «{CHANNEL_HEADING}» в шаблоне идентичности")
     end = len(identity)
     search_from = start + len(CHANNEL_HEADING)
-    for _ in range(max(span, 1)):
+    for index in range(max(span, 1)):
+        if index and not identity.startswith(WEB_SEARCH_HEADING, end):
+            break
         following = SECTION_HEADING.search(identity, search_from)
         if following is None:
             end = len(identity)
@@ -377,14 +383,23 @@ def cmd_identity(args: argparse.Namespace) -> int:
     Прямо: раздел о канале → вариант Codex, затем замены Codex. Обратно: раздел о канале →
     вариант Claude (его подаёт вызывающий), затем обратные замены. Тело «души» в обе стороны
     сохраняется — меняется только раздел о канале и обратимые упоминания путей.
+
+    Обновление на месте (вход и выход — один AGENTS.src.md): текст уже переведён на Codex,
+    поэтому замены применяются только к вставляемому разделу, а права файла сохраняются.
     """
     src = Path(args.claude_md).read_text(encoding="utf-8")
     section = Path(args.channel_section).read_text(encoding="utf-8")
-    swapped = swap_channel_section(src, section, getattr(args, "channel_span", 1))
-    text = (deadapt_text if getattr(args, "reverse", False) else adapt_text)(
-        swapped, args.agent_id
-    )
-    write_atomic(Path(args.out), text)
+    reverse = getattr(args, "reverse", False)
+    span = getattr(args, "channel_span", 1)
+    out = Path(args.out)
+    mode = 0o644
+    if not reverse and out.exists() and out.samefile(args.claude_md):
+        text = swap_channel_section(src, adapt_text(section, args.agent_id), span)
+        mode = out.stat().st_mode & 0o777
+    else:
+        swapped = swap_channel_section(src, section, span)
+        text = (deadapt_text if reverse else adapt_text)(swapped, args.agent_id)
+    write_atomic(out, text, mode)
     logger.info("идентичность: %s", args.out)
     return 0
 
