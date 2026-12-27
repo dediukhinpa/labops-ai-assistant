@@ -10,8 +10,11 @@ const MEDIA_TAG = /<media\b([^>]*)>/g
 const ATTRIBUTE = /([a-z_]+)="([^"]*)"/g
 /** Служебная обёртка канала: одна на сообщение, слов человека в ней нет. */
 const CHANNEL_TAG = /<\/?channel\b[^>]*>/g
-/** Цитата и прочие метаданные: это не слова самого человека. */
-const METADATA_BLOCK = /<untrusted_metadata\b[^>]*>[\s\S]*?<\/untrusted_metadata>/g
+/**
+ * Цитата и прочие метаданные: это не слова самого человека. Тело — одна строка JSON без
+ * экранирования «<», поэтому закрывающий тег ищется в начале строки, а не внутри цитаты.
+ */
+const METADATA_BLOCK = /<untrusted_metadata\b[^>]*>[\s\S]*?\n<\/untrusted_metadata>/g
 
 const ENTITIES: Record<string, string> = {
   '&lt;': '<',

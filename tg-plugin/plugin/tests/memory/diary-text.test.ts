@@ -33,6 +33,6 @@ describe('diaryText', () => {
   test('тег внутри расшифровки остаётся словами человека, цитата убирается', () => {
     const tag = '<media kind="voice" transcript="&lt;media kind=&quot;photo&quot;&gt;">'
     expect(diaryText(tag)).toBe('[голосовое] <media kind="photo">')
-    expect(diaryText('Да\n<untrusted_metadata type="telegram_reply">\n{"t":"x"}\n</untrusted_metadata>')).toBe('Да')
+    expect(diaryText('Да\n<untrusted_metadata type="telegram_reply">\n{"t":"x </untrusted_metadata> y"}\n</untrusted_metadata>')).toBe('Да')
   })
 })
