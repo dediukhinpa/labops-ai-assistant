@@ -26,8 +26,14 @@ export const DIALOG_WITH_SUMMARY_CHARS = 6_000
 export const DIALOG_ALONE_CHARS = 24_000
 /** Предел одной реплики, символов. */
 const MESSAGE_MAX_CHARS = 2_000
-/** Сколько последних ходов нити запрашивать за реплики. */
-export const DIALOG_TURNS_LIMIT = 60
+/**
+ * Ходов на странице thread/turns/list. Нужен itemsView = full: в кратком виде app-server отдаёт
+ * только первое сообщение человека, и дописки в идущий ход теряются (проверено на 0.171.0). В
+ * полном виде есть и выводы команд, поэтому страницы небольшие.
+ */
+export const DIALOG_PAGE_TURNS = 10
+/** Предел страниц: дальше 60 ходов реплики не ищем. */
+export const DIALOG_MAX_PAGES = 6
 /** Сколько ждать служебный ход, прежде чем прервать его. */
 export const HANDOFF_TIMEOUT_MS = 300_000
 /** Конец ответа, где ищем вопрос человеку: вопрос в середине длинного отчёта — не ожидание. */
@@ -96,17 +102,28 @@ export interface DialogLine {
 }
 
 /** Служебные части входа, которые драйвер добавляет к словам человека. */
-const SERVICE_PARTS = [HANDOFF_MARK, '## Журнал предыдущих сессий', '[служебно]', '🧠']
+const SERVICE_PARTS = [
+  HANDOFF_MARK,
+  '## Журнал предыдущих сессий',
+  '[служебно]',
+  '[Служебное сообщение драйвера',
+  '🧠 Memory consolidation',
+]
+/** Ходы с такими частями целиком служебные: их ответ в разговоре не звучал. */
+const SERVICE_TURNS = [HANDOFF_MARK, '🧠 Memory consolidation']
 
-function userText(item: Record<string, unknown>): string {
+function startsWithAny(text: string, marks: readonly string[]): boolean {
+  return marks.some(mark => text.startsWith(mark))
+}
+
+/** Части сообщения человека без обёртки канала. */
+function userParts(item: Record<string, unknown>): string[] {
   const parts = Array.isArray(item.content) ? (item.content as unknown[]) : []
   return parts
     .map(c => record(c).text)
     .filter((t): t is string => typeof t === 'string')
-    .filter(t => !SERVICE_PARTS.some(mark => t.trimStart().startsWith(mark)))
     .map(t => diaryText(t))
     .filter(t => t !== '')
-    .join('\n')
 }
 
 /**
@@ -121,19 +138,20 @@ export function dialogFromTurns(data: unknown): DialogLine[] {
   for (const raw of [...turns].reverse()) {
     const items = record(raw).items
     const lines: DialogLine[] = []
+    let service = false
     for (const it of Array.isArray(items) ? (items as unknown[]) : []) {
       const item = record(it)
-      const text =
-        item.type === 'userMessage'
-          ? userText(item)
-          : item.type === 'agentMessage' && typeof item.text === 'string'
-            ? item.text.trim()
-            : ''
-      if (text === '') continue
-      lines.push({ who: item.type === 'userMessage' ? 'Человек' : 'Агент', text })
+      if (item.type === 'userMessage') {
+        const parts = userParts(item)
+        service ||= parts.some(t => startsWithAny(t, SERVICE_TURNS))
+        const text = parts.filter(t => !startsWithAny(t, SERVICE_PARTS)).join('\n')
+        if (text !== '') lines.push({ who: 'Человек', text })
+      } else if (item.type === 'agentMessage' && typeof item.text === 'string') {
+        const text = item.text.trim()
+        if (text !== '') lines.push({ who: 'Агент', text })
+      }
     }
-    // Ход без слов человека или задачи — служебный: его ответ в разговоре не звучал.
-    if (lines.some(l => l.who === 'Человек')) out.push(...lines)
+    if (!service) out.push(...lines)
   }
   return out
 }
@@ -166,6 +184,38 @@ export interface HandoffParts {
   dialog: string
   /** Дословные блоки участников смены. */
   sections: readonly string[]
+  /** Последняя удачная сводка: без новой она — единственный след давних обещаний. */
+  previous?: string
+}
+
+/**
+ * Что нить получила при создании и чего нет в её репликах (вставка в них не видна). Удачная
+ * сводка заменяет всё прежнее; без сводки прежняя остаётся, а реплики копятся рядом с ней.
+ */
+export interface HandoffCarry {
+  summary: string
+  dialog: string
+}
+
+/** Прочитать сохранённую передачу; чужой формат — пусто. */
+export function parseCarry(raw: string): HandoffCarry {
+  try {
+    const r = record(JSON.parse(raw))
+    return {
+      summary: typeof r.summary === 'string' ? r.summary : '',
+      dialog: typeof r.dialog === 'string' ? r.dialog : '',
+    }
+  } catch {
+    return { summary: '', dialog: '' }
+  }
+}
+
+/** Склеить реплики прошлой и нынешней нити; лишнее отбрасывается с начала, целыми строками. */
+export function joinDialogs(older: string, newer: string, maxChars: number): string {
+  const all = [older, newer].filter(t => t !== '').join('\n')
+  if (all.length <= maxChars) return all
+  const tail = all.slice(-maxChars)
+  return tail.slice(tail.indexOf('\n') + 1)
 }
 
 /**
@@ -176,6 +226,9 @@ export interface HandoffParts {
 export function composeHandoff(parts: HandoffParts): string {
   const blocks: string[] = []
   if (parts.summary !== undefined) blocks.push(parts.summary)
+  if (parts.previous !== undefined && parts.previous !== '') {
+    blocks.push(`# Более ранняя сводка (часть дел могла уже закрыться)\n${parts.previous}`)
+  }
   blocks.push(...parts.sections)
   if (parts.dialog !== '') blocks.push(`## Последние реплики дословно\n${parts.dialog}`)
   if (blocks.length === 0) return ''

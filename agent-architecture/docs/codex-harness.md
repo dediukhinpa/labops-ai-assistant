@@ -224,7 +224,7 @@ systemd → watchdog.sh → start-agent.sh → tmux session labops-<agent>
   (`LABOPS_CODEX_ROTATE_TURNS`, `LABOPS_CODEX_ROTATE_BYTES`, 0 turns it off), when the
   instructions change, and on `/reset`. Before that the agent writes a summary in a hidden turn:
   unfinished work, promises, decisions, drafts, what it expects from the person. The new thread
-  gets all of it plus the last messages; a copy is kept in `codex-handoff.md` next to
+  gets all of it plus the last messages; a copy is kept in `codex-handoff.json` next to
   `codex-thread.json`. The change waits until the person answers the agent's question and gives
   way to new messages. If the summary fails, the thread stays and the driver tries again 5 turns
   later. At twice the limit the change is no longer postponed, and after three failed summaries
