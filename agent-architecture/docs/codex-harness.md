@@ -157,7 +157,8 @@ the operator's decision.
 The line affects **new threads only**: the current thread keeps its previous level. To change it
 too, stop the agent and send app-server (with the agent's `CODEX_HOME`) one `thread/resume`
 request with the `threadId` from `codex-thread.json` in the channel state directory and
-`config: {"model_reasoning_effort": "medium"}`. It does not start a turn. Then start the agent.
+`config: {"model_reasoning_effort": "medium"}`. It does not start a turn. Run app-server as the agent's
+user and send `initialize` and `initialized` first, as for any client. Then start the agent.
 
 ## 5. PII masking is mandatory at install time
 
