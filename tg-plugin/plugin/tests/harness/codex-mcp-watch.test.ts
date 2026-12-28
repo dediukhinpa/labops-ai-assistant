@@ -4,6 +4,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   MCP_ATTEMPT_TIMEOUT_MS,
   MCP_FLAP_WINDOW_MS,
+  MCP_HUMAN_NOTICE,
   MCP_NOTE_DOWN,
   MCP_NOTE_UP,
   McpWatch,
@@ -19,6 +20,11 @@ interface Listed {
   runtimeStatus: string | null
   toolsError?: string | null
 }
+
+const UNSET =
+  "MCP startup failed: Environment variable AGENT_BEARER for MCP server 'second_brain-memory' is not set"
+const NOT_LOGGED_IN = 'The second_brain-memory MCP server is not logged in. Run `codex mcp login`.'
+const BAD_KEY = "Error calling tool 'recall': Invalid or unknown bearer token"
 
 function setup() {
   const state = {
@@ -61,7 +67,7 @@ function setup() {
       { threadId: THREAD, name, status, error: null, failureReason: null, ...extra },
       THREAD,
     )
-  const toolCall = (status: string, message?: string, server = MEMORY): void =>
+  const toolCall = (status: string, message?: string, server = MEMORY, reply?: string): void =>
     watch.onNotification(
       'item/completed',
       {
@@ -69,6 +75,7 @@ function setup() {
         item: {
           type: 'mcpToolCall', server, status,
           error: message === undefined ? null : { message },
+          result: reply === undefined ? null : { content: [{ type: 'text', text: reply }] },
         },
       },
       THREAD,
@@ -82,7 +89,20 @@ function setup() {
     state.listed = names.map(name => ({ name, runtimeStatus: 'failed' }))
     for (const name of names) startup(name, 'failed', { error: 'нет связи' })
   }
-  return { watch, state, calls, sent, logged, startup, toolCall, after, reloads, fail }
+  /** Память поднялась: дальше её пропажа — настоящий сбой. */
+  const works = (...names: string[]): void => {
+    for (const name of names) startup(name, 'ready')
+  }
+  /** Память вернулась: событие подтверждено списком. */
+  const back = async (...names: string[]): Promise<void> => {
+    const rest = state.listed.filter(s => !names.includes(s.name))
+    state.listed = [...rest, ...names.map(name => ({ name, runtimeStatus: 'connected' }))]
+    works(...names)
+    await watch.tick(THREAD)
+  }
+  return {
+    watch, state, calls, sent, logged, startup, toolCall, after, reloads, fail, works, back,
+  }
 }
 
 describe('McpWatch: переподключение', () => {
@@ -169,6 +189,7 @@ describe('McpWatch: переподключение', () => {
 
   test('connected с toolsError — сервер всё ещё лежит', async () => {
     const t = setup()
+    t.works(MEMORY)
     t.toolCall('failed', TRANSPORT)
     t.state.listed = [{ name: MEMORY, runtimeStatus: 'connected', toolsError: 'startup failed' }]
     await t.after(5_000)
@@ -179,6 +200,19 @@ describe('McpWatch: переподключение', () => {
 })
 
 describe('McpWatch: разбор событий', () => {
+  test('ready после reload при лежащем сервере не закрывает сбой', async () => {
+    const t = setup()
+    t.works(MEMORY)
+    t.toolCall('failed', TRANSPORT)
+    t.state.listed = [{ name: MEMORY, runtimeStatus: 'connected', toolsError: 'startup failed' }]
+    t.startup(MEMORY, 'ready')
+    expect(t.watch.takeAgentNote()).toBe(MCP_NOTE_DOWN)
+    await t.after(0)
+    await t.after(30_000)
+    expect(t.watch.takeAgentNote()).toBeUndefined()
+    expect(t.sent).toEqual([MCP_HUMAN_NOTICE])
+  })
+
   test('чужая нить и чужой сервер игнорируются, threadId null принимается', () => {
     const t = setup()
     t.startup(MEMORY, 'failed', { threadId: 'other' })
@@ -214,17 +248,18 @@ describe('McpWatch: разбор событий', () => {
 })
 
 describe('McpWatch: предупреждение оператору', () => {
-  test('четыре сервера — одно предупреждение после 2 неудач, без адресов', async () => {
+  test('четыре сервера — одно предупреждение после 2 неудач, простыми словами', async () => {
     const t = setup()
     const names = [MEMORY, TASKS, 'second_brain-memory_router', 'second_brain-agent_router']
+    t.works(...names)
     t.fail(...names)
     for (const name of names) t.startup(name, 'failed', { error: 'http://10.0.0.1/mcp?t=secret' })
     await t.after(5_000)
     expect(t.sent).toEqual([])
     await t.after(30_000)
     expect(t.sent).toHaveLength(1)
-    for (const name of names) expect(t.sent[0]).toContain(name)
-    expect(t.sent[0]).not.toContain('http')
+    expect(t.sent[0]).toBe(MCP_HUMAN_NOTICE)
+    expect(t.sent[0]).not.toMatch(/[a-z]|автори|токен|сервер/i)
     await t.after(120_000)
     await t.after(600_000)
     expect(t.sent).toHaveLength(1)
@@ -237,38 +272,28 @@ describe('McpWatch: предупреждение оператору', () => {
     expect(t.logged.join()).not.toContain('я'.repeat(201))
   })
 
-  test('нужен вход: предупреждение сразу, reload не чаще последней паузы', async () => {
+  test('ключ перестал приниматься: редкие попытки, сообщение после второй неудачи', async () => {
     const t = setup()
+    t.works(MEMORY)
     t.state.listed = [{ name: MEMORY, runtimeStatus: 'authenticationRequired' }]
-    t.startup(MEMORY, 'failed', { failureReason: 'reauthenticationRequired' })
-    expect(t.sent).toHaveLength(1)
-    expect(t.sent[0]).toContain('нужен вход')
+    t.startup(MEMORY, 'failed', { error: NOT_LOGGED_IN })
     await t.after(599_999)
     expect(t.reloads()).toBe(0)
     await t.after(1)
-    await t.after(599_999)
-    expect(t.reloads()).toBe(1)
-    await t.after(1)
+    expect(t.sent).toEqual([])
+    await t.after(600_000)
     expect(t.reloads()).toBe(2)
-    expect(t.sent).toHaveLength(1)
-  })
-
-  test('authenticationRequired из list тоже предупреждает сразу', async () => {
-    const t = setup()
-    t.fail(MEMORY)
-    t.state.listed = [{ name: MEMORY, runtimeStatus: 'authenticationRequired' }]
-    await t.after(5_000)
-    expect(t.sent).toHaveLength(1)
-    expect(t.sent[0]).toContain('нужен вход')
+    expect(t.sent).toEqual([MCP_HUMAN_NOTICE])
   })
 
   test('мигание в пределах 30 минут без второго предупреждения, позже — снова', async () => {
     const t = setup()
     const outage = async (): Promise<void> => {
+      t.works(MEMORY)
       t.fail(MEMORY)
       await t.after(5_000)
       await t.after(30_000)
-      t.startup(MEMORY, 'ready')
+      await t.back(MEMORY)
     }
     await outage()
     await outage()
@@ -280,10 +305,11 @@ describe('McpWatch: предупреждение оператору', () => {
 
   test('сбой после мигания затянулся дольше окна — предупреждение всё же уходит', async () => {
     const t = setup()
+    t.works(MEMORY)
     t.fail(MEMORY)
     await t.after(5_000)
     await t.after(30_000)
-    t.startup(MEMORY, 'ready')
+    await t.back(MEMORY)
     t.fail(MEMORY)
     await t.after(5_000)
     t.fail(MEMORY)
@@ -297,6 +323,7 @@ describe('McpWatch: предупреждение оператору', () => {
 
   test('перезапуск app-server не даёт второго предупреждения', async () => {
     const t = setup()
+    t.works(MEMORY)
     t.fail(MEMORY)
     await t.after(5_000)
     await t.after(30_000)
@@ -312,6 +339,7 @@ describe('McpWatch: предупреждение оператору', () => {
   test('несостоявшаяся отправка повторяется при следующей неудаче', async () => {
     const t = setup()
     t.state.notifyFails = true
+    t.works(MEMORY)
     t.fail(MEMORY)
     await t.after(5_000)
     await t.after(30_000)
@@ -322,6 +350,7 @@ describe('McpWatch: предупреждение оператору', () => {
 
   test('ошибки reload и list перехвачены и считаются неудачами', async () => {
     const t = setup()
+    t.works(MEMORY)
     t.fail(MEMORY)
     t.state.reloadFails = true
     await t.after(5_000)
@@ -333,23 +362,90 @@ describe('McpWatch: предупреждение оператору', () => {
   })
 })
 
+describe('McpWatch: памяти у агента не было', () => {
+  const pass = async (t: ReturnType<typeof setup>): Promise<void> => {
+    for (const pause of [5_000, 30_000, 120_000, 600_000, 600_000]) await t.after(pause)
+  }
+
+  test('ключ не задан: одна запись в журнале, ни сообщений, ни переподключений', async () => {
+    const t = setup()
+    for (const name of [MEMORY, TASKS]) t.startup(name, 'failed', { error: UNSET })
+    await pass(t)
+    t.watch.onServerRestart()
+    t.startup(MEMORY, 'failed', { error: UNSET })
+    expect(t.sent).toEqual([])
+    expect(t.reloads()).toBe(0)
+    expect(t.watch.takeAgentNote()).toBeUndefined()
+    expect(t.logged.filter(line => line.includes('не подключена'))).toHaveLength(2)
+  })
+
+  test('сервер отвечает 401 (failureReason null): человеку и агенту ничего', async () => {
+    const t = setup()
+    t.state.listed = [{ name: MEMORY, runtimeStatus: 'authenticationRequired' }]
+    t.startup(MEMORY, 'failed', { error: NOT_LOGGED_IN })
+    expect(t.watch.takeAgentNote()).toBeUndefined()
+    await pass(t)
+    expect(t.sent).toEqual([])
+    expect(t.reloads()).toBeLessThanOrEqual(2)
+  })
+
+  test('неверный ключ виден только в ответе инструмента: и позже, при сбое связи, тихо', async () => {
+    for (const viaError of [true, false]) {
+      const t = setup()
+      t.works(MEMORY)
+      if (viaError) t.toolCall('failed', BAD_KEY)
+      else t.toolCall('failed', undefined, MEMORY, BAD_KEY)
+      t.startup(MEMORY, 'ready')
+      t.fail(MEMORY)
+      await pass(t)
+      expect(t.sent).toEqual([])
+    }
+  })
+
+  test('ключ починили: успешный вызов снова делает пропажу памяти сбоем', async () => {
+    const t = setup()
+    t.toolCall('failed', undefined, MEMORY, BAD_KEY)
+    t.toolCall('completed')
+    t.fail(MEMORY)
+    await pass(t)
+    expect(t.sent).toEqual([MCP_HUMAN_NOTICE])
+  })
+
+  test('память лежала с запуска: агент знает, человеку не пишем, переподключаем', async () => {
+    const t = setup()
+    t.fail(MEMORY)
+    expect(t.watch.takeAgentNote()).toBe(MCP_NOTE_DOWN)
+    await pass(t)
+    expect(t.sent).toEqual([])
+    expect(t.reloads()).toBe(5)
+  })
+
+  test('упала только доска задач: про память человеку не пишем', async () => {
+    const t = setup()
+    t.works(MEMORY, TASKS)
+    t.fail(TASKS)
+    await pass(t)
+    expect(t.sent).toEqual([])
+  })
+})
+
 describe('McpWatch: строка агенту и остановка', () => {
-  test('по одному разу на инцидент', () => {
+  test('по одному разу на инцидент', async () => {
     const t = setup()
     t.fail(MEMORY, TASKS)
     expect(t.watch.takeAgentNote()).toBe(MCP_NOTE_DOWN)
     expect(t.watch.takeAgentNote()).toBeUndefined()
-    t.startup(MEMORY, 'ready')
+    await t.back(MEMORY)
     expect(t.watch.takeAgentNote()).toBeUndefined()
-    t.startup(TASKS, 'ready')
+    await t.back(TASKS)
     expect(t.watch.takeAgentNote()).toBe(MCP_NOTE_UP)
     expect(t.watch.takeAgentNote()).toBeUndefined()
   })
 
-  test('закрылся раньше, чем забрали, — ничего', () => {
+  test('закрылся раньше, чем забрали, — ничего', async () => {
     const t = setup()
     t.fail(MEMORY)
-    t.startup(MEMORY, 'ready')
+    await t.back(MEMORY)
     expect(t.watch.takeAgentNote()).toBeUndefined()
   })
 

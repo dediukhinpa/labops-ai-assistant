@@ -243,8 +243,10 @@ systemd → watchdog.sh → start-agent.sh → tmux session labops-<agent>
   in a row it goes ahead without one: the operator gets one warning.
 - **After compaction** the driver puts back the diary entries the thread has not seen yet.
 - **Second-brain unavailable.** Codex does not reconnect a memory server that was down when the
-  thread started. The driver reconnects it between turns, tells the agent that shared memory is
-  missing, and warns the operator once after two failed attempts.
+  thread started. The driver reconnects it between turns and tells the agent that shared memory
+  is missing. If memory already worked during this run, the operator gets one plain-language
+  message after two failed attempts. Memory without a key (`AGENT_BEARER` unset or rejected) and
+  memory that has been down since startup are only logged.
 - **One queue for all input.** Telegram messages, tasks from the task board / agent router and
   webhook deliveries all go into the same queue. If the agent is idle, a message starts a new
   turn. If a turn is running and the message comes from the same chat, it is added to the

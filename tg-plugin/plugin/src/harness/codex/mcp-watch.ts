@@ -8,6 +8,9 @@
 // Инцидент один на все серверы second-brain: открывается первым упавшим и закрывается, когда
 // упавших не осталось. reload идёт только между ходами, с растущими паузами. Класс не
 // импортирует драйвер (чтобы не было цикла) и никогда не бросает.
+//
+// Человеку пишем, только если пропала память, которая в этом процессе уже работала. Агент без
+// ключа памяти — обычная настройка, а не сбой: сообщение о ней человеку ничего не даёт.
 import { z } from 'zod'
 
 import type { Logger } from '../../log.js'
@@ -29,11 +32,25 @@ const LIST_MAX_PAGES = 10
 
 /** Признаки того, что вызов не дошёл до сервера (а не ошибка самого инструмента). */
 const TRANSPORT_ERROR = /transport send error|transport closed|error sending request/i
+/** Переменной с ключом нет в окружении: до перезапуска процесса это не изменится. */
+const KEY_MISSING = /environment variable \S+ for MCP server .+ is not set/i
+/**
+ * Сервер не принял ключ. Смотреть приходится на текст: на 401 codex 0.171.0 присылает
+ * failureReason = null, а second-brain с неверным ключом подключается и отказывает уже в вызове.
+ */
+const KEY_REJECTED = /is not logged in|auth required|(invalid|unknown) bearer token/i
+/** Серверы, без которых агент не помнит прошлого; о доске задач и рое человеку не пишем. */
+const MEMORY_SERVER = /^second_brain-memory/
 
 export const MCP_NOTE_DOWN =
   'Общая память (second-brain) сейчас недоступна: recall и запись не сработают. Важное '
-  + 'запиши в файлы памяти рабочей папки, человеку скажи, если это влияет на ответ.'
+  + 'запиши в файлы памяти рабочей папки. Если это влияет на ответ, скажи человеку обычными '
+  + 'словами, без названий сервисов.'
 export const MCP_NOTE_UP = 'Общая память снова доступна.'
+/** Сообщение человеку. «Оператор» агента — часто клиент: ни названий сервисов, ни советов. */
+export const MCP_HUMAN_NOTICE =
+  'Сейчас не могу заглянуть в долгую память, поэтому могу не вспомнить старые договорённости. '
+  + 'Если ответ от них зависит, напомните, пожалуйста.'
 
 const StartupSchema = z.object({
   threadId: z.string().nullable(),
@@ -49,6 +66,7 @@ const ToolCallSchema = z.object({
     server: z.string(),
     status: z.string(),
     error: z.object({ message: z.string() }).nullish(),
+    result: z.object({ content: z.array(z.unknown()) }).nullish(),
   }),
 })
 const StatusListSchema = z.object({
@@ -101,6 +119,10 @@ export class McpWatch {
   private readonly prefix: string
   /** Упавшие серверы; значение — нужен вход или токен. */
   private readonly down = new Map<string, boolean>()
+  /** Серверы, которые в этом процессе уже работали. */
+  private readonly worked = new Set<string>()
+  /** Серверы без ключа или с непринятым ключом: о них уже есть запись в журнале. */
+  private readonly keyless = new Set<string>()
   private incident: Incident | undefined
   private attempt: Attempt | undefined
   private warnedAt: number | undefined
@@ -129,18 +151,28 @@ export class McpWatch {
       if (event === undefined || foreign(event.threadId) || !this.watched(event.name)) return
       if (event.status === 'starting') return
       if (event.status === 'ready') {
-        this.markUp(event.name)
+        this.onReady(event.name)
         return
       }
-      const auth = event.failureReason === 'reauthenticationRequired'
-      this.markDown(event.name, auth, event.error ?? event.status)
+      const error = event.error ?? event.status
+      const auth = event.failureReason === 'reauthenticationRequired' || KEY_REJECTED.test(error)
+      this.markDown(event.name, auth, error)
     } else if (method === 'item/completed') {
       const call = ToolCallSchema.safeParse(params).data
       if (call === undefined || foreign(call.threadId) || !this.watched(call.item.server)) return
-      const { server, status, error } = call.item
-      if (status === 'completed') this.markUp(server)
-      else if (status === 'failed' && TRANSPORT_ERROR.test(error?.message ?? '')) {
-        this.markDown(server, false, error?.message ?? '')
+      const { server, status, error, result } = call.item
+      if (status === 'completed') {
+        this.keyless.delete(server)
+        this.markUp(server)
+        return
+      }
+      if (status !== 'failed') return
+      const message = error?.message ?? ''
+      if (KEY_REJECTED.test(message) || KEY_REJECTED.test(JSON.stringify(result?.content ?? ''))) {
+        // Отказ агент видит в ответе инструмента сам, переподключение ключ не исправит.
+        this.noteKeyless(server, 'ключ не принят')
+      } else if (TRANSPORT_ERROR.test(message)) {
+        this.markDown(server, false, message)
       }
     }
   }
@@ -191,6 +223,10 @@ export class McpWatch {
   /** Служебная строка для следующего хода; каждая отдаётся один раз. */
   takeAgentNote(): string | undefined {
     if (this.incident !== undefined) {
+      // Памяти с ключом у агента и не было: сообщать ему не о чем.
+      if (this.allNeedAuth() && ![...this.down.keys()].some(n => this.worked.has(n))) {
+        return undefined
+      }
       if (this.incident.noteTaken) return undefined
       this.incident.noteTaken = true
       this.agentThinksDown = true
@@ -225,7 +261,32 @@ export class McpWatch {
     return this.pauses[index] ?? 0
   }
 
+  /**
+   * После reload codex 0.171.0 присылает ready и серверу, который всё ещё лежит, если тот в
+   * этой нити уже работал. Правду показывает только список, поэтому упавший сервер
+   * поднявшимся считаем по нему: проверка — в ближайшем tick.
+   */
+  private onReady(name: string): void {
+    if (this.down.has(name)) {
+      this.attempt ??= { startedAt: this.now(), awaiting: new Set([name]) }
+    } else this.markUp(name)
+  }
+
+  /** Память с ключом, которого нет или который не принят: одна запись в журнал. */
+  private noteKeyless(name: string, reason: string): void {
+    this.worked.delete(name)
+    if (this.keyless.has(name)) return
+    this.keyless.add(name)
+    this.deps.log.info('память агенту не подключена', { server: name, reason })
+  }
+
   private markDown(name: string, auth: boolean, error: string): void {
+    if (KEY_MISSING.test(error)) {
+      // Не сбой: переподключать нечем, инцидента нет.
+      this.noteKeyless(name, 'ключ не задан')
+      this.markUp(name, false)
+      return
+    }
     const flapping = this.recentlyWarned()
     this.incident ??= {
       failures: 0,
@@ -241,11 +302,12 @@ export class McpWatch {
       })
     }
     this.down.set(name, auth || this.down.get(name) === true)
-    if (auth) this.warn(this.incident)
     this.settle(name)
   }
 
-  private markUp(name: string): void {
+  /** @param works false — сервер просто больше не ждём: он убран или ему не дали ключ. */
+  private markUp(name: string, works = true): void {
+    if (works && !this.keyless.has(name)) this.worked.add(name)
     if (!this.down.delete(name)) return
     if (this.down.size > 0) {
       this.settle(name)
@@ -296,14 +358,14 @@ export class McpWatch {
       const server = servers.get(name)
       if (server === undefined) {
         // Сервера нет в непустом списке — его убрали из настроек, ждать нечего.
-        if (servers.size > 0) this.markUp(name)
+        if (servers.size > 0) this.markUp(name, false)
         continue
       }
       const status = server.runtimeStatus
       if (status === 'authenticationRequired') this.markDown(name, true, status)
       else if (status === 'failed' || status === 'cancelled') {
         this.markDown(name, false, server.toolsError ?? status)
-      } else if (status === 'disabled') this.markUp(name)
+      } else if (status === 'disabled') this.markUp(name, false)
       else if (status === 'connected') {
         if (server.toolsError == null) this.markUp(name)
         else this.markDown(name, false, server.toolsError)
@@ -314,19 +376,15 @@ export class McpWatch {
 
   private warn(incident: Incident): void {
     if (incident.warned || this.stopped) return
+    // Память, которая с запуска не работала, — дело журнала: агент мог никогда её не иметь.
+    const lost = [...this.down.keys()].some(n => MEMORY_SERVER.test(n) && this.worked.has(n))
+    if (!lost) return
     incident.warned = true
-    const names = [...this.down.keys()].sort().join(', ')
-    const needAuth = [...this.down.values()].some(Boolean)
-    const text = needAuth
-      ? `Общей памяти (second-brain) нужен вход или новый токен: ${names}. Переподключение `
-        + 'само не поможет, проверьте авторизацию.'
-      : `Общая память (second-brain) недоступна: ${names}. Переподключения не помогли, `
-        + 'попытки продолжаются.'
     const previous = this.warnedAt
     this.warnedAt = this.now()
     const send = async (): Promise<void> => {
       try {
-        await this.deps.notifyOperator(text)
+        await this.deps.notifyOperator(MCP_HUMAN_NOTICE)
       } catch (err) {
         // Не дошло — повторим при следующей неудаче.
         incident.warned = false
