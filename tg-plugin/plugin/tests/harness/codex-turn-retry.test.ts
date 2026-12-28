@@ -9,7 +9,9 @@ import { Writable } from 'stream'
 import { CodexDriver, type DeliveryHandle, type PiiMode } from '../../src/harness/codex/driver.js'
 import { drainInbox, INBOX_DIR } from '../../src/harness/codex/inbox.js'
 import type { LineTransport } from '../../src/harness/codex/rpc.js'
-import { actionLabel, actionsOf, classifyTurnError, TURN_RETRY_PAUSES_MS } from '../../src/harness/codex/turn-retry.js'
+import {
+  actionLabel, actionsOf, classifyTurnError, describeActions, TURN_RETRY_PAUSES_MS,
+} from '../../src/harness/codex/turn-retry.js'
 import { createLogger } from '../../src/log.js'
 
 const log = createLogger('test', { stream: new Writable({ write: (_c, _e, cb) => cb() }) })
@@ -551,6 +553,15 @@ describe('исход действия', () => {
     expect(finals).toHaveLength(1)
     expect(finals[0]).toContain('не знаю, завершилось ли последнее действие: mail.send (с ошибкой).')
     expect(finals[0]).not.toContain('Выполнено')
+  })
+
+  test('человеку внутренние серверы названы словами, внешние — своим именем', () => {
+    const note = 'second_brain-memory.write_note'
+    expect(describeActions([note, note, `${note} (с ошибкой)`, 'mail.send', 'команда'])).toBe(
+      'запись в память ×2, запись в память (с ошибкой), mail.send, команда',
+    )
+    expect(describeActions(['second_brain-tasks.create_task'])).toBe('работа с доской задач')
+    expect(describeActions(['second_brain-agent_router.notify'])).toBe('обращение к другому агенту')
   })
 
   test('субагент открыт, пока работает; отказ — не действие; ошибка помечена', () => {

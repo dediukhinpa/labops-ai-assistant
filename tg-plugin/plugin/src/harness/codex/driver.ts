@@ -899,8 +899,8 @@ export class CodexDriver {
     })
     try {
       await this.deps.effects.notifyOperator(
-        `⚠️ Агент ${failures} раз подряд не смог продолжить свою нить Codex (${error.slice(0, 200)}). ` +
-          'Начинаю новую: в неё перейдут последние реплики, остального агент не помнит. Id старой нити сохранён в codex-thread.backup.jsonl.',
+        '⚠️ Не получилось продолжить прежний разговор, начинаю новый. Могу не помнить ' +
+          'давние дела: о важных лучше напомнить.',
       )
     } catch (notifyErr) {
       this.deps.log.warn('codex operator notice failed', {
@@ -1617,9 +1617,8 @@ export class CodexDriver {
   private async warnNoSummary(): Promise<void> {
     try {
       await this.deps.effects.notifyOperator(
-        '⚠️ Разговор агента стал слишком длинным, а сводку для продолжения получить не удалось. ' +
-          'Агент начал новую нить и видит только последние реплики: напомните ему о давних ' +
-          'незаконченных делах.',
+        '⚠️ Разговор стал слишком длинным, пришлось начать новый. Могу не помнить ' +
+          'давние дела: о важных лучше напомнить.',
       )
     } catch (err) {
       this.deps.log.warn('codex operator notice failed', {
@@ -2157,7 +2156,7 @@ export class CodexDriver {
     if (failures >= (this.deps.turnRetryPausesMs ?? TURN_RETRY_PAUSES_MS).length) {
       this.startNotices.push({
         chatId: first.chatId,
-        text: gaveUpNotice('агент перезапустился посреди работы', failures + 1, trace.done),
+        text: gaveUpNotice(failures + 1, trace.done),
       })
       return
     }
@@ -2380,7 +2379,7 @@ export class CodexDriver {
     } else {
       if (await this.retryTransient(turn, error)) return
       for (const q of turn.inputs) settleFailed(q)
-      await this.deliverFrom(turn, gaveUpNotice(error, failuresOf(turn) + 1, []))
+      await this.deliverFrom(turn, gaveUpNotice(failuresOf(turn) + 1, []))
     }
     this.persistQueue()
     await this.closeTurn(turn, '')
@@ -2689,7 +2688,7 @@ export class CodexDriver {
           turn.goal && turn.inputs.length === 0
             ? goalFailureNotice(message, this.goals.transientFailures + 1, trace)
             : attempts > 1 || done.length > 0
-            ? gaveUpNotice(message, attempts, done)
+            ? gaveUpNotice(attempts, done)
             : `⚠️ Ход агента завершился ошибкой: ${message}`
         await this.deliverFrom(turn, withGoalLine(text, this.goals.onTurnGivenUp(turn.goal === true)))
       }

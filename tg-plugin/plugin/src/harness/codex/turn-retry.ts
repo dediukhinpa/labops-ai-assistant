@@ -192,6 +192,26 @@ export function summarizeActions(labels: readonly string[]): string {
   return [...counts].map(([label, n]) => (n > 1 ? `${label} ×${n}` : label)).join(', ')
 }
 
+/** Внутренние серверы агента: их имена человеку ничего не говорят. */
+const INNER_SERVERS: readonly (readonly [RegExp, string])[] = [
+  [/^second_brain-memory[\w-]*\.[\w-]+/, 'запись в память'],
+  [/^second_brain-task[\w-]*\.[\w-]+/, 'работа с доской задач'],
+  [/^second_brain-[\w-]+\.[\w-]+/, 'обращение к другому агенту'],
+  [/^labops-channel\.[\w-]+/, 'сообщение в чат'],
+]
+
+/**
+ * Те же действия для человека. Имена внешних инструментов (mail.send) остаются: по ним видно,
+ * что проверить, когда исход действия неизвестен.
+ */
+export function describeActions(labels: readonly string[]): string {
+  return summarizeActions(
+    labels.map(label =>
+      INNER_SERVERS.reduce((text, [name, words]) => text.replace(name, words), label),
+    ),
+  )
+}
+
 /**
  * Вход вместо исходного, когда ход упал после завершённых действий.
  *
@@ -221,19 +241,19 @@ export function continuationText(
 
 /** Сообщение человеку: исход действия неизвестен, сам драйвер ход не повторяет. */
 export function uncertainNotice(trace: TurnTrace): string {
-  const done = trace.done.length > 0 ? `Выполнено: ${summarizeActions(trace.done)}.\n` : ''
+  const done = trace.done.length > 0 ? `Выполнено: ${describeActions(trace.done)}.\n` : ''
   return (
     '⚠️ Работа прервалась из-за сбоя, и я не знаю, завершилось ли последнее действие: ' +
-    `${summarizeActions(trace.open)}.\n${done}` +
+    `${describeActions(trace.open)}.\n${done}` +
     'Сам не повторяю, чтобы не сделать это дважды. Напишите «продолжай», и я сначала проверю, что получилось.'
   )
 }
 
-/** Сообщение человеку: повторы не помогли. */
-export function gaveUpNotice(message: string, attempts: number, done: readonly string[]): string {
-  const did = done.length > 0 ? `\nДо сбоя выполнено: ${summarizeActions(done)}.` : ''
+/** Сообщение человеку: повторы не помогли. Текст ошибки остаётся в журнале. */
+export function gaveUpNotice(attempts: number, done: readonly string[]): string {
+  const did = done.length > 0 ? `\nДо сбоя выполнено: ${describeActions(done)}.` : ''
   return (
-    `⚠️ Не получилось выполнить запрос, попыток: ${attempts}. Ошибка: ${message}${did}\n` +
+    `⚠️ Не получилось выполнить запрос из-за сбоя, попыток: ${attempts}.${did}\n` +
     'Напишите «продолжай», когда попробовать снова.'
   )
 }

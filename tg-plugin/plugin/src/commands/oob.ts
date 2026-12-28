@@ -462,9 +462,7 @@ export async function handleOobCommand(
           handled: true,
           command: 'goal',
           replyToTelegram: {
-            text: '<b>goal</b> — из Telegram на Claude не поддерживается: команды Claude Code '
-              + 'разбирает только его собственный интерфейс, а сюда приходит обычный текст. '
-              + 'Опишите задачу обычным сообщением.',
+            text: 'Команда /goal у этого агента не работает. Опишите задачу обычным сообщением.',
             parseMode: 'HTML',
           },
         }
