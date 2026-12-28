@@ -22,6 +22,7 @@ import {
   type ElicitationMode,
   type PiiMode,
 } from './driver.js'
+import { goalBudgetFromEnv } from './goals.js'
 import { CHANNEL_SERVER_NAME } from './events.js'
 import { CHANNEL_TOKEN_ENV, MCP_HTTP_PATH } from './mcp-http.js'
 import { rebuildAgentsMd, runMemoryHook } from './memory-hooks.js'
@@ -379,6 +380,7 @@ export function createCodexDriver(deps: CodexBootstrapDeps): CodexDriver {
     ...(limitTzOffsetMin !== undefined ? { limitTzOffsetMin } : {}),
     ...(rotateEveryTurns !== undefined ? { rotateEveryTurns } : {}),
     ...(rotateAtBytes !== undefined ? { rotateAtBytes } : {}),
+    goalBudgetTokens: goalBudgetFromEnv(env),
     ...(modeFile !== '' ? { piiMode: piiModeReader(modeFile) } : {}),
     connect: mode => {
       // Мост проверяется при каждом запуске app-server: после подключения сервиса он

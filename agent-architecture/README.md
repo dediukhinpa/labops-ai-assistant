@@ -669,7 +669,7 @@ A green smoke means: the workspace was created, the brain responds by Bearer, th
 | "The model didn't respond" | run `claude` under the agent's user, `/login`, then `systemctl restart claude-agent-<agent>`. |
 | `second_brain unreachable` | Check `SECOND_BRAIN_MEMORY_URL` / `SECOND_BRAIN_MEMORY_ROUTER_URL` / `SECOND_BRAIN_AGENT_ROUTER_URL` in `agent.env` (default `http://127.0.0.1:5001/mcp` etc.) and that the brain is up. `MCP_HOST` is the host/IP only; the `SECOND_BRAIN_*_URL` vars are the actual endpoint URLs. |
 | Re-run / name collision | `new-agent.sh` doesn't overwrite an existing agent; to tune on top — `REUSE_EXISTING=1`. |
-| Codex swarm: alert "Codex is not signed in to ChatGPT" | `CODEX_HOME=~/.claude-lab/shared/codex codex login --device-auth` (once for the swarm); the watchdog brings the agents up by itself. More: [`docs/codex-harness.md`](docs/codex-harness.md#9-troubleshooting). |
+| Codex swarm: alert "Codex is not signed in to ChatGPT" | `CODEX_HOME=~/.claude-lab/shared/codex codex login --device-auth` (once for the swarm); the watchdog brings the agents up by itself. More: [`docs/codex-harness.md`](docs/codex-harness.md#10-troubleshooting). |
 
 </details>
 

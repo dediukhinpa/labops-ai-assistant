@@ -31,6 +31,10 @@
 // Упавший ход (turn-retry.ts): временный сбой повторяется после паузы, но ход, который уже
 // что-то сделал, исходным текстом не повторяется — в нить идёт «продолжи», а при неизвестном
 // исходе действия решает человек. Вход идущего хода лежит в файле очереди и переживает падение.
+//
+// Цель (/goal, goals.ts): пока она активна, ходы начинает сам app-server — драйвер принимает их
+// (adoptServerTurn). Свой ход драйвер начинает, только придержав цель, и возвращает её в работу,
+// когда очередь пуста (pump).
 
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
@@ -77,6 +81,7 @@ import {
   type ThreadChangeReason,
   type ThreadParticipant,
 } from './thread-change.js'
+import { GOAL_BUDGET_DEFAULT_TOKENS, GoalController, goalFailureNotice } from './goals.js'
 import { AppServerConnection, RPC_METHOD_NOT_FOUND, RpcError, type LineTransport } from './rpc.js'
 import {
   actionsOf,
@@ -144,6 +149,8 @@ export const CONTEXT_ROTATE_TURNS_ENV = 'LABOPS_CODEX_ROTATE_TURNS'
 export const CONTEXT_ROTATE_BYTES_DEFAULT = 6_000_000
 /** Переменная окружения: порог ротации по размеру журнала нити в байтах (0 — выключить). */
 export const CONTEXT_ROTATE_BYTES_ENV = 'LABOPS_CODEX_ROTATE_BYTES'
+/** Активная цель без ходов дольше этого — сервер её не продолжает, нужно подтолкнуть. */
+export const GOAL_IDLE_NUDGE_MS = 60_000
 /** Реакция «агент прочитал сообщение» — как у Claude (ставится, когда ход взял сообщение). */
 export const READ_REACTION = '👀'
 /** Реакция «готово» на конец хода — как Stop-хук у Claude (заменяет 👀 на сообщениях хода). */
@@ -450,6 +457,8 @@ export interface CodexDriverDeps {
   limitTzOffsetMin?: number
   /** Паузы перед повторами временного сбоя, мс (по умолчанию TURN_RETRY_PAUSES_MS). */
   turnRetryPausesMs?: readonly number[]
+  /** Бюджет цели (/goal) по умолчанию, токены (по умолчанию GOAL_BUDGET_DEFAULT_TOKENS). */
+  goalBudgetTokens?: number
   /** Ротация нити: после скольких ходов пересоздавать (по умолчанию CONTEXT_ROTATE_TURNS_DEFAULT; 0 — выкл). */
   rotateEveryTurns?: number
   /** Ротация нити: при каком размере журнала нити в байтах пересоздавать (по умолчанию CONTEXT_ROTATE_BYTES_DEFAULT; 0 — выкл). */
@@ -534,6 +543,10 @@ interface ActiveTurn {
   cut?: ServiceCut
   /** Агент задал вопрос асинхронным сообщением. */
   asked?: boolean
+  /** Ход начал app-server ради активной цели. */
+  goal?: boolean
+  /** Ход начал app-server (ради цели или нет): своего входа у него нет. */
+  byServer?: boolean
 }
 
 /** Кто прервал служебный ход: сообщение человека, /stop или смена режима pii-proxy. */
@@ -709,11 +722,31 @@ export class CodexDriver {
   /** Ходов с начала текущей нити — для ротации контекста (сбрасывается при создании нити). */
   private turnsSinceThreadStart = 0
 
+  /** Цель нити (/goal). */
+  private readonly goals: GoalController
+  /** Ход, который app-server начал, пока драйвер разбирал итог предыдущего. */
+  private pendingServerTurn: string | undefined
+  /** Чат, где открыт статус ходов цели: он один на все её ходы подряд. */
+  private goalStatusChat: string | undefined
+
   private readonly queueFile: string
 
   constructor(private readonly deps: CodexDriverDeps) {
     this.now = deps.now ?? Date.now
-    this.participants = new ThreadParticipants([...(deps.participants ?? [])], deps.log)
+    this.goals = new GoalController({
+      stateFile: join(dirname(deps.stateFile), 'codex-goal.json'),
+      budgetTokens: deps.goalBudgetTokens ?? GOAL_BUDGET_DEFAULT_TOKENS,
+      request: (method, params) =>
+        this.conn === undefined
+          ? Promise.reject(new Error(`${method}: app-server is not running`))
+          : this.conn.request(method, params),
+      threadId: () => this.threadId,
+      deliver: (chatId, text) => this.safeDeliver(chatId, text),
+      log: deps.log,
+      now: this.now,
+    })
+    // Цель участвует в смене нити: придерживается до неё и переносится в новую.
+    this.participants = new ThreadParticipants([this.goals, ...(deps.participants ?? [])], deps.log)
     this.mcpWatch = new McpWatch({
       request: (method, params) =>
         this.conn === undefined
@@ -773,6 +806,8 @@ export class CodexDriver {
     let resumed = false
     if (saved.threadId !== '') {
       try {
+        this.threadId = saved.threadId
+        await this.holdGoalBeforeResume(saved.threadId)
         const res = record(
           await conn.request('thread/resume', this.resumeParams(saved.threadId), THREAD_START_TIMEOUT_MS),
         )
@@ -794,6 +829,8 @@ export class CodexDriver {
     }
     this.saveThread()
     await this.checkRequiredHook()
+    // Нить новая, а цель записана за старой: переносится до первого хода.
+    await this.goals.attach()
     this.ready = true
     this.deps.log.info('codex thread ready', { thread_id: this.threadId, resumed, instructions_changed: this.identityStale })
     void this.heartbeat(true)
@@ -900,6 +937,13 @@ export class CodexDriver {
     void this.mcpWatch.tick(this.threadId)
     if (turn === undefined) {
       if (t - this.lastHeartbeat >= IDLE_HEARTBEAT_INTERVAL_MS) await this.heartbeat(true)
+      // Цель активна, а сервер следующий ход не начал (например, прошлый прервал сторож):
+      // пауза и возврат в работу запускают её заново.
+      if (this.goals.serverActive && t - this.lastTurnActivity >= GOAL_IDLE_NUDGE_MS) {
+        this.lastTurnActivity = t
+        this.deps.log.warn('codex goal is active but idle — nudging', { thread_id: this.threadId })
+        void this.goals.hold().then(() => this.pump())
+      }
       return
     }
     if (this.waitingOnUser > 0) {
@@ -1077,11 +1121,34 @@ export class CodexDriver {
     this.conn = undefined
     old?.close()
     const conn = await this.openConnection()
+    await this.holdGoalBeforeResume(this.threadId)
     const res = record(
       await conn.request('thread/resume', this.resumeParams(this.threadId), THREAD_START_TIMEOUT_MS),
     )
     this.adoptThread(record(res.thread))
     await this.checkRequiredHook()
+  }
+
+  /**
+   * Активная цель начала бы ход сразу после thread/resume — раньше проверки обязательного хука
+   * и раньше очереди. Поэтому она придерживается до него; в работу её вернёт pump.
+   */
+  private async holdGoalBeforeResume(threadId: string): Promise<void> {
+    this.goalStatusChat = undefined
+    this.pendingServerTurn = undefined
+    const notice = await this.goals.beforeResume(threadId)
+    if (notice === undefined) return
+    if (notice.chatId !== '') {
+      this.startNotices.push(notice)
+      this.persistQueue()
+      if (this.ready) await this.sendStartNotices()
+      return
+    }
+    try {
+      await this.deps.effects.notifyOperator(notice.text)
+    } catch (err) {
+      this.deps.log.warn('codex goal notice failed', { error: err instanceof Error ? err.message : String(err) })
+    }
   }
 
   /**
@@ -1183,7 +1250,9 @@ export class CodexDriver {
       this.persistQueue()
       this.deps.log.warn('codex turn not replayed: action outcome unknown', { turn_id: turn.id, open: trace.open })
       if (!turn.silent) this.awaiting.add(turn.chatId)
-      await this.deliverFrom(turn, uncertainNotice(trace))
+      const goalOnly = turn.goal && turn.inputs.length === 0
+      const notice = goalOnly ? goalFailureNotice(undefined, 1, trace) : uncertainNotice(trace)
+      await this.deliverFrom(turn, withGoalLine(notice, this.goals.onTurnGivenUp(turn.goal === true)))
       await this.closeTurn(turn, turn.lastAgentText)
       return false
     }
@@ -1215,8 +1284,10 @@ export class CodexDriver {
    * Ход упал из-за лимита использования модели: вернуть вход в очередь (без подтверждения),
    * один раз уведомить клиента (исходный текст ошибки + время авто-повтора) и запланировать
    * повтор после снятия лимита с запасом. Пока лимит действует, pump() ходы не стартует.
+   *
+   * @returns false — повтора не будет, ход уже закрыт (исход его действия неизвестен).
    */
-  private async handleUsageLimit(turn: ActiveTurn, message: string): Promise<void> {
+  private async handleUsageLimit(turn: ActiveTurn, message: string): Promise<boolean> {
     this.deps.log.warn('codex turn hit usage limit', { turn_id: turn.id, chat_id: turn.chatId })
     const delay = usageLimitRetryDelayMs(message, this.now(), {
       bufferMs: this.deps.limitRetryBufferMs ?? USAGE_LIMIT_RETRY_BUFFER_DEFAULT_MS,
@@ -1232,11 +1303,18 @@ export class CodexDriver {
       void this.pump()
     }, delay)
     this.limitRetryTimer.unref?.()
+    const goalLine = this.goals.onUsageLimit()
     const requeued = await this.requeueOrAsk(turn)
-    if (!this.limitNotified) {
+    if (!this.limitNotified || goalLine !== '') {
       this.limitNotified = true
-      void this.safeDeliver(turn.chatId, usageLimitNotice(message, this.limitedUntil, requeued))
+      // У хода цели своего запроса нет: обещать его повтор нельзя.
+      const text =
+        turn.inputs.length > 0
+          ? usageLimitNotice(message, this.limitedUntil, requeued)
+          : `⚠️ Достигнут лимит использования модели.\n${message.trim()}`
+      if (!turn.silent) void this.safeDeliver(turn.chatId, withGoalLine(text, goalLine))
     }
+    return requeued
   }
 
   /**
@@ -1247,9 +1325,11 @@ export class CodexDriver {
    */
   private async retryTransient(turn: ActiveTurn, message: string, retryAfterMs?: number): Promise<boolean> {
     const pauses = this.deps.turnRetryPausesMs ?? TURN_RETRY_PAUSES_MS
-    const failures = failuresOf(turn)
+    const failures = turn.goal ? Math.max(failuresOf(turn), this.goals.transientFailures) : failuresOf(turn)
     const pause = pauses[failures]
     if (pause === undefined) return false
+    // Цель уже остановлена (бюджет, человек), а своего входа у хода нет: повторять нечего.
+    if (turn.byServer && turn.inputs.length === 0 && !this.goals.running) return false
     const delay = Math.max(pause, retryAfterMs ?? 0)
     this.retryUntil = this.now() + delay
     if (this.retryTimer !== undefined) clearTimeout(this.retryTimer)
@@ -1267,7 +1347,10 @@ export class CodexDriver {
     if (!(await this.requeueOrAsk(turn, failures + 1))) {
       this.clearRetryPause()
       void this.pump()
+      return true
     }
+    // Сервер из-за сбоя пометил цель blocked; после паузы её вернёт в работу pump.
+    this.goals.onTransientFailure(turn.goal === true)
     return true
   }
 
@@ -1298,6 +1381,11 @@ export class CodexDriver {
       handle?.ack()
       return true
     }
+    if (event.meta.command === 'goal') {
+      await this.goalCommand(chatId, event.content)
+      handle?.ack()
+      return true
+    }
     const rawId = Number.parseInt(event.meta.message_id ?? '', 10)
     const input: QueuedInput = {
       text: formatChannelInbound(withoutServiceMeta(event)),
@@ -1319,6 +1407,10 @@ export class CodexDriver {
       }
       if (handle.touched.done.length > 0) input.resume = handle.touched
       if (handle.failures !== undefined && handle.failures > 0) input.attempts = handle.failures
+    }
+    // Подключение сервиса — не ответ на вопрос цели.
+    if (input.human && input.silent !== true && input.refreshTools !== true) {
+      this.goals.onHumanInput(chatId)
     }
     // Ждём ответ на синхронный вопрос этого чата: сообщение человека — ответ, а не новый
     // ход/вход. Задача с доски и webhook ответом быть не могут.
@@ -1353,8 +1445,42 @@ export class CodexDriver {
     this.queue.push(input)
     this.persistQueue()
     await this.yieldSilentTurn()
+    // Вход ждёт конца хода цели: придержать её сейчас, иначе сервер начнёт следующий ход раньше нас.
+    if (this.ready && this.goals.serverActive) void this.goals.hold()
     void this.pump()
     return true
+  }
+
+  /** Команда /goal: ответ приходит из goals.ts, драйвер только подстраивает ходы. */
+  private async goalCommand(chatId: string, args: string): Promise<void> {
+    if (!this.ready) {
+      await this.safeDeliver(chatId, 'Агент перезапускается. Повторите команду через минуту.')
+      return
+    }
+    const limited = this.now() < this.limitedUntil
+    const text = await this.goals.command(chatId, args, limited)
+    // Цель снята посреди её хода: доделывать его незачем.
+    const turn = this.active
+    if (turn !== undefined && turn.goal && turn.inputs.length === 0 && this.goals.justStopped()) {
+      turn.stopped = true
+      await this.interrupt()
+    }
+    await this.safeDeliver(chatId, text)
+    if (this.queue.length > 0 && this.goals.serverActive) void this.goals.hold()
+    void this.pump()
+  }
+
+  /** Заявка на /reset ждёт простоя, а цель его не даёт. @returns true — цель только что придержана. */
+  async prepareReset(): Promise<boolean> {
+    const wasActive = this.goals.serverActive
+    await this.goals.beforeChange()
+    return wasActive
+  }
+
+  /** /reset отменён: цель продолжается в прежней нити. */
+  async abortReset(): Promise<void> {
+    await this.goals.changeAborted()
+    void this.pump()
   }
 
   /**
@@ -1426,6 +1552,12 @@ export class CodexDriver {
       }
       const summary = await this.requestSummary(reason)
       if (!(await this.untilReady())) throw new Error('driver is not ready')
+      // Цель могла ожить за время сводки (команда была уже в пути): в старой нити её не бросать.
+      await this.goals.hold()
+      if (this.active !== undefined) {
+        await this.participants.aborted(oldId)
+        return 'none'
+      }
       if (summary === undefined && !this.mayChangeWithoutSummary(reason)) {
         await this.participants.aborted(oldId)
         return 'none'
@@ -1858,7 +1990,11 @@ export class CodexDriver {
     if (this.active?.service !== undefined) this.active.cut = 'stop'
     this.persistQueue()
     this.deps.log.info('codex stop requested', { chat_id: chatId, dropped: dropped.length })
+    // Сначала пауза цели: после прерывания сервер начал бы её следующий ход.
+    const goalNotice = this.goals.stoppable ? await this.goals.stopByHuman() : undefined
+    if (goalNotice !== undefined && this.active !== undefined && !this.active.silent) this.active.stopped = true
     await this.interrupt()
+    if (goalNotice !== undefined) await this.safeDeliver(chatId, goalNotice)
     void this.pump()
   }
 
@@ -2049,6 +2185,7 @@ export class CodexDriver {
   private recordActions(turn: ActiveTurn): void {
     this.persistQueue()
     const trace = this.traceOf(turn)
+    if (turn.goal) this.goals.recordOpen(trace.open)
     for (const q of turn.inputs) {
       q.handle?.touch?.({ ...trace, done: [...(q.resume?.done ?? []), ...trace.done] }, q.attempts ?? 0)
     }
@@ -2119,7 +2256,14 @@ export class CodexDriver {
 
   /** Начать ход из очереди, если нить свободна. */
   private async pump(): Promise<void> {
-    if (!this.ready || this.stopping || this.busy || this.queue.length === 0) return
+    if (!this.ready || this.stopping || this.busy) return
+    // Цель остановили в паузе между её ходами: закрыть статус больше некому.
+    const statusChat = this.goalStatusChat
+    if (statusChat !== undefined && !this.goals.running) {
+      this.goalStatusChat = undefined
+      void this.emitStatus(stopHook(this.hookContext(statusChat)))
+    }
+    if (this.queue.length === 0 && !this.goals.releasable) return
     if (!this.hookReady()) return
     // Действует лимит использования модели: ходы не стартуем, вход копится в очереди до авто-повтора.
     if (this.now() < this.limitedUntil) return
@@ -2128,6 +2272,19 @@ export class CodexDriver {
     // Режим сменился — сначала переключиться: сообщение уйдёт уже в нужном режиме.
     if (this.desiredMode() !== this.appliedMode) {
       void this.maybeSwitchMode()
+      return
+    }
+    if (this.goals.changing) {
+      void this.goals.settled().then(() => this.pump())
+      return
+    }
+    if (this.queue.length === 0) {
+      void this.goals.release()
+      return
+    }
+    // Цель активна: наш turn/start влился бы в ход, который начинает сервер.
+    if (this.goals.serverActive) {
+      void this.goals.hold().then(() => this.pump())
       return
     }
     // Служебный вход ждёт, пока в очереди есть сообщения людей и задачи, и идёт отдельным ходом.
@@ -2315,8 +2472,23 @@ export class CodexDriver {
         }
         return
       }
+      case 'thread/goal/updated':
+      case 'thread/goal/cleared':
+      case 'thread/tokenUsage/updated':
+        this.goals.onNotification(method, p, turn?.silent === false ? turn.chatId : '', turn?.goal === true)
+        return
       case 'turn/started': {
         const id = record(p.turn).id
+        if (typeof id === 'string' && id !== '' && !this.stopping) {
+          if (turn === undefined) {
+            this.adoptServerTurn(id)
+            return
+          }
+          if (turn.finishing && turn.id !== id) {
+            this.pendingServerTurn = id
+            return
+          }
+        }
         if (turn !== undefined && turn.id === '' && typeof id === 'string') {
           turn.id = id
           if (turn.stopped) void this.interrupt()
@@ -2412,10 +2584,37 @@ export class CodexDriver {
     else if (method === 'item/completed') this.openItems.delete(item.id)
   }
 
+  /**
+   * Принять ход, который начал app-server: продолжение цели или, например, итог субагента. Чат —
+   * тот, где поставлена цель; иначе последний чат человека. Чат неизвестен — ход тихий.
+   */
+  private adoptServerTurn(id: string): void {
+    const goal = this.goals.serverActive
+    const chatId = this.goals.chatForServerTurn()
+    const turn = newTurn(chatId, [], chatId === '')
+    turn.id = id
+    turn.goal = goal
+    turn.byServer = true
+    this.active = turn
+    this.openItems.clear()
+    this.lastTurnActivity = this.now()
+    this.deps.log.info('codex turn started by the server', { turn_id: id, goal })
+    if (this.goals.justStopped()) {
+      turn.stopped = true
+      void this.interrupt()
+      return
+    }
+    if (turn.silent || this.goalStatusChat === chatId) return
+    if (goal) this.goalStatusChat = chatId
+    void this.emitStatus(promptHook(this.hookContext(chatId)))
+  }
+
   private async finishTurn(turnData: Record<string, unknown>): Promise<void> {
     const turn = this.active
     if (turn === undefined) return
     const id = typeof turnData.id === 'string' ? turnData.id : ''
+    // Ход, который ждал разбора предыдущего, успел закончиться: принимать уже нечего.
+    if (id !== '' && id === this.pendingServerTurn) this.pendingServerTurn = undefined
     if (turn.id !== '' && id !== '' && id !== turn.id) return
     // Остановка драйвера оборвала ход: его вход лежит в файле и продолжится после запуска.
     if (this.stopping && turnData.status === 'interrupted' && !turn.stopped) return
@@ -2430,6 +2629,11 @@ export class CodexDriver {
     this.active = undefined
     this.openItems.clear()
     const status = String(turnData.status ?? '')
+    if (this.pendingServerTurn !== undefined) {
+      const next = this.pendingServerTurn
+      this.pendingServerTurn = undefined
+      this.adoptServerTurn(next)
+    }
     if (turn.service !== undefined) {
       const items = Array.isArray(turnData.items) ? (turnData.items as unknown[]) : []
       this.settleService(turn, status, lastAgentMessage(items) || turn.lastAgentText)
@@ -2441,7 +2645,7 @@ export class CodexDriver {
     const proxyDead = this.desiredMode() === 'direct' && this.appliedMode !== 'direct'
     const interrupted = this.interrupting === turn && status === 'interrupted'
     if (!turn.stopped && (interrupted || (proxyDead && status === 'failed'))) {
-      await this.requeueOrAsk(turn)
+      if (await this.requeueOrAsk(turn)) this.goals.onTransientFailure(false)
       void this.pump()
       return
     }
@@ -2454,7 +2658,11 @@ export class CodexDriver {
     if (!turn.silent && !turn.stopped && status === 'failed') {
       const failure = classifyTurnError(turnData.error)
       if (failure.kind === 'limit') {
-        await this.handleUsageLimit(turn, message)
+        const open = await this.handleUsageLimit(turn, message)
+        // У хода сервера входа нет, повтора не будет: закрыть его для человека и дневника.
+        if (open && turn.byServer === true && turn.inputs.length === 0) {
+          await this.closeTurn(turn, turn.lastAgentText)
+        }
         return
       }
       if (failure.kind === 'transient' && (await this.retryTransient(turn, message, failure.retryAfterMs))) return
@@ -2474,24 +2682,37 @@ export class CodexDriver {
     if (status === 'failed') {
       this.deps.log.error('codex turn failed', { turn_id: id, error: message })
       if (!turn.stopped) {
-        const { done } = this.traceOf(turn)
+        const trace = this.traceOf(turn)
+        const { done } = trace
         const attempts = failuresOf(turn) + 1
         const text =
-          attempts > 1 || done.length > 0
+          turn.goal && turn.inputs.length === 0
+            ? goalFailureNotice(message, this.goals.transientFailures + 1, trace)
+            : attempts > 1 || done.length > 0
             ? gaveUpNotice(message, attempts, done)
             : `⚠️ Ход агента завершился ошибкой: ${message}`
-        await this.deliverFrom(turn, text)
+        await this.deliverFrom(turn, withGoalLine(text, this.goals.onTurnGivenUp(turn.goal === true)))
       }
-    } else if (status === 'interrupted') {
+    } else {
       // Обрывок прерванного хода — не ответ: человек сам остановил работу или уже предупреждён.
-      this.deps.log.info('codex interrupted turn text dropped', { turn_id: id, chars: finalText.length })
-    } else if (finalText.trim() !== '' && !turn.replies.has(normalizeForDedup(finalText))) {
-      await this.deliverFrom(turn, finalText)
+      if (status === 'interrupted') {
+        this.deps.log.info('codex interrupted turn text dropped', { turn_id: id, chars: finalText.length })
+      }
+      const text = this.goals.turnFinished({
+        goalTurn: turn.goal === true,
+        hasInput: turn.inputs.length > 0,
+        status,
+        finalText,
+        alreadySent: turn.replies.has(normalizeForDedup(finalText)),
+      })
+      if (text !== '') await this.deliverFrom(turn, text)
     }
     await this.closeTurn(turn, finalText)
     // Вопрос без ответа держит нить: сменить её сейчас — значит забыть, о чём спросили.
     if (!turn.silent && status !== 'failed' && !turn.stopped) {
-      if (turn.asked === true || awaitsAnswer(finalText)) this.awaiting.add(turn.chatId)
+      // Промежуточный ход цели человеку не показан: вопрос в его тексте никто не ждёт.
+      const unseenStep = turn.goal === true && turn.inputs.length === 0 && this.goals.running
+      if (turn.asked === true || (!unseenStep && awaitsAnswer(finalText))) this.awaiting.add(turn.chatId)
     }
     this.turnsSinceThreadStart++
     this.saveThread()
@@ -2501,14 +2722,23 @@ export class CodexDriver {
   /** Закрыть ход для человека и памяти: реакции, статус, одна запись в дневник. */
   private async closeTurn(turn: ActiveTurn, finalText: string): Promise<void> {
     for (const messageId of turn.messageIds) this.markDone(turn.chatId, messageId)
-    if (!turn.silent) await this.emitStatus(stopHook(this.hookContext(turn.chatId)))
+    // Статус цели один на все её ходы подряд: он закрывается, когда следующего хода не будет.
+    const goalGoesOn =
+      turn.goal && turn.inputs.length === 0 && this.goals.serverActive && this.goals.running
+    if (!goalGoesOn) {
+      if (this.goalStatusChat === turn.chatId) this.goalStatusChat = undefined
+      if (!turn.silent) await this.emitStatus(stopHook(this.hookContext(turn.chatId)))
+    }
     void this.safeMemory('stop', {
       hook_event_name: 'Stop',
       session_id: this.threadId,
       transcript_path: this.transcriptPath,
       cwd: this.deps.workspace,
       last_assistant_message: finalText,
-      last_user_message: turn.inputs.map(q => diaryText(q.text)).join('\n'),
+      last_user_message:
+        turn.inputs.length > 0
+          ? turn.inputs.map(q => diaryText(q.text)).join('\n')
+          : this.goals.diaryPrompt(turn.goal === true),
     })
   }
 
@@ -2754,6 +2984,11 @@ function newTurn(chatId: string, inputs: readonly QueuedInput[], silent: boolean
 /** Сколько раз вход хода уже падал на временном сбое. */
 function failuresOf(turn: ActiveTurn): number {
   return Math.max(0, ...turn.inputs.map(q => q.attempts ?? 0))
+}
+
+/** Дописать к сообщению строку о цели, если она есть. */
+function withGoalLine(text: string, line: string): string {
+  return line === '' ? text : `${text}\n\n${line}`
 }
 
 /** Вход ждёт повтора, а не первого хода. */

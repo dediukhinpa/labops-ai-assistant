@@ -261,6 +261,10 @@ export interface ResetWatchOptions {
   busy: () => boolean
   /** Сменить нить; dialog — сводку получить не удалось, перенесены только реплики. */
   reset: () => Promise<ThreadChangeResult | void>
+  /** Простоя ещё нет: придержать то, что его не даёт. true — ждать до следующей проверки. */
+  prepare?: () => Promise<boolean>
+  /** Сброс отменён: вернуть придержанное. */
+  abort?: () => Promise<void>
   notify: (chatId: string, text: string) => Promise<void>
   log: Logger
   pollMs?: number
@@ -282,6 +286,7 @@ export async function serveResetRequest(opts: ResetWatchOptions): Promise<boolea
   }
   const now = (opts.now ?? Date.now)()
   const tooOld = now - stat.mtimeMs >= RESET_MAX_WAIT_MS
+  if (!tooOld && (await opts.prepare?.()) === true) return false
   if (opts.busy() && !tooOld) return false
   let chatId = ''
   try {
@@ -291,6 +296,7 @@ export async function serveResetRequest(opts: ResetWatchOptions): Promise<boolea
   }
   if (opts.busy()) {
     opts.log.warn('codex /reset cancelled: the turn did not finish in time')
+    await opts.abort?.()
     if (chatId !== '') {
       await opts.notify(chatId, '⚠️ Сброс сессии отменён: агент так и не закончил текущую задачу. Пришлите /stop, затем /reset.')
     }
@@ -301,6 +307,7 @@ export async function serveResetRequest(opts: ResetWatchOptions): Promise<boolea
     const done = result === 'dialog' ? RESET_DIALOG_ONLY : RESET_DONE
     if (chatId !== '') await opts.notify(chatId, done)
   } catch (err) {
+    await opts.abort?.()
     if (err instanceof ResetCancelledError) {
       if (chatId !== '') await opts.notify(chatId, 'Сброс отменён по /stop: разговор продолжается.')
       return true

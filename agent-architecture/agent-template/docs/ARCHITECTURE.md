@@ -136,6 +136,7 @@ ${SECOND_BRAIN_TASKS_URL}         task board  default http://${MCP_HOST}:5003/mc
 | `/status` | Snapshot of plugin state |
 | `/doctor` | Check the agent and repair it if broken (served by the watchdog) |
 | `/stop` | Ask Claude to stop the current task (best-effort) |
+| `/goal` | Codex harness only: set, show, pause, resume or clear a multi-step goal |
 | `/help` | Show available commands |
 
 `/new` was removed: in Claude Code "new session" and "reset" are the same `/clear`.

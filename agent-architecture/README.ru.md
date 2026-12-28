@@ -669,7 +669,7 @@ bash install.sh --test-only
 | «Модель не ответила» | запустите `claude` под пользователем агента, войдите через `/login`, затем `systemctl restart claude-agent-<agent>`. |
 | `second_brain недоступен` | Проверьте `SECOND_BRAIN_MEMORY_URL` / `SECOND_BRAIN_MEMORY_ROUTER_URL` / `SECOND_BRAIN_AGENT_ROUTER_URL` в `agent.env` (по умолчанию `http://127.0.0.1:5001/mcp` и т.д.) и что мозг поднят. `MCP_HOST` — только хост/IP; `SECOND_BRAIN_*_URL` — полные URL эндпоинтов. |
 | Повторный запуск/коллизия имени | `new-agent.sh` не затирает существующего агента; для донастройки поверх — `REUSE_EXISTING=1`. |
-| Рой на Codex: тревога «Codex не вошёл в ChatGPT» | `CODEX_HOME=~/.claude-lab/shared/codex codex login --device-auth` (один раз на рой); watchdog сам поднимет агентов. Подробнее: [`docs/codex-harness.ru.md`](docs/codex-harness.ru.md#9-если-что-то-не-работает). |
+| Рой на Codex: тревога «Codex не вошёл в ChatGPT» | `CODEX_HOME=~/.claude-lab/shared/codex codex login --device-auth` (один раз на рой); watchdog сам поднимет агентов. Подробнее: [`docs/codex-harness.ru.md`](docs/codex-harness.ru.md#10-если-что-то-не-работает). |
 
 </details>
 
