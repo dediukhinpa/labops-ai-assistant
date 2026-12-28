@@ -899,8 +899,8 @@ export class CodexDriver {
     })
     try {
       await this.deps.effects.notifyOperator(
-        `⚠️ Агент ${failures} раз подряд не смог продолжить свою нить Codex (${error.slice(0, 200)}). ` +
-          'Начинаю новую: в неё перейдут последние реплики, остального агент не помнит. Id старой нити сохранён в codex-thread.backup.jsonl.',
+        '⚠️ Не получилось продолжить прежний разговор, начинаю новый. Могу не помнить ' +
+          'давние дела: о важных лучше напомнить.',
       )
     } catch (notifyErr) {
       this.deps.log.warn('codex operator notice failed', {
@@ -1617,9 +1617,8 @@ export class CodexDriver {
   private async warnNoSummary(): Promise<void> {
     try {
       await this.deps.effects.notifyOperator(
-        '⚠️ Разговор агента стал слишком длинным, а сводку для продолжения получить не удалось. ' +
-          'Агент начал новую нить и видит только последние реплики: напомните ему о давних ' +
-          'незаконченных делах.',
+        '⚠️ Разговор стал слишком длинным, пришлось начать новый. Могу не помнить ' +
+          'давние дела: о важных лучше напомнить.',
       )
     } catch (err) {
       this.deps.log.warn('codex operator notice failed', {

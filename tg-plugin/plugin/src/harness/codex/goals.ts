@@ -159,7 +159,8 @@ export function goalFailureNotice(
       `Проверьте результат, прежде чем продолжать.${done}`
     )
   }
-  return `⚠️ Работа над целью прервалась, попыток: ${attempts}. Ошибка: ${error}${done}`
+  // Текст ошибки английский и технический: он есть в журнале, человеку не помогает.
+  return `⚠️ Работа над целью прервалась из-за сбоя, попыток: ${attempts}.${done}`
 }
 
 /** Число токенов коротко: «850», «312 тыс.», «1,2 млн». */
@@ -567,7 +568,7 @@ export class GoalController {
       const error = errorText(err)
       this.deps.log.warn('codex goal command failed', { error })
       if (/goals feature is disabled/i.test(error)) {
-        return 'Цели выключены в настройках Codex этого агента.'
+        return 'Цели у этого агента выключены.'
       }
       return '⚠️ Не удалось выполнить команду /goal. Попробуйте ещё раз через минуту.'
     }

@@ -570,7 +570,7 @@ describe('/goal вне драйвера', () => {
     setInboundSink(undefined)
     const res = await handleOobCommand(parseOobCommand('/goal сделай всё')!, oobContext())
     expect(res.notifyChannel).toBeUndefined()
-    expect(res.replyToTelegram?.text).toContain('не поддерживается')
+    expect(res.replyToTelegram?.text).toContain('не работает')
   })
 
   test.each([
@@ -1214,8 +1214,9 @@ describe('временный сбой хода цели', () => {
     await wait(PAUSE_MS * 3)
     expect(t.server.started).toHaveLength(3)
     expect(t.sent.slice(before)).toHaveLength(1)
-    expect(t.sent.at(-1)?.text).toContain('Работа над целью прервалась, попыток: 3')
-    expect(t.sent.at(-1)?.text).toContain('overloaded')
+    expect(t.sent.at(-1)?.text).toContain('Работа над целью прервалась из-за сбоя, попыток: 3')
+    // Текст ошибки остаётся в журнале.
+    expect(t.sent.at(-1)?.text).not.toContain('overloaded')
     expect(t.sent.at(-1)?.text).toContain('Цель на паузе')
     expect(await t.cmd('')).toContain('на паузе')
   })

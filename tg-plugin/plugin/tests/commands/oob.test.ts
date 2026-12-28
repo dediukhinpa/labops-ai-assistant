@@ -650,7 +650,7 @@ describe('/goal', () => {
       const result = await run(text)
       expect(result.notifyChannel).toBeUndefined()
       expect(result.writeRequest).toBeUndefined()
-      expect(result.replyToTelegram!.text).toContain('не поддерживается')
+      expect(result.replyToTelegram!.text).toContain('не работает')
       expect(result.replyToTelegram!.text).toContain('обычным сообщением')
     },
   )
