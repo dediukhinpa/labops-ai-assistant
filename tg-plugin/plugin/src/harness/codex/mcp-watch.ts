@@ -34,11 +34,14 @@ const LIST_MAX_PAGES = 10
 const TRANSPORT_ERROR = /transport send error|transport closed|error sending request/i
 /** Переменной с ключом нет в окружении: до перезапуска процесса это не изменится. */
 const KEY_MISSING = /environment variable \S+ for MCP server .+ is not set/i
+/** Сервер отверг ключ при подключении: на 401 codex 0.171.0 присылает failureReason = null. */
+const KEY_REJECTED = /is not logged in|auth required/i
 /**
- * Сервер не принял ключ. Смотреть приходится на текст: на 401 codex 0.171.0 присылает
- * failureReason = null, а second-brain с неверным ключом подключается и отказывает уже в вызове.
+ * second-brain с неверным ключом подключается и отказывает уже в вызове. Строка сверяется
+ * целиком: те же слова могут быть процитированы в обычной ошибке инструмента.
  */
-const KEY_REJECTED = /is not logged in|auth required|(invalid|unknown) bearer token/i
+const KEY_REJECTED_IN_CALL =
+  /^\s*(?:(?:Error calling tool '[^']*'|Mcp error: -?\d+): )?Invalid or unknown bearer token\s*$/im
 /** Серверы, без которых агент не помнит прошлого; о доске задач и рое человеку не пишем. */
 const MEMORY_SERVER = /^second_brain-memory/
 
@@ -66,7 +69,10 @@ const ToolCallSchema = z.object({
     server: z.string(),
     status: z.string(),
     error: z.object({ message: z.string() }).nullish(),
-    result: z.object({ content: z.array(z.unknown()) }).nullish(),
+    result: z
+      .object({ content: z.array(z.object({ text: z.string().optional() })) })
+      .nullish()
+      .catch(null),
   }),
 })
 const StatusListSchema = z.object({
@@ -103,13 +109,13 @@ interface Incident {
   warned: boolean
   /** Подавлено как мигание: если сбой затянулся дольше окна, предупредить всё же нужно. */
   suppressed: boolean
-  /** Агент уже получил строку о недоступности. */
-  noteTaken: boolean
 }
 
 interface Attempt {
   startedAt: number
-  /** Серверы, по которым ещё нет итога этого reload. */
+  /** false — только сверка со списком после ready: её неудача попыткой не считается. */
+  reload: boolean
+  /** Серверы, по которым ещё нет итога. */
   awaiting: Set<string>
 }
 
@@ -168,7 +174,8 @@ export class McpWatch {
       }
       if (status !== 'failed') return
       const message = error?.message ?? ''
-      if (KEY_REJECTED.test(message) || KEY_REJECTED.test(JSON.stringify(result?.content ?? ''))) {
+      const replies = [message, ...(result?.content ?? []).map(part => part.text ?? '')]
+      if (replies.some(text => KEY_REJECTED_IN_CALL.test(text))) {
         // Отказ агент видит в ответе инструмента сам, переподключение ключ не исправит.
         this.noteKeyless(server, 'ключ не принят')
       } else if (TRANSPORT_ERROR.test(message)) {
@@ -187,7 +194,7 @@ export class McpWatch {
       if (attempt === undefined) {
         if (this.now() - incident.since < this.pauseMs(incident) || !this.deps.canReload()) return
         // Попытка заводится до запроса: события reload могут прийти раньше его ответа.
-        attempt = { startedAt: this.now(), awaiting: new Set(this.down.keys()) }
+        attempt = { startedAt: this.now(), reload: true, awaiting: new Set(this.down.keys()) }
         this.attempt = attempt
         try {
           await this.deps.request('config/mcpServer/reload', undefined)
@@ -222,13 +229,8 @@ export class McpWatch {
 
   /** Служебная строка для следующего хода; каждая отдаётся один раз. */
   takeAgentNote(): string | undefined {
-    if (this.incident !== undefined) {
-      // Памяти с ключом у агента и не было: сообщать ему не о чем.
-      if (this.allNeedAuth() && ![...this.down.keys()].some(n => this.worked.has(n))) {
-        return undefined
-      }
-      if (this.incident.noteTaken) return undefined
-      this.incident.noteTaken = true
+    if ([...this.down.keys()].some(name => this.memoryLost(name))) {
+      if (this.agentThinksDown) return undefined
       this.agentThinksDown = true
       return MCP_NOTE_DOWN
     }
@@ -267,9 +269,19 @@ export class McpWatch {
    * поднявшимся считаем по нему: проверка — в ближайшем tick.
    */
   private onReady(name: string): void {
-    if (this.down.has(name)) {
-      this.attempt ??= { startedAt: this.now(), awaiting: new Set([name]) }
-    } else this.markUp(name)
+    if (!this.down.has(name)) {
+      this.markUp(name)
+      return
+    }
+    // Сверяются все упавшие: серверы поднимаются по очереди, и первый — ещё не итог.
+    this.attempt ??= { startedAt: this.now(), reload: false, awaiting: new Set(this.down.keys()) }
+    this.attempt.awaiting.add(name)
+  }
+
+  /** Упавший сервер — это память, которая агенту подключена (а не память без ключа). */
+  private memoryLost(name: string): boolean {
+    if (!MEMORY_SERVER.test(name)) return false
+    return this.worked.has(name) || !(this.keyless.has(name) || this.down.get(name) === true)
   }
 
   /** Память с ключом, которого нет или который не принят: одна запись в журнал. */
@@ -293,11 +305,12 @@ export class McpWatch {
       since: this.now(),
       warned: flapping,
       suppressed: flapping,
-      noteTaken: false,
     }
-    if (!this.down.has(name)) {
+    // Второй раз пишем, только если выяснилось, что дело в ключе.
+    if (!this.down.has(name) || (auth && this.down.get(name) === false)) {
       this.deps.log.warn('MCP-сервер недоступен', {
         server: name,
+        auth,
         error: error.slice(0, ERROR_LOG_MAX_CHARS),
       })
     }
@@ -326,9 +339,10 @@ export class McpWatch {
   }
 
   private failAttempt(): void {
+    const counts = this.attempt?.reload === true
     this.attempt = undefined
     const incident = this.incident
-    if (incident === undefined) return
+    if (incident === undefined || !counts) return
     incident.failures += 1
     incident.since = this.now()
     if (incident.suppressed && !this.recentlyWarned()) {
@@ -385,6 +399,8 @@ export class McpWatch {
     const send = async (): Promise<void> => {
       try {
         await this.deps.notifyOperator(MCP_HUMAN_NOTICE)
+        const servers = [...this.down.keys()].sort()
+        this.deps.log.info('человеку сказано, что памяти нет', { servers })
       } catch (err) {
         // Не дошло — повторим при следующей неудаче.
         incident.warned = false

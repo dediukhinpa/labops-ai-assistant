@@ -208,6 +208,7 @@ describe('McpWatch: разбор событий', () => {
     t.startup(MEMORY, 'ready')
     expect(t.watch.takeAgentNote()).toBe(MCP_NOTE_DOWN)
     await t.after(0)
+    await t.after(5_000)
     await t.after(30_000)
     expect(t.watch.takeAgentNote()).toBeUndefined()
     expect(t.sent).toEqual([MCP_HUMAN_NOTICE])
@@ -362,6 +363,67 @@ describe('McpWatch: предупреждение оператору', () => {
   })
 })
 
+describe('McpWatch: находки ревью', () => {
+  test('серверы поднялись по очереди после перезапуска: ложного сообщения нет', async () => {
+    for (const order of [[TASKS, MEMORY], [MEMORY, TASKS]]) {
+      for (const tickBetween of [false, true]) {
+        const t = setup()
+        t.works(MEMORY, TASKS)
+        t.fail(MEMORY, TASKS)
+        await t.after(5_000)
+        t.watch.onServerRestart()
+        t.state.listed = [MEMORY, TASKS].map(name => ({ name, runtimeStatus: 'starting' }))
+        for (const name of order) {
+          t.state.listed = t.state.listed.map(s =>
+            s.name === name ? { name, runtimeStatus: 'connected' } : s)
+          t.startup(name, 'ready')
+          if (tickBetween) await t.after(0)
+        }
+        await t.after(0)
+        expect(t.sent).toEqual([])
+        expect(t.watch.takeAgentNote()).toBeUndefined()
+        await t.after(3_600_000)
+        expect(t.reloads()).toBe(1)
+      }
+    }
+  })
+
+  test('слова о ключе в обычной ошибке инструмента не выключают предупреждение', async () => {
+    for (const quote of ['auth required', 'is not logged in', 'Invalid or unknown bearer token']) {
+      const t = setup()
+      t.works(MEMORY)
+      const text = `Error calling tool 'write_note': bad title «${quote}» in the note`
+      t.toolCall('failed', undefined, MEMORY, text)
+      t.fail(MEMORY)
+      await t.after(5_000)
+      await t.after(30_000)
+      expect(t.sent).toEqual([MCP_HUMAN_NOTICE])
+    }
+  })
+
+  test('ключ не принят, потом моргнула связь: агенту не говорят, что память вернулась', async () => {
+    const t = setup()
+    t.toolCall('failed', undefined, MEMORY, BAD_KEY)
+    t.fail(MEMORY)
+    expect(t.watch.takeAgentNote()).toBeUndefined()
+    await t.back(MEMORY)
+    expect(t.watch.takeAgentNote()).toBeUndefined()
+  })
+
+  test('в журнале видно, что дело в ключе и что человек предупреждён', async () => {
+    const t = setup()
+    t.works(MEMORY)
+    t.fail(MEMORY)
+    await t.after(5_000)
+    t.startup(MEMORY, 'failed', { error: NOT_LOGGED_IN })
+    expect(t.logged.filter(line => line.includes('"auth":true'))).toHaveLength(1)
+    t.state.listed = [{ name: MEMORY, runtimeStatus: 'authenticationRequired' }]
+    await t.after(600_000)
+    expect(t.sent).toHaveLength(1)
+    expect(t.logged.some(line => line.includes('человеку сказано') && line.includes(MEMORY))).toBe(true)
+  })
+})
+
 describe('McpWatch: памяти у агента не было', () => {
   const pass = async (t: ReturnType<typeof setup>): Promise<void> => {
     for (const pause of [5_000, 30_000, 120_000, 600_000, 600_000]) await t.after(pause)
@@ -435,10 +497,10 @@ describe('McpWatch: строка агенту и остановка', () => {
     t.fail(MEMORY, TASKS)
     expect(t.watch.takeAgentNote()).toBe(MCP_NOTE_DOWN)
     expect(t.watch.takeAgentNote()).toBeUndefined()
+    // Доска задач ещё лежит, но память уже работает.
     await t.back(MEMORY)
-    expect(t.watch.takeAgentNote()).toBeUndefined()
-    await t.back(TASKS)
     expect(t.watch.takeAgentNote()).toBe(MCP_NOTE_UP)
+    await t.back(TASKS)
     expect(t.watch.takeAgentNote()).toBeUndefined()
   })
 
