@@ -234,7 +234,7 @@ export class McpWatch {
       this.agentThinksDown = true
       return MCP_NOTE_DOWN
     }
-    if (!this.agentThinksDown) return undefined
+    if (!this.agentThinksDown || this.memoryUnusable()) return undefined
     this.agentThinksDown = false
     return MCP_NOTE_UP
   }
@@ -246,6 +246,11 @@ export class McpWatch {
 
   private watched(name: string): boolean {
     return name.startsWith(this.prefix)
+  }
+
+  private newIncident(): Incident {
+    const flapping = this.recentlyWarned()
+    return { failures: 0, since: this.now(), warned: flapping, suppressed: flapping }
   }
 
   private recentlyWarned(): boolean {
@@ -278,6 +283,11 @@ export class McpWatch {
     this.attempt.awaiting.add(name)
   }
 
+  /** Памятью пользоваться нельзя: она лежит или не принимает ключ. */
+  private memoryUnusable(): boolean {
+    return [...this.down.keys(), ...this.keyless].some(name => MEMORY_SERVER.test(name))
+  }
+
   /** Упавший сервер — это память, которая агенту подключена (а не память без ключа). */
   private memoryLost(name: string): boolean {
     if (!MEMORY_SERVER.test(name)) return false
@@ -299,13 +309,7 @@ export class McpWatch {
       this.markUp(name, false)
       return
     }
-    const flapping = this.recentlyWarned()
-    this.incident ??= {
-      failures: 0,
-      since: this.now(),
-      warned: flapping,
-      suppressed: flapping,
-    }
+    this.incident ??= this.newIncident()
     // Второй раз пишем, только если выяснилось, что дело в ключе.
     if (!this.down.has(name) || (auth && this.down.get(name) === false)) {
       this.deps.log.warn('MCP-сервер недоступен', {
@@ -324,6 +328,9 @@ export class McpWatch {
     if (!this.down.delete(name)) return
     if (this.down.size > 0) {
       this.settle(name)
+      // Память вернулась, лежит только остальное: следующая её пропажа — новый сбой.
+      const memoryDown = [...this.down.keys()].some(other => MEMORY_SERVER.test(other))
+      if (MEMORY_SERVER.test(name) && !memoryDown) this.incident = this.newIncident()
       return
     }
     this.incident = undefined

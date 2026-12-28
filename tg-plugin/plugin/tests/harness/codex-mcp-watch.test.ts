@@ -401,13 +401,46 @@ describe('McpWatch: находки ревью', () => {
     }
   })
 
-  test('ключ не принят, потом моргнула связь: агенту не говорят, что память вернулась', async () => {
+  test('ключ не принят, потом моргнула связь: агенту ничего', async () => {
     const t = setup()
     t.toolCall('failed', undefined, MEMORY, BAD_KEY)
     t.fail(MEMORY)
     expect(t.watch.takeAgentNote()).toBeUndefined()
     await t.back(MEMORY)
     expect(t.watch.takeAgentNote()).toBeUndefined()
+  })
+
+  test('ключ оказался негодным, пока памяти нет: «снова доступна» не говорим', async () => {
+    const t = setup()
+    t.fail(MEMORY)
+    expect(t.watch.takeAgentNote()).toBe(MCP_NOTE_DOWN)
+    t.startup(MEMORY, 'failed', { error: NOT_LOGGED_IN })
+    expect(t.watch.takeAgentNote()).toBeUndefined()
+
+    const u = setup()
+    u.works(MEMORY)
+    u.fail(MEMORY)
+    expect(u.watch.takeAgentNote()).toBe(MCP_NOTE_DOWN)
+    u.toolCall('failed', undefined, MEMORY, BAD_KEY)
+    expect(u.watch.takeAgentNote()).toBeUndefined()
+    await u.back(MEMORY)
+    expect(u.watch.takeAgentNote()).toBeUndefined()
+    u.toolCall('completed')
+    expect(u.watch.takeAgentNote()).toBe(MCP_NOTE_UP)
+  })
+
+  test('доска задач лежит, память пропала второй раз через час: второе сообщение', async () => {
+    const t = setup()
+    t.works(MEMORY, TASKS)
+    t.fail(MEMORY, TASKS)
+    await t.after(5_000)
+    await t.after(30_000)
+    expect(t.sent).toHaveLength(1)
+    await t.back(MEMORY)
+    await t.after(3_600_000)
+    t.fail(MEMORY)
+    for (const pause of [5_000, 30_000, 120_000, 600_000]) await t.after(pause)
+    expect(t.sent).toHaveLength(2)
   })
 
   test('в журнале видно, что дело в ключе и что человек предупреждён', async () => {
@@ -420,7 +453,8 @@ describe('McpWatch: находки ревью', () => {
     t.state.listed = [{ name: MEMORY, runtimeStatus: 'authenticationRequired' }]
     await t.after(600_000)
     expect(t.sent).toHaveLength(1)
-    expect(t.logged.some(line => line.includes('человеку сказано') && line.includes(MEMORY))).toBe(true)
+    const told = t.logged.filter(line => line.includes('человеку сказано'))
+    expect(told.join()).toContain(MEMORY)
   })
 })
 

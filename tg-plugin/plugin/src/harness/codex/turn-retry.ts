@@ -206,7 +206,9 @@ const INNER_SERVERS: readonly (readonly [RegExp, string])[] = [
  */
 export function describeActions(labels: readonly string[]): string {
   return summarizeActions(
-    labels.map(label => INNER_SERVERS.reduce((text, [name, words]) => text.replace(name, words), label)),
+    labels.map(label =>
+      INNER_SERVERS.reduce((text, [name, words]) => text.replace(name, words), label),
+    ),
   )
 }
 
