@@ -25,6 +25,7 @@ import {
 import type { ElicitationRequest, ElicitationResult } from '../../src/channel/elicitation.js'
 import type { RequiredHook } from '../../src/harness/codex/required-hook.js'
 import type { LineTransport } from '../../src/harness/codex/rpc.js'
+import { HANDOFF_MARK } from '../../src/harness/codex/handoff.js'
 
 const silent = createLogger('test', { stream: new Writable({ write: (_c, _e, cb) => cb() }) })
 
@@ -107,8 +108,21 @@ class FakeServer implements LineTransport {
         })
       case 'turn/start':
         if (this.failTurnStart) return fail('turn rejected')
+        // Служебный ход со сводкой заканчивается сам; подробно — codex-continuity.test.ts.
+        if (JSON.stringify(msg.params?.input).includes(HANDOFF_MARK)) {
+          reply({ turn: { id: 'handoff', items: [], status: 'inProgress' } })
+          const items = [{ type: 'agentMessage', id: 'h', text: `## Незаконченное\n${'дело '.repeat(20)}` }]
+          return this.notify('turn/completed', {
+            threadId: String(msg.params?.threadId),
+            turn: { id: 'handoff', status: 'completed', items },
+          })
+        }
         this.turnSeq += 1
         return reply({ turn: { id: `turn-${this.turnSeq}`, items: [], status: 'inProgress' } })
+      case 'thread/turns/list':
+        return reply({ data: [] })
+      case 'thread/inject_items':
+        return reply({})
       case 'turn/steer':
         return this.failSteer ? fail('no active turn') : reply({ turnId: msg.params?.expectedTurnId })
       case 'turn/interrupt': {
@@ -1100,11 +1114,12 @@ describe('восстановление нити', () => {
 describe('инструкции (AGENTS.md) и новая нить', () => {
   test('отпечаток изменился — brain-flush, новая нить с session-start, новый отпечаток', async () => {
     const { driver, server, rec, stateFile } = setup({
-      savedState: { threadId: 'thr-old', identityHash: 'aaa' },
+      savedState: { threadId: 'thr-old', instructionsHash: 'aaa' },
       identityHash: () => 'bbb',
       sessionContext: 'recap',
     })
     await driver.start()
+    await tick()
     expect(server.requests('thread/resume')).toHaveLength(1)
     expect(server.requests('thread/start')).toHaveLength(1)
     expect(driver.thread).toBe('thr-new')
@@ -1113,16 +1128,16 @@ describe('инструкции (AGENTS.md) и новая нить', () => {
     expect(hooks.indexOf('session-end')).toBeLessThan(hooks.indexOf('session-start'))
     // Сброс — от имени старой нити.
     expect(rec.memory.find(m => m.hook === 'session-end')!.payload.session_id).toBe('thr-old')
-    expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toMatchObject({ threadId: 'thr-new', identityHash: 'bbb' })
+    expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toMatchObject({ threadId: 'thr-new', instructionsHash: 'bbb' })
     await driver.deliver(msg('42', 'x'))
     await tick()
-    const input = server.requests('turn/start')[0]!.params!.input as Array<{ text: string }>
+    const input = server.requests('turn/start').at(-1)!.params!.input as Array<{ text: string }>
     expect(input[0]!.text).toBe('recap')
   })
 
   test('отпечаток тот же — нить продолжается', async () => {
     const { driver, server } = setup({
-      savedState: { threadId: 'thr-old', identityHash: 'aaa' },
+      savedState: { threadId: 'thr-old', instructionsHash: 'aaa' },
       identityHash: () => 'aaa',
     })
     await driver.start()
@@ -1134,13 +1149,13 @@ describe('инструкции (AGENTS.md) и новая нить', () => {
     const { driver, server, stateFile } = setup({ saved: 'thr-old', identityHash: () => 'ccc' })
     await driver.start()
     expect(server.requests('thread/start')).toHaveLength(0)
-    expect(JSON.parse(readFileSync(stateFile, 'utf8')).identityHash).toBe('ccc')
+    expect(JSON.parse(readFileSync(stateFile, 'utf8')).instructionsHash).toBe('ccc')
   })
 
   test('resetThread запоминает отпечаток пересобранного AGENTS.md — перезапуск после сброса продолжает нить', async () => {
     let current = 'aaa'
     const { driver, stateFile } = setup({
-      savedState: { threadId: 'thr-old', identityHash: 'aaa' },
+      savedState: { threadId: 'thr-old', instructionsHash: 'aaa' },
       identityHash: () => current,
     })
     await driver.start()
@@ -1149,7 +1164,7 @@ describe('инструкции (AGENTS.md) и новая нить', () => {
     current = 'bbb'
     await driver.resetThread()
     const saved = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>
-    expect(saved).toMatchObject({ threadId: 'thr-new', identityHash: 'bbb' })
+    expect(saved).toMatchObject({ threadId: 'thr-new', instructionsHash: 'bbb' })
 
     // Перезапуск с тем же AGENTS.md: нить после сброса продолжается, новой нет.
     const restarted = setup({ savedState: saved, identityHash: () => 'bbb' })
@@ -1160,13 +1175,13 @@ describe('инструкции (AGENTS.md) и новая нить', () => {
 
   test('отпечаток изменился, но resume упал — ошибка не маскируется новой нитью', async () => {
     const { driver, server, stateFile } = setup({
-      savedState: { threadId: 'thr-old', identityHash: 'aaa' },
+      savedState: { threadId: 'thr-old', instructionsHash: 'aaa' },
       identityHash: () => 'bbb',
     })
     server.failResume = 'other'
     await expect(driver.start()).rejects.toThrow()
     expect(server.requests('thread/start')).toHaveLength(0)
-    expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toMatchObject({ threadId: 'thr-old', identityHash: 'aaa' })
+    expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toMatchObject({ threadId: 'thr-old', instructionsHash: 'aaa' })
   })
 })
 
@@ -1313,7 +1328,8 @@ describe('обязательный хук', () => {
     expect(exits).toEqual([null])
     await driver.deliver(msg('42', 'после сброса'))
     await tick()
-    expect(server.requests('turn/start')).toHaveLength(0)
+    // Единственный ход — сводка в старой нити, где хук был проверен.
+    expect(server.requests('turn/start').map(t => t.params!.threadId)).toEqual(['thr-old'])
   })
 
   const later: Array<[string, string, number]> = [

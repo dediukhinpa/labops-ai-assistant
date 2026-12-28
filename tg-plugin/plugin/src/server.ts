@@ -100,7 +100,7 @@ import {
   codexHarnessEnabled,
   createCodexDriver,
 } from './harness/codex/bootstrap.js'
-import { createMcpHttpHandler, newChannelToken } from './harness/codex/mcp-http.js'
+import { createMcpHttpHandler, newChannelToken, serviceTurnRefusal } from './harness/codex/mcp-http.js'
 import {
   createCodexMultichatGuard,
   warnOperatorsCodexMultichat,
@@ -1227,7 +1227,11 @@ const mcpHttp = codexMode
       token: channelMcpToken,
       handlers: {
         listTools: () => listTools(localApi, { mediaConsent: mediaConsent !== undefined }),
-        callTool: req => callTool(req as Parameters<typeof callTool>[0], toolDeps),
+        callTool: async req => {
+          // Служебный ход драйвера человеку не виден, даже если модель ошиблась и пишет в чат.
+          if (codexDriver?.inServiceTurn === true) return serviceTurnRefusal()
+          return callTool(req as Parameters<typeof callTool>[0], toolDeps)
+        },
       },
     })
   : undefined

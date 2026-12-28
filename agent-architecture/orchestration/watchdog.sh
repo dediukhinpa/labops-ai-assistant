@@ -24,7 +24,14 @@ WATCHDOG_HARNESS="$(harness_current "$AGENT" 2>/dev/null || echo claude)"
 CLAUDE_LAB="${CLAUDE_LAB:-$HOME/.claude-lab}"
 AGENT_WS="$CLAUDE_LAB/$AGENT/.claude"
 REFLECT_NUDGE="$AGENT_WS/scripts/reflect-nudge.sh"
-IDLE_CYCLES=$(( ${MEMORY_IDLE_CONSOLIDATE_MIN:-10} * 60 / 30 ))   # 30s per loop cycle
+# Порог простоя в минутах. Не число уронило бы демон на арифметике ниже (set -eu), а «08»
+# читалось бы как восьмеричное — приводим к десятичному, мусор заменяем умолчанием.
+IDLE_DEFAULT_MIN=10
+case "${MEMORY_IDLE_CONSOLIDATE_MIN:-}" in
+  ''|*[!0-9]*) MEMORY_IDLE_CONSOLIDATE_MIN=$IDLE_DEFAULT_MIN ;;
+  *) MEMORY_IDLE_CONSOLIDATE_MIN=$((10#$MEMORY_IDLE_CONSOLIDATE_MIN)) ;;
+esac
+IDLE_CYCLES=$(( MEMORY_IDLE_CONSOLIDATE_MIN * 60 / 30 ))   # 30s per loop cycle
 
 # Heartbeat proof-of-life: hooks (settings.json) tick $AGENT_WS/state/heartbeat at
 # every turn/tool boundary (SessionStart/UserPromptSubmit/PreToolUse/PostToolUse/
@@ -470,6 +477,38 @@ codex_port_listening() {   # <port>
   fi
 }
 
+# Отметка дневника, для которой разбор памяти в простое уже решён. В файле — чтобы перезапуск
+# watchdog не начинал тот же период заново.
+CODEX_IDLE_MARK_FILE="$AGENT_WS/state/codex-idle-nudged"
+CODEX_IDLE_SEEN="$(cat "$CODEX_IDLE_MARK_FILE" 2>/dev/null || true)"
+CODEX_NUDGE_CHECK_TIMEOUT_SEC=30
+
+# codex_idle_consolidate — аналог note_idle_cycle: один вызов reflect-nudge на период простоя.
+# Новый период открывает новая отметка дневника. Но разбор сам является ходом и тоже пишет в
+# дневник, поэтому сперва спрашиваем reflect-nudge (MEMORY_NUDGE_CHECK=1, без побочных
+# эффектов): «skip» — после прошлого разбора есть только записи о разборе, вызова нет. Правило
+# «что считать записью о разборе» так живёт в одном месте. Если разбор не сдвинул отметку
+# .consolidated-at, возможен лишний вызов — от новой заявки его удержит часовой кулдаун скрипта.
+codex_idle_consolidate() {
+  local stamp verdict
+  [ -f "$REFLECT_NUDGE" ] || return 0
+  if agent_stopping "$AGENT"; then return 0; fi
+  codex_agent_idle "$AGENT" "$AGENT_WS" "$MEMORY_IDLE_CONSOLIDATE_MIN" || return 0
+  stamp="$(codex_episodic_stamp "$AGENT_WS")" || return 0
+  if [ "$stamp" = "$CODEX_IDLE_SEEN" ]; then return 0; fi
+  CODEX_IDLE_SEEN="$stamp"
+  mkdir -p "$AGENT_WS/state" 2>/dev/null || true
+  printf '%s\n' "$stamp" 2>/dev/null > "$CODEX_IDLE_MARK_FILE" || true
+  # Ошибка или таймаут проверки — пустой ответ: зовём, скрипт сам всё перепроверит.
+  verdict="$(MEMORY_NUDGE_CHECK=1 AGENT_WORKSPACE="$AGENT_WS" \
+    timeout "$CODEX_NUDGE_CHECK_TIMEOUT_SEC" bash "$REFLECT_NUDGE" 2>/dev/null || true)"
+  case "$verdict" in skip:*) return 0 ;; esac
+  log "idle ${MEMORY_IDLE_CONSOLIDATE_MIN}min → nudging memory consolidation"
+  ( AGENT_WORKSPACE="$AGENT_WS" AGENT_ID="$AGENT" \
+      bash "$REFLECT_NUDGE" --reason idle >/dev/null 2>&1 || true ) &
+  return 0
+}
+
 codex_watch_loop() {
   local cycle=0 port_miss=0 auth_bad=0 state port
   port="$(agent_env_webhook_port "$AGENT" 2>/dev/null || true)"
@@ -546,6 +585,7 @@ codex_watch_loop() {
       continue
     fi
     report_up
+    codex_idle_consolidate
   done
 }
 

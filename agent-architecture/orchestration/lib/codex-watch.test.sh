@@ -122,5 +122,39 @@ eq "$(CODEX_STOP_WAIT=1 codex_stop_driver dev)" killed "SIGTERM проигнор
 eq "$(codex_driver_pid dev)" "" "после остановки драйвера нет"
 wait 2>/dev/null || true
 
+# Простой агента: очередь драйвера, папка-очередь и возраст дневника.
+unset TELEGRAM_STATE_DIR
+IWS="$TMP/lab/idle/.claude"
+ISTATE="$TMP/lab/shared/state/idle/telegram"
+mkdir -p "$IWS/core/active" "$IWS/state/codex-inbox/failed" "$ISTATE"
+idle() { if codex_agent_idle idle "$IWS" "${1:-10}"; then echo y; else echo n; fi; }
+eq "$(codex_state_root idle)" "$ISTATE" "каталог состояния по умолчанию"
+eq "$(TELEGRAM_STATE_DIR=/env/state codex_state_root idle)" /env/state "каталог из окружения"
+eq "$(idle)" n "нет дневника — простоя нет"
+eq "$(idle 0)" n "нет дневника и порог 0 — простоя нет"
+echo "запись" > "$IWS/core/active/episodic.md"
+eq "$(idle)" n "свежий дневник — не простой"
+eq "$(idle 0)" y "порог 0 — простой сразу"
+touch -d '-11 min' "$IWS/core/active/episodic.md"
+eq "$(idle)" y "дневник старше порога — простой"
+eq "$(idle 12)" n "порог больше возраста дневника"
+: > "$ISTATE/codex-queue.json"
+eq "$(idle)" n "есть codex-queue.json — не простой"
+rm "$ISTATE/codex-queue.json"
+: > "$IWS/state/codex-inbox/task.json"
+eq "$(idle)" n "задача в папке-очереди — не простой"
+rm "$IWS/state/codex-inbox/task.json"
+: > "$IWS/state/codex-inbox/.tmp.json"
+: > "$IWS/state/codex-inbox/failed/old.json"
+: > "$IWS/state/codex-inbox/.silent-supported"
+eq "$(idle)" y "имена с точкой и failed/ не считаются"
+# channel.env главнее окружения — как у resolve_agent_env.
+printf 'TELEGRAM_STATE_DIR="%s"\n' "$TMP/custom-state" > "$ISTATE/channel.env"
+eq "$(TELEGRAM_STATE_DIR=/env/state codex_state_root idle)" "$TMP/custom-state" \
+  "каталог из channel.env"
+mkdir -p "$TMP/custom-state"; : > "$TMP/custom-state/codex-queue.json"
+eq "$(idle)" n "очередь в переопределённом каталоге"
+eq "$(codex_episodic_stamp "$TMP/nowhere" || echo none)" none "отметки без дневника нет"
+
 echo "codex-watch.test.sh: $pass ok, $fail fail"
 [ "$fail" -eq 0 ]

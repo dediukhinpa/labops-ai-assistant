@@ -117,3 +117,14 @@ export function createMcpHttpHandler(
     await transport.handleRequest(req, res)
   }
 }
+
+/** Ответ инструмента канала во время служебного хода: в чат ничего не уходит. */
+export function serviceTurnRefusal(): {
+  content: Array<{ type: 'text'; text: string }>
+  isError: true
+} {
+  return {
+    content: [{ type: 'text', text: 'Служебный ход: в чат ничего не отправляй, ответь текстом.' }],
+    isError: true,
+  }
+}
