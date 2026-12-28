@@ -90,6 +90,26 @@ check "codex: скрипт сборки AGENTS.md в рабочей папке" 
 render "$X" codex
 check "codex: повтор — правила языков один раз" test "$(grep -c '### Python rules' "$CH/AGENTS.md")" = "1"
 
+# Уровень рассуждений: medium на верхнем уровне при любой модели, модель — как задана.
+# effort_ok <config.toml> <ожидаемая модель>
+effort_ok() {
+  python3 -I - "$1" "$2" <<'PY'
+import sys, tomllib
+d = tomllib.load(open(sys.argv[1], "rb"))
+assert d.get("model_reasoning_effort") == "medium", d.get("model_reasoning_effort")
+assert d["model"] == sys.argv[2], d["model"]
+PY
+}
+check "codex: уровень medium при модели по умолчанию" effort_ok "$CH/config.toml" gpt-6.2-sol
+# Рендеры с другими моделями независимы (свой каталог у каждого) — идут параллельно.
+MODELS=(gpt-6.3-astra gpt-6.1-terra)
+for m in "${MODELS[@]}"; do render "$TMP/model-$m" codex PRIMARY_MODEL="$m" & done
+wait
+for m in "${MODELS[@]}"; do
+  check "codex: уровень medium и модель $m" \
+    effort_ok "$TMP/model-$m/lab/dev/.codex/config.toml" "$m"
+done
+
 # Без pii-proxy агент codex не ставится.
 N="$TMP/nopii"
 render "$N" codex PII_PROXY_URL=
