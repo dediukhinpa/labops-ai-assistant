@@ -2,20 +2,18 @@
 # switch-harness.sh <claude|codex> — перевод ВСЕГО роя на другой харнес одной командой.
 #
 # Харнес (claude | codex) один на весь рой и хранится в shared/swarm.env. Установщик менять
-# его у существующего роя отказывается — это «отдельная процедура». Вот она: команда сама
-# делает всё, без ручных доп. настроек оператора:
-#   1) бэкап воркспейсов и swarm.env (откат при сбое);
-#   2) доустановка рантайма целевого харнеса, если его нет (бинарь CLI и окружение);
+# его у существующего роя отказывается — это «отдельная процедура». Вот она:
+#   1) проверки до любых изменений: группы, защитные хуки, личность, копия плагина и скриптов;
+#   2) доустановка рантайма целевого харнеса, если его нет;
 #   3) вход в целевую подписку, ВСТРОЕННЫЙ в команду (codex: codex login --device-auth;
 #      claude: интерактивный /login) — пропускается, если уже залогинено;
 #   4) для codex — общий сервис маскирования (прокси агентов — после шага 7);
-#   5) пауза роя и остановка процессов текущим стоппером (отключённых оператором не трогаем);
-#   6) конвертация каждого агента: идентичность CLAUDE.md⇄AGENTS.src.md, модель/MCP
-#      settings.json+.mcp.json ⇄ .codex/config.toml — из той же «души» и памяти (core/,
-#      channel.env, agent.env/bearer сохраняются как есть);
-#   7) переключение swarm.env (harness_switch_swarm);
-#   8) переподъём агентов на новый харнес (SIGHUP watchdog, без sudo) и проверка готовности;
-#      при сбое — автоматический откат.
+#   5) остановка агентов (отключённых оператором не трогаем);
+#   6) архив папок остановленных агентов: в нём вся их память, из него делается откат;
+#   7) переключение swarm.env, прокси агентов, конвертация файлов. Перевод на codex запоминает,
+#      что создал и изменил (lib/harness_switch_state.py), возврат убирает ровно это;
+#   8) подъём агентов (SIGHUP watchdog, без sudo) и проверка, что они действительно работают.
+# Сбой или прерывание после шага 5 — автоматический откат и проверка, что агент снова работает.
 #
 # Запускать ОТ ПОЛЬЗОВАТЕЛЯ АГЕНТОВ (у него лаборатория и swarm.env), не от root.
 #
@@ -25,6 +23,10 @@
 #   bash switch-harness.sh codex --dry-run  # показать план, ничего не меняя
 #   bash switch-harness.sh codex --agent <id>  # перевести только одного агента; остальные
 #                            не останавливаются, в swarm.env пишется HARNESS_AGENT_<ID>
+#   --keep-codex-identity    взять готовый AGENTS.src.md, а не собирать его из CLAUDE.md
+#   --refresh-files          перезаписать плагин и скрипты агента, даже если в них свои правки
+#                            (прежние файлы останутся в бэкапе)
+#   --trust-hook             ВЛАДЕЛЕЦ подтверждает защитный хук агента (CODEX_REQUIRED_HOOK)
 #
 # Переменные:
 #   PRIMARY_MODEL=<модель>   модель для всех агентов после перехода (умолчание — дефолт
@@ -32,6 +34,8 @@
 #   SKIP_LOGIN=1             не выполнять встроенный вход (если подписка уже готова)
 #   SKIP_RUNTIME_INSTALL=1   не доустанавливать рантайм (если бинарь целевого харнеса уже есть)
 #   SKIP_PII_PROXY=1         не поднимать pii-proxy (codex) — только если он уже настроен
+#   SWITCH_READY_WAIT=<с>    сколько ждать готовности агента (180)
+#   SWITCH_STABLE_SEC=<с>    сколько готовый агент должен продержаться (10)
 #   CLAUDE_LAB=<путь>        нестандартная лаборатория (по умолчанию ~/.claude-lab)
 
 set -euo pipefail
@@ -51,22 +55,42 @@ source "$HERE/lib/codex-install.sh"
 source "$HERE/lib/pii.sh"
 # shellcheck source=lib/harness-convert.sh
 source "$HERE/lib/harness-convert.sh"
+# shellcheck source=lib/harness-preflight.sh
+source "$HERE/lib/harness-preflight.sh"
+# shellcheck source=lib/harness-files.sh
+source "$HERE/lib/harness-files.sh"
+# shellcheck source=lib/harness-ready.sh
+source "$HERE/lib/harness-ready.sh"
 
-log()  { printf '[switch-harness] %s\n' "$*"; }
-step() { printf '\n[switch-harness] == %s ==\n' "$*"; }
-warn() { printf '[switch-harness] ВНИМАНИЕ: %s\n' "$*" >&2; }
+REPO_ROOT="$(cd "$HERE/../.." && pwd)"
+# Старт claude после обновления CLI занимает до 90 с (start-agent.sh), плюс запас.
+READY_WAIT_SEC="${SWITCH_READY_WAIT:-180}"
+STABLE_SEC="${SWITCH_STABLE_SEC:-10}"
+# Запас места сверх двойного размера папок (архив и распаковка при откате), КБ.
+DISK_RESERVE_KB=204800
+
+# `|| true`: терминал мог закрыться посреди перевода, и ошибка записи не должна его менять.
+log()  { printf '[switch-harness] %s\n' "$*" || true; }
+step() { printf '\n[switch-harness] == %s ==\n' "$*" || true; }
+warn() { printf '[switch-harness] ВНИМАНИЕ: %s\n' "$*" >&2 || true; }
 die()  { printf '[switch-harness] ОШИБКА: %s\n' "$*" >&2; exit 1; }
 
 # ── Аргументы ─────────────────────────────────────────────────────
 TARGET=""
 DRY_RUN=0
 ONLY_AGENT=""
+KEEP_IDENTITY=0
+REFRESH_FILES=0
+TRUST_HOOK=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     claude|codex) TARGET="$1" ;;
     --dry-run)    DRY_RUN=1 ;;
     --agent)      ONLY_AGENT="${2:-}"; [ -n "$ONLY_AGENT" ] || die "--agent: не указан id агента"; shift ;;
-    -h|--help)    sed -n '2,29p' "$0"; exit 0 ;;
+    --keep-codex-identity) KEEP_IDENTITY=1 ;;
+    --refresh-files) REFRESH_FILES=1 ;;
+    --trust-hook) TRUST_HOOK=1 ;;
+    -h|--help)    sed -n '2,/^set -euo/{/^#/p}' "$0"; exit 0 ;;
     *)            die "неизвестный аргумент: $1 (ожидается: claude|codex [--agent <id>] [--dry-run])" ;;
   esac
   shift
@@ -123,7 +147,6 @@ log "агенты (${#AGENTS[@]}): ${AGENTS[*]}"
   || log "отключены оператором (конвертирую, но не запускаю): ${DISABLED[*]}"
 [ -z "$ONLY_AGENT" ] || log "перевожу только: $ONLY_AGENT (остальные агенты не затрагиваются)"
 log "харнес: $CURRENT → $TARGET"
-log "модель после перехода: $MODEL"
 [ "${SKIP_LOGIN:-0}" = "1" ] && log "встроенный вход: пропущен (SKIP_LOGIN=1)"
 [ "$DRY_RUN" = "1" ] && log "режим: --dry-run (ничего не меняется)"
 
@@ -132,32 +155,168 @@ if [ "$CURRENT" = "$TARGET" ]; then
   exit 0
 fi
 
-# ── Бэкап (всегда, даже при недоделанных шагах ниже) ──────────────
+# ── Проверки до любых изменений ───────────────────────────────────
+# agent_model <agent> — модель, которая будет у агента: существующий конфиг целевого харнеса не
+# перезаписывается (модель — решение владельца), значит и модель в нём останется прежней.
+agent_model() {
+  local have="" home="$LAB/$1/.codex" f
+  if [ "$TARGET" = claude ]; then
+    have="$(jq -r '.model // empty' "$LAB/$1/.claude/settings.json" 2>/dev/null || true)"
+  else
+    for f in "$home/config.toml" "$home/config.toml.parked"; do
+      [ -z "$have" ] || break
+      have="$(sed -n 's/^model = "\(.*\)"$/\1/p' "$f" 2>/dev/null | head -n 1 || true)"
+    done
+  fi
+  printf '%s' "${have:-$MODEL}"
+}
+# confirm_hook <agent> <команда> — доверие к защитному хуку даёт владелец, и спросить его надо
+# до остановки агента. 0 — подтвердил сейчас, флагом или раньше.
+confirm_hook() {
+  local home="$LAB/$1/.codex" answer=""
+  [ "$TRUST_HOOK" = "1" ] && return 0
+  grep -qs 'trusted_hash' "$home/config.toml" "$home/config.toml.parked" && return 0
+  [ -t 0 ] && [ "$DRY_RUN" != "1" ] || return 1
+  printf '[switch-harness] %s: защитный хук на Codex: %s\nПодтвердить его? Введите «да»: ' "$1" "$2"
+  read -r answer || true
+  [ "$answer" = "да" ] || return 1
+  TRUST_HOOK=1
+}
+# preflight_codex <agent> — причины отказа по строке в BLOCKS, остальное — предупреждения.
+preflight_codex() {
+  local a="$1" ws="$LAB/$1/.claude" problem plan rc=0 foreign hook again
+  if harness_groups_on "$a"; then
+    warn "$a: группы на Codex не принимаются. Агент будет отвечать только в личке операторов;" \
+      "сообщения групп и личка других людей отбрасываются."
+  fi
+  problem="$(harness_guard_problem "$a")"
+  [ -z "$problem" ] || BLOCKS+=("$a: $problem")
+  hook="$(harness_required_hook "$a")"
+  if [ -n "$hook" ] && [ -z "$problem" ] && ! confirm_hook "$a" "$hook"; then
+    if [ "$DRY_RUN" = "1" ]; then
+      log "$a: понадобится подтверждение защитного хука владельцем (вопрос в терминале или --trust-hook)"
+    else
+      BLOCKS+=("$a: защитный хук не подтверждён владельцем: запустите в терминале или с --trust-hook")
+    fi
+  fi
+  if [ "$KEEP_IDENTITY" = "1" ]; then
+    [ -f "$ws/AGENTS.src.md" ] || BLOCKS+=("$a: --keep-codex-identity, но нет $ws/AGENTS.src.md")
+  elif ! problem="$(harness_identity_check "$ws" codex "$a" 2>&1)"; then
+    BLOCKS+=("$a: личность не собирается: $problem")
+  elif [ -f "$ws/AGENTS.src.md" ] && [ -f "$ws/CLAUDE.md" ]; then
+    log "$a: личность будет собрана из текущего CLAUDE.md, а не из лежащего рядом AGENTS.src.md" \
+      "(оставить его: --keep-codex-identity)"
+  fi
+  plan="$(harness_files_plan "$a" "$REPO_ROOT")" || rc=$?
+  case "$rc" in
+    0) ;;
+    2) BLOCKS+=("$a: нет плагина канала ($ws/labops-tg-plugin/plugin), драйвер Codex запускать нечем"); return 0 ;;
+    *) BLOCKS+=("$a: не удалось сверить плагин с $REPO_ROOT/tg-plugin (код $rc)"); return 0 ;;
+  esac
+  [ -n "$plan" ] || return 0
+  foreign="$(sed -n 's/^foreign\t//p' <<< "$plan")"
+  if [ -n "$foreign" ] && [ "$REFRESH_FILES" != "1" ]; then
+    again="bash $HERE/switch-harness.sh codex${ONLY_AGENT:+ --agent $ONLY_AGENT} --refresh-files"
+    BLOCKS+=("$a: в плагине или скриптах свои правки, обновить их молча нельзя:
+$(sed 's/^/    /' <<< "$foreign")
+    Перенесите правки в репозиторий или перезапишите файлы (прежние останутся в бэкапе): $again")
+  else
+    log "$a: плагин и скрипты отстали от репозитория, обновлю файлов: $(wc -l <<< "$plan")"
+  fi
+}
+preflight_claude() {
+  local a="$1" problem plan=""
+  problem="$(harness_identity_check "$LAB/$a/.claude" claude "$a" 2>&1)" \
+    || BLOCKS+=("$a: личность не собирается: $problem")
+  plan="$(harness_files_plan "$a" "$REPO_ROOT" 2>/dev/null)" || true
+  [ -z "$plan" ] \
+    || warn "$a: плагин и скрипты отличаются от репозитория ($(wc -l <<< "$plan") файлов), оставляю как есть"
+}
+# Каталоги .claude, которые перевод способен изменить. В архив идут они, .codex и файлы верхнего
+# уровня. Остальное (рабочие папки, chats, logs — гигабайты) перевод не трогает: архив с ними
+# означал бы минуты простоя, а при откате они просто переносятся обратно (restore_agent).
+ARCHIVE_DIRS="core tools agents scripts hooks secrets state labops-tg-plugin skills .agents"
+# agent_parts <agent> — что архивировать, по строке, пути от лаборатории.
+agent_parts() {
+  local d
+  (cd "$LAB" && find "$1/.claude" -mindepth 1 -maxdepth 1 ! -type d -print)
+  for d in $ARCHIVE_DIRS; do
+    if [ -d "$LAB/$1/.claude/$d" ] && [ ! -L "$LAB/$1/.claude/$d" ]; then echo "$1/.claude/$d"; fi
+  done
+  if [ -d "$LAB/$1/.codex" ]; then echo "$1/.codex"; fi
+}
+# need_kb — сколько места нужно на архив и распаковку при откате (только переводимые агенты).
+need_kb() {
+  local a sum=0 one
+  for a in "${AGENTS[@]}"; do
+    [ -d "$LAB/$a/.claude" ] || continue
+    one="$(agent_parts "$a" | (cd "$LAB" && tr '\n' '\0' \
+      | du -skc --exclude=node_modules --exclude=.git --files0-from=- 2>/dev/null) \
+      | tail -n 1 | cut -f1 || true)"
+    sum=$((sum + ${one:-0}))
+  done
+  printf '%s' "$((sum * 2 + DISK_RESERVE_KB))"
+}
+preflight() {
+  step "Проверки до начала"
+  local a b need free
+  BLOCKS=()
+  for a in "${AGENTS[@]}"; do
+    [ -d "$LAB/$a/.claude" ] || { warn "$a: нет воркспейса — пропуск"; continue; }
+    if [ "$TARGET" = codex ]; then preflight_codex "$a"; else preflight_claude "$a"; fi
+    log "$a: модель после перехода: $(agent_model "$a")"
+    [ -z "${PRIMARY_MODEL:-}" ] || [ "$(agent_model "$a")" = "$PRIMARY_MODEL" ] \
+      || warn "$a: PRIMARY_MODEL=$PRIMARY_MODEL не применяется, у агента уже есть конфиг $TARGET"
+  done
+  need="$(need_kb)"; free="$(df --output=avail -k "$LAB" | tail -n 1 | tr -d ' ')"
+  [ "$free" -ge "$need" ] \
+    || BLOCKS+=("мало места: свободно $((free / 1024)) МБ, нужно $((need / 1024)) МБ")
+  if [ "$TARGET" = codex ] && [ "$DRY_RUN" = "1" ] && [ "$(shared_auth)" != chatgpt ]; then
+    log "вход в ChatGPT не выполнен: перевод начнётся с него, до этого агенты не останавливаются"
+  fi
+  [ "${#BLOCKS[@]}" -eq 0 ] || {
+    for b in "${BLOCKS[@]}"; do warn "$b"; done
+    die "перевод не начат, ничего не изменено (причины выше)."
+  }
+  return 0
+}
+shared_auth() { codex_auth_state_home "$(codex_shared_home)" 2>/dev/null || true; }
+
+# ── Бэкап ─────────────────────────────────────────────────────────
 TS="$(date +%Y%m%d-%H%M%S)"
 BACKUP_DIR="$LAB/shared/backups/harness-switch-$CURRENT-to-$TARGET-$TS"
-backup_all() {
+# Общие файлы — сразу; папки агентов — после их остановки (archive_agents).
+backup_shared() {
   step "Бэкап → $BACKUP_DIR"
   if [ "$DRY_RUN" = "1" ]; then
-    log "· (план) бэкап swarm.env, shared/codex и воркспейсов ${AGENTS[*]}"
+    log "· (план) бэкап swarm.env и shared/codex; после остановки — папки ${AGENTS[*]}"
     return 0
   fi
   mkdir -p "$BACKUP_DIR"
   chmod 700 "$BACKUP_DIR"
-  # swarm.env и общий вход codex.
-  [ -f "$LAB/shared/swarm.env" ] && cp -a "$LAB/shared/swarm.env" "$BACKUP_DIR/"
-  [ -d "$LAB/shared/codex" ] && cp -a "$LAB/shared/codex" "$BACKUP_DIR/shared-codex" 2>/dev/null || true
-  # Воркспейсы агентов: харнес-специфичные конфиги и идентичность. node_modules не тащим.
-  local a
+  if [ -f "$LAB/shared/swarm.env" ]; then cp -a "$LAB/shared/swarm.env" "$BACKUP_DIR/"; fi
+  if [ -d "$LAB/shared/codex" ]; then cp -a "$LAB/shared/codex" "$BACKUP_DIR/shared-codex"; fi
+}
+# archive_agents — архив папок ОСТАНОВЛЕННЫХ агентов. С работающего снимать нельзя: за время
+# входа в подписку он успевает записать память, и откат стёр бы её.
+archive_agents() {
+  step "Архив папок агентов"
+  [ "$DRY_RUN" = "1" ] && { log "· (план) архив ${AGENTS[*]} с проверкой, что он читается"; return 0; }
+  local a parts rc
   for a in "${AGENTS[@]}"; do
-    [ -d "$LAB/$a" ] || continue
-    tar -C "$LAB" \
-      --exclude='*/node_modules' --exclude='*/.git' \
-      -czf "$BACKUP_DIR/$a.tgz" \
-      "$a/.claude" "$a/.codex" 2>/dev/null || tar -C "$LAB" \
-        --exclude='*/node_modules' --exclude='*/.git' \
-        -czf "$BACKUP_DIR/$a.tgz" "$a/.claude" 2>/dev/null || true
+    [ -d "$LAB/$a/.claude" ] || continue
+    mapfile -t parts < <(agent_parts "$a")
+    # Код 1 — файл менялся во время чтения (журнал watchdog): архив при этом полный. 2 — сбой.
+    rc=0
+    tar -C "$LAB" --exclude='*/node_modules' --exclude='*/.git' \
+      -czf "$BACKUP_DIR/$a.tgz.partial" "${parts[@]}" || rc=$?
+    [ "$rc" -le 1 ] \
+      && tar -tzf "$BACKUP_DIR/$a.tgz.partial" >/dev/null \
+      && mv "$BACKUP_DIR/$a.tgz.partial" "$BACKUP_DIR/$a.tgz" \
+      || { warn "$a: архив не создан"; return 1; }
   done
-  log "бэкап готов ($(find "$BACKUP_DIR" -type f | wc -l) файлов)"
+  log "архив готов"
+  return 0
 }
 
 # ── Шаг 2: доустановка рантайма целевого харнеса ──────────────────
@@ -224,11 +383,20 @@ ensure_login() {
     fi
     log "codex: вход в ChatGPT (открой ссылку, введи код — один раз):"
     CODEX_HOME="$home" "$(codex_bin)" login --device-auth || die "вход codex не удался"
-    [ "$(codex_auth_state_home "$home" 2>/dev/null)" = chatgpt ] || die "после входа codex состояние не 'chatgpt'"
+    [ "$(shared_auth)" = chatgpt ] || die "после входа codex состояние не 'chatgpt'"
   else
     if creds_valid; then log "claude: уже залогинен — вход не нужен"; return 0; fi
     login_claude_interactive || die "вход claude не удался (нет валидного токена)"
   fi
+}
+
+# check_auth — без входа ChatGPT агент на Codex не поднимется. Проверяем до остановки, даже при
+# SKIP_LOGIN=1: иначе узнали бы об этом ценой простоя и отката.
+check_auth() {
+  [ "$TARGET" = codex ] && [ "$DRY_RUN" != "1" ] && [ -z "${SWITCH_UNITCTL:-}" ] || return 0
+  case "$(shared_auth)" in
+    none|apikey) die "нет входа в ChatGPT по подписке, агенты не остановлены. $(codex_login_hint)" ;;
+  esac
 }
 
 # ── Шаг 4: pii-proxy (только codex; без него codex-агент стартовать откажется) ──
@@ -252,21 +420,25 @@ pii_unit_ctl() {   # systemctl --user для юнитов прокси (PII_SYST
     "${PII_SYSTEMCTL:-systemctl}" --user "$@"
 }
 
-# ── Шаг 5: пред-посев идентичности (безопасно, до точки невозврата) ──
-# Создаёт файл идентичности целевого харнеса из существующей «души». Инертен до флипа, поэтому
-# делаем ДО остановки/флипа: если вход/pii/рантайм упадут — рой не тронут, бэкап на месте.
-preseed_all() {
-  step "Пред-посев идентичности из «души» ($TARGET)"
-  if [ "$DRY_RUN" = "1" ]; then
-    log "· (план) создать идентичность $TARGET из существующей, сохранив ручные правки побайтно"
-    return 0
-  fi
-  local a ws
-  for a in "${AGENTS[@]}"; do
-    ws="$LAB/$a/.claude"
-    [ -d "$ws" ] || { warn "$a: нет воркспейса — пропуск"; continue; }
-    harness_preseed_identity "$ws" "$TARGET" "$a" || die "$a: посев идентичности не удался"
-  done
+# proxy_unit_state <agent> — состояние юнита прокси: «<enabled|disabled> <active|inactive>».
+proxy_unit_state() {
+  local unit="labops-pii-proxy@$1.service" enabled=disabled active=inactive
+  if pii_unit_ctl is-enabled "$unit" >/dev/null 2>&1; then enabled=enabled; fi
+  if pii_unit_ctl is-active "$unit" >/dev/null 2>&1; then active=active; fi
+  printf '%s %s' "$enabled" "$active"
+}
+# proxy_unit_restore <agent> <состояние> — вернуть юнит в прежнее состояние. Работавший прокси
+# перезапускаем: его env-файл уже прежний, а процесс держит адрес другого харнеса.
+proxy_unit_restore() {
+  local unit="labops-pii-proxy@$1.service"
+  case "$2" in
+    enabled*) pii_unit_ctl enable "$unit" >/dev/null 2>&1 || return 1 ;;
+    *) pii_unit_ctl disable "$unit" >/dev/null 2>&1 || true ;;
+  esac
+  case "$2" in
+    *" active") pii_unit_ctl restart "$unit" >/dev/null 2>&1 || return 1 ;;
+    *) pii_unit_ctl stop "$unit" >/dev/null 2>&1 || true ;;
+  esac
 }
 
 # ── Управление агентом БЕЗ sudo (через его watchdog) ──────────────────────────────
@@ -302,19 +474,15 @@ agent_reexec_watchdog() {
   log "$agent: watchdog ($pids) получил SIGHUP — переподнимется на новый харнес"
   return 0
 }
-agent_ready() {  # <agent>: поднялась ли tmux-сессия агента
+agent_ready() {  # <agent> <харнес> <эпоха запуска>: агент действительно работает
+  HARNESS_READY_REASON=""
   [ -n "${SWITCH_UNITCTL:-}" ] && return 0            # в тестах юниты замоканы
-  local a="$1" i=0 max="${SWITCH_READY_WAIT:-60}"
-  while [ "$i" -lt "$max" ]; do
-    tmux has-session -t "=labops-$a" 2>/dev/null && return 0
-    sleep 2; i=$((i + 2))
-  done
-  return 1
+  harness_wait_ready "$1" "$2" "$3" "$READY_WAIT_SEC" "$STABLE_SEC"
 }
 
 # ── Точка невозврата: стоп → флип → конвертация → рестарт ──────────
 stop_all() {
-  step "Пауза роя и остановка агентов ($CURRENT)"
+  step "Остановка агентов ($CURRENT)"
   [ "$DRY_RUN" = "1" ] && { log "· (план) stop-agent.sh для каждого агента (stop-mark + снятие сессии, без sudo)"; return 0; }
   local a
   for a in "${RUNNING[@]}"; do
@@ -334,15 +502,45 @@ flip_swarm() {
   fi
   flip_to "$TARGET"
 }
-# pii_agents — прокси каждого агента. После флипа (харнес уже codex) и до конвертации: порт из
-# env-файла прокси попадает в config.toml. Отключённому агенту прокси настраиваем, но не держим
-# запущенным: при включении агента его поднимет start-agent.sh (pii_proxy_revive).
+# update_files — плагин и скрипты агента привести к репозиторию (что именно, показали проверки).
+# Только на Codex: драйвер живёт в плагине, и старая копия запустила бы старый драйвер.
+update_files() {
+  [ "$TARGET" = codex ] && [ "$DRY_RUN" != "1" ] || return 0
+  local a plan
+  for a in "${AGENTS[@]}"; do
+    [ -d "$LAB/$a/.claude" ] || continue
+    plan="$(harness_files_plan "$a" "$REPO_ROOT")" || { warn "$a: сверка плагина не удалась"; return 1; }
+    [ -n "$plan" ] || continue
+    if [ "$REFRESH_FILES" != "1" ] && grep -q '^foreign' <<< "$plan"; then
+      warn "$a: в плагине или скриптах появились свои правки"; return 1
+    fi
+    harness_files_apply "$a" "$REPO_ROOT" "$BACKUP_DIR/old-files-$a" \
+      || { warn "$a: плагин и скрипты не обновились"; return 1; }
+    log "$a: плагин и скрипты обновлены"
+  done
+  return 0
+}
+# snapshot_agents — запомнить папку до перевода на Codex, чтобы возврат убрал ровно созданное.
+snapshot_agents() {
+  [ "$TARGET" = codex ] && [ "$DRY_RUN" != "1" ] || return 0
+  local a
+  for a in "${AGENTS[@]}"; do
+    [ -d "$LAB/$a/.claude" ] || continue
+    harness_snapshot_agent "$a" || { warn "$a: не удалось запомнить состояние"; return 1; }
+    printf '%s\n' "${PROXY_BEFORE[$a]}" > "$(harness_state_dir "$a")/proxy-unit" || return 1
+  done
+  return 0
+}
+# pii_agents — прокси каждого агента для Codex. После флипа (харнес уже codex) и до конвертации:
+# порт из env-файла прокси попадает в config.toml. Отключённому агенту прокси настраиваем, но не
+# держим запущенным: при включении агента его поднимет start-agent.sh (pii_proxy_revive).
 pii_agents() {
   [ "$TARGET" = codex ] || return 0
   step "pii-proxy агентов"
   [ "$DRY_RUN" = "1" ] && { log "· (план) pii-setup.sh agent <id> для каждого агента"; return 0; }
   if [ "${SKIP_PII_PROXY:-0}" = "1" ]; then log "pii-proxy: пропущен (SKIP_PII_PROXY=1)"; return 0; fi
   local a
+  PROXY_TOUCHED=1
   for a in "${AGENTS[@]}"; do
     bash "$HERE/pii-setup.sh" agent "$a" || { warn "$a: pii-proxy не настроен"; return 1; }
   done
@@ -351,34 +549,84 @@ pii_agents() {
   done
   return 0
 }
+env_sum() { sha256sum "$(pii_proxy_env_file "$1")" 2>/dev/null | cut -d' ' -f1 || true; }
+# convert_to_claude <agent> — файлы агента, затем его прокси. Прокси общий у обоих харнесов:
+# оставь его как есть, и ходы Claude ушли бы на адрес ChatGPT.
+convert_to_claude() {
+  local a="$1" born=0 before unit="" record
+  record="$(harness_state_dir "$a")/proxy-unit"
+  if [ -f "$record" ]; then unit="$(cat "$record")"; fi
+  [ -f "$LAB/$a/.claude/settings.json" ] || born=1
+  before="$(env_sum "$a")"
+  harness_return_agent "$a" "$MODEL" "$BACKUP_DIR/removed-$a" \
+    || { warn "$a: возврат файлов не удался"; return 1; }
+  if [ "$born" = "1" ]; then
+    # Агент рождён на Codex: прокси Claude у него ещё не настраивали.
+    if [ "${SKIP_PII_PROXY:-0}" != "1" ]; then
+      PROXY_TOUCHED=1
+      bash "$HERE/pii-setup.sh" agent "$a" || { warn "$a: pii-proxy не настроен"; return 1; }
+    fi
+    return 0
+  fi
+  [ -n "$before" ] || return 0
+  PROXY_TOUCHED=1
+  bash "$HERE/pii-setup.sh" upstream "$a" || { warn "$a: прокси не переведён на Claude"; return 1; }
+  # Записи о переводе нет (его делала старая версия) — юнит остаётся в нынешнем состоянии.
+  [ -n "$unit" ] || unit="${PROXY_BEFORE[$a]}"
+  proxy_unit_restore "$a" "$unit" || { warn "$a: прокси не перезапущен"; return 1; }
+  return 0
+}
+convert_to_codex() {
+  local a="$1" ws="$LAB/$1/.claude"
+  harness_preseed_identity "$ws" codex "$a" "$KEEP_IDENTITY" \
+    || { warn "$a: личность не собрана"; return 1; }
+  harness_render_agent "$a" codex "$MODEL" >"$BACKUP_DIR/render-$a.log" 2>&1 \
+    || { warn "$a: рендер конфигов не удался, журнал: $BACKUP_DIR/render-$a.log"; return 1; }
+  # Сообщения о сохранённых правках человека не должны остаться только в журнале.
+  grep '^convert: ' "$BACKUP_DIR/render-$a.log" || true
+  # Вход ChatGPT один на рой, у агента — ссылки на него (как в new-agent.sh): без них
+  # start-agent.sh отказывает «Codex не вошёл в ChatGPT», хотя вход роя выполнен.
+  codex_link_shared_auth "$a" || { warn "$a: общий вход ChatGPT не привязан"; return 1; }
+  harness_seal_agent "$a" || { warn "$a: запись о переводе не сохранена"; return 1; }
+  trust_hook "$a"
+}
+# trust_hook <agent> — драйвер не начнёт ходы, пока обязательный хук не подтверждён.
+trust_hook() {
+  local a="$1" ws="$LAB/$1/.claude" hook args=()
+  hook="$(harness_required_hook "$a")"
+  [ -n "$hook" ] || return 0
+  [ "$TRUST_HOOK" != "1" ] || args=(--yes)
+  (cd "$ws/labops-tg-plugin/plugin" \
+    && CODEX_HOME="$LAB/$a/.codex" AGENT_WORKSPACE="$ws" CODEX_REQUIRED_HOOK="$hook" \
+       CODEX_BIN="$(codex_bin)" bun scripts/codex-hook-trust.ts "${args[@]}") \
+    || { warn "$a: защитный хук не подтверждён"; return 1; }
+}
 convert_all() {
-  step "Конвертация воркспейсов → $TARGET (модель: $MODEL)"
-  [ "$DRY_RUN" = "1" ] && { log "· (план) рендер конфигов $TARGET поверх воркспейсов (память сохраняется)"; return 0; }
-  local a ws
+  step "Конвертация воркспейсов → $TARGET"
+  [ "$DRY_RUN" = "1" ] && { log "· (план) файлы $TARGET для каждого агента (память сохраняется)"; return 0; }
+  local a
   for a in "${AGENTS[@]}"; do
-    ws="$LAB/$a/.claude"
-    [ -d "$ws" ] || continue
-    harness_render_agent "$a" "$TARGET" "$MODEL" >/dev/null || { warn "$a: рендер конфигов $TARGET не удался"; return 1; }
-    if [ "$TARGET" = codex ]; then
-      # Вход ChatGPT один на рой, у агента — ссылки на него (как в new-agent.sh): без них
-      # start-agent.sh отказывает «Codex не вошёл в ChatGPT», хотя вход роя выполнен.
-      codex_link_shared_auth "$a" || { warn "$a: общий вход ChatGPT не привязан"; return 1; }
-    fi
-    if [ "$TARGET" = claude ]; then
-      harness_reverse_adapt_core "$ws" "$a" || warn "$a: обратная адаптация доков памяти не удалась"
-    fi
+    [ -d "$LAB/$a/.claude" ] || continue
+    "convert_to_$TARGET" "$a" || return 1
   done
   return 0
 }
 restart_all() {
-  step "Переподъём агентов на новый харнес и проверка готовности"
-  [ "$DRY_RUN" = "1" ] && { log "· (план) SIGHUP watchdog каждого агента (exec → новый харнес) + ожидание готовности"; return 0; }
-  local a
+  step "Подъём агентов на $TARGET и проверка готовности"
+  [ "$DRY_RUN" = "1" ] && { log "· (план) SIGHUP watchdog каждого агента и ожидание готовности"; return 0; }
+  local a since
+  since="$(date +%s)"
+  RESTARTED=1
   for a in "${RUNNING[@]}"; do
     agent_ctl restart "$a" || { warn "$a: переподъём агента не удался"; return 1; }
   done
   for a in "${RUNNING[@]}"; do
-    agent_ready "$a" || { warn "$a: агент не поднялся за ${SWITCH_READY_WAIT:-60}s"; return 1; }
+    agent_ready "$a" "$TARGET" "$since" \
+      || { warn "$a: не готов на $TARGET: ${HARNESS_READY_REASON:-причина неизвестна}"; return 1; }
+    log "$a: работает на $TARGET"
+    if [ "$TARGET" = claude ] && ! pii_gate "$a"; then
+      warn "$a: pii-proxy не отвечает, агент работает напрямую, без маскирования"
+    fi
   done
   return 0
 }
@@ -394,6 +642,12 @@ restore_agent() {
     mv "$LAB/$a/$part" "$aside/$part" || return 1
   done
   tar -C "$LAB" -xzf "$BACKUP_DIR/$a.tgz" || return 1
+  # Каталоги, которых в архиве не было вовсе, — целиком; затем node_modules и .git внутри прочих.
+  while IFS= read -r -d '' path; do
+    part="${path##*/}"
+    case " $ARCHIVE_DIRS " in *" $part "*) continue ;; esac
+    mv "$aside/$path" "$LAB/$a/$path" || return 1
+  done < <(cd "$aside" && find .claude -mindepth 1 -maxdepth 1 -type d -print0)
   while IFS= read -r -d '' path; do
     [ -e "$LAB/$a/$path" ] || [ -L "$LAB/$a/$path" ] && continue
     mkdir -p "$LAB/$a/$(dirname "$path")" && mv "$aside/$path" "$LAB/$a/$path" || return 1
@@ -401,52 +655,83 @@ restore_agent() {
   return 0
 }
 
-# restore_proxy <agent> — прокси после отката: env-файл вернулся из бэкапа, но запущенный
-# процесс держит настройки codex. Env-файла в бэкапе не было — юнит создан этим переходом.
-restore_proxy() {
-  local unit="labops-pii-proxy@$1.service"
-  if [ -s "$(pii_proxy_env_file "$1")" ]; then
-    pii_unit_ctl try-restart "$unit" >/dev/null 2>&1 || true
-  else
-    pii_unit_ctl disable --now "$unit" >/dev/null 2>&1 || true
-  fi
-}
+# rollback — вернуть всё из архива и проверить, что агенты снова работают. Повторно не входит.
 rollback() {
+  set +e   # отказ одного шага не должен обрывать откат остальных
+  MIDWAY=0
+  trap '' INT TERM HUP
   warn "СБОЙ перехода — откат из бэкапа $BACKUP_DIR"
-  local a
+  local a since failed=()
+  # Полуподнятый агент снимается, пока swarm.env ещё целевой: stop-agent.sh судит о харнесе по
+  # нему и иначе не остановил бы драйвер Codex как положено.
+  if [ "$RESTARTED" = "1" ]; then
+    for a in "${RUNNING[@]}"; do agent_ctl stop "$a" >/dev/null 2>&1 || true; done
+  fi
   flip_to "$CURRENT" 2>/dev/null || true
-  [ -f "$BACKUP_DIR/swarm.env" ] && cp -a "$BACKUP_DIR/swarm.env" "$LAB/shared/swarm.env"
+  if [ -f "$BACKUP_DIR/swarm.env" ]; then cp -a "$BACKUP_DIR/swarm.env" "$LAB/shared/swarm.env"; fi
   for a in "${AGENTS[@]}"; do
     if [ -f "$BACKUP_DIR/$a.tgz" ]; then
       restore_agent "$a" \
         || warn "$a: восстановление не удалось, прежняя папка — $BACKUP_DIR/replaced-$a"
     fi
-    if [ "$TARGET" = codex ] && [ "${SKIP_PII_PROXY:-0}" != "1" ]; then restore_proxy "$a"; fi
+    if [ "$PROXY_TOUCHED" = "1" ]; then
+      proxy_unit_restore "$a" "${PROXY_BEFORE[$a]}" || warn "$a: прокси не вернулся в прежнее состояние"
+    fi
   done
-  for a in "${RUNNING[@]}"; do agent_ctl restart "$a" 2>/dev/null || true; done
+  since="$(date +%s)"
+  for a in "${RUNNING[@]}"; do agent_ctl restart "$a" 2>/dev/null || failed+=("$a"); done
+  for a in "${RUNNING[@]}"; do
+    case " ${failed[*]:-} " in *" $a "*) continue ;; esac
+    if agent_ready "$a" "$CURRENT" "$since"; then
+      log "$a: снова работает на $CURRENT"
+    else
+      failed+=("$a"); warn "$a: после отката не готов на $CURRENT: ${HARNESS_READY_REASON:-?}"
+    fi
+  done
+  [ "${#failed[@]}" -eq 0 ] \
+    || die "файлы возвращены к $CURRENT, но НЕ РАБОТАЮТ: ${failed[*]}. Проверьте: systemctl status claude-agent-<id>. Бэкап: $BACKUP_DIR"
   die "переход откатан к $CURRENT. Бэкап сохранён: $BACKUP_DIR"
 }
 
 # ── Конвейер перехода ─────────────────────────────────────────────
-# Порядок важен: всё до флипа обратимо (при сбое просто die, рой не тронут, бэкап на месте);
-# начиная со стопа — точка невозврата, любой сбой запускает автоматический откат.
-backup_all
+# Порядок важен: до stop_all ничего не меняется (при сбое просто die, рой не тронут). Начиная со
+# стопа любой сбой, прерывание или неожиданный выход запускает откат.
+MIDWAY=0
+RESTARTED=0
+PROXY_TOUCHED=0
+declare -A PROXY_BEFORE=()
+
+preflight
+backup_shared
 ensure_runtime
 ensure_login
+check_auth
 ensure_pii
-preseed_all
 
-stop_all    || rollback
-flip_swarm  || rollback
-pii_agents  || rollback
-convert_all || rollback
-restart_all || rollback
+if [ "$DRY_RUN" != "1" ]; then
+  for agent in "${AGENTS[@]}"; do PROXY_BEFORE[$agent]="$(proxy_unit_state "$agent")"; done
+  MIDWAY=1
+  # Обрыв SSH перевод не прерывает: он доходит до конца или откатывается сам.
+  trap '' HUP PIPE
+  trap 'warn "прервано"; rollback' INT TERM
+  trap 'if [ "$MIDWAY" = "1" ]; then rollback; fi' EXIT
+fi
+stop_all        || rollback
+archive_agents  || rollback
+flip_swarm      || rollback
+update_files    || rollback
+snapshot_agents || rollback
+pii_agents      || rollback
+convert_all     || rollback
+restart_all     || rollback
+MIDWAY=0
+trap - INT TERM
 
 if [ "$DRY_RUN" = "1" ]; then
   log "dry-run завершён — изменений не внесено."
   exit 0
 fi
 
-step "Готово: $SCOPE, $CURRENT → $TARGET (модель: $MODEL)"
+step "Готово: $SCOPE, $CURRENT → $TARGET"
 log "диалоговая история не переносится — агенты стартовали свежими сессиями; память в core/ цела, вспомнят через recall."
-log "бэкап для отката: $BACKUP_DIR"
+log "бэкап: $BACKUP_DIR"

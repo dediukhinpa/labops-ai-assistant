@@ -130,8 +130,12 @@ def is_heartbeat(command):
         return False
     if len(words) == 2 and os.path.basename(words[0]) not in SHELLS:
         return False
-    own = os.path.realpath(os.path.join(workspace, "hooks", "heartbeat-hook.sh"))
-    return os.path.isabs(words[-1]) and os.path.realpath(words[-1]) == own
+    # Шаблон settings.json пишет путь через ~/.claude-lab и тогда, когда лаборатория в другом месте.
+    agent = os.path.basename(os.path.dirname(workspace))
+    folders = (workspace, os.path.join(home, ".claude-lab", agent, ".claude"))
+    own = {os.path.realpath(os.path.join(folder, "hooks", "heartbeat-hook.sh"))
+           for folder in folders}
+    return os.path.isabs(words[-1]) and os.path.realpath(words[-1]) in own
 
 
 def public_name(command):

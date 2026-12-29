@@ -31,7 +31,17 @@ Useful variables: `PRIMARY_MODEL=<model>` (default is the target harness's own d
 - **The subscription changes** with the harness: claude → Claude models, codex → ChatGPT/gpt.
 - **Conversation history does NOT carry over.** Each agent starts a fresh session on the new harness and recalls its memory through `core/`. There is no dialogue-history migration.
 - **Login may be interactive** and is baked into the command: it prompts once (codex device-auth link+code, claude `/login` in a tmux window) unless already signed in. Because of this, run the command yourself in a real terminal — it is **not** something an agent should launch from inside its own Telegram session (that would kill the very session running it and can block on login). The Telegram `/harness` command therefore only reports the current harness and points here.
-- On any failure after the point of no return, the command **rolls back automatically** from the backup it took first.
+- **Groups do not work on Codex.** The dry-run names every agent that serves group chats; tell the operator before switching.
+- **"Готово" means verified**: the agent process is alive and its channel is listening. On any failure or interruption the command **rolls back automatically** and checks that the agent is back on the old harness.
+- **Edits made while on Codex are kept**: the changed identity is saved next to the agent as `AGENTS.src.codex-<time>.md`, and the command prints every file it left in place.
+
+## If it refuses
+
+The checks run before any agent is stopped, so a refusal changes nothing. Relay the reason and the exact command it prints. Do not add these flags on your own, each one is the operator's decision:
+
+- `--refresh-files`: the agent's plugin or scripts carry edits the repository does not have; they are replaced and kept in the backup.
+- `--keep-codex-identity`: keep a hand-written `AGENTS.src.md` instead of rebuilding it from `CLAUDE.md`.
+- `--trust-hook`: the operator has reviewed the protective hook ported to Codex.
 
 ## Doing it for the operator
 

@@ -104,6 +104,11 @@ hook_json "$WS/settings.json" "*" command "$BEAT"
 check "только наш heartbeat — пусто" test -z "$(problem)"
 hook_json "$WS/settings.json" "*" command "bash $CLAUDE_LAB/other/.claude/hooks/heartbeat-hook.sh"
 check "чужой heartbeat — защитный" has "$(problem)" heartbeat-hook.sh
+# Лаборатория не в ~/.claude-lab: шаблон всё равно пишет путь через неё.
+mkdir -p "$HOME/zz-lab/$A/.claude"
+hook_json "$HOME/zz-lab/$A/.claude/settings.json" "*" command "$BEAT"
+check "heartbeat из шаблона при другом CLAUDE_LAB — пусто" \
+  test -z "$(CLAUDE_LAB="$HOME/zz-lab" harness_guard_problem "$A")"
 hook_json "$WS/settings.json" "*" command "$BEAT; /x/evil.sh"
 check "heartbeat с добавкой — защитный" test -n "$(problem)"
 
