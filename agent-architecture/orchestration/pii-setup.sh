@@ -491,7 +491,7 @@ cmd_agent() {
   # enable --now не трогает уже работающий юнит: без рестарта он держал бы прежний адрес.
   if [ "$restart" = "1" ]; then
     ucmd restart "labops-pii-proxy@$agent.service" \
-      || warn "не перезапустил labops-pii-proxy@$agent — прокси держит прежний адрес бэкенда"
+      || die "не перезапустил labops-pii-proxy@$agent — прокси держит прежний адрес бэкенда"
   fi
   if [ "$harness" = "codex" ]; then
     # Хука SessionEnd для сервиса нет: таблицу замен нити чистит срок хранения сервиса.

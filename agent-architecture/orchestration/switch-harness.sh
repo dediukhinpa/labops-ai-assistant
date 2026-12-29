@@ -641,7 +641,8 @@ restore_agent() {
     [ -e "$LAB/$a/$part" ] || continue
     mv "$LAB/$a/$part" "$aside/$part" || return 1
   done
-  tar -C "$LAB" -xzf "$BACKUP_DIR/$a.tgz" || return 1
+  # -p: без него права режет umask, и 664 после отката становилось 644.
+  tar -C "$LAB" -xpzf "$BACKUP_DIR/$a.tgz" || return 1
   # Каталоги, которых в архиве не было вовсе, — целиком; затем node_modules и .git внутри прочих.
   while IFS= read -r -d '' path; do
     part="${path##*/}"

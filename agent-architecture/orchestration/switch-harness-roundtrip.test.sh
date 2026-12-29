@@ -88,6 +88,7 @@ check "нет плагина: агента не останавливали" eq "
 #     папки в архив не входят, но после отката на месте.
 read -r lab home <<<"$(real_lab 21)"
 ws="$lab/$AG/.claude"; mkdir -p "$ws/chats/work"; echo big > "$ws/chats/work/data"
+chmod 666 "$ws/core/USER.md"   # права шире umask: распаковка без -p их урезала бы
 cat > "$TMP/unitctl-late" <<SH
 #!/usr/bin/env bash
 # Первая остановка дописывает память, как это делает хук Stop; запуск всегда неудачен.
@@ -99,6 +100,7 @@ sw "$lab" "$home" "$TMP/unitctl-late" codex
 check "сбой запуска: rc 1" eq "$?" "1"
 check "сбой запуска: не поднялся и на прежнем — сказано прямо" says "НЕ РАБОТАЮТ: $AG"
 check "память, записанная при остановке, цела" eq "$(grep -c ZZ-LATE "$ws/core/USER.md")" "1"
+check "права файла после отката прежние" eq "$(stat -c %a "$ws/core/USER.md")" "666"
 check "рабочая папка на месте" eq "$(cat "$ws/chats/work/data")" "big"
 check "рабочей папки нет в архиве" \
   eq "$(tar -tzf "$lab"/shared/backups/*/"$AG.tgz" | grep -c '/.claude/chats/')" "0"
@@ -128,7 +130,8 @@ case "\$a" in
   is-active) [ -e "\$U.active" ] ;;
   enable) touch "\$U.enabled"; [ "\$3" != --now ] || touch "\$U.active" ;;
   disable) rm -f "\$U.enabled"; [ "\$3" != --now ] || rm -f "\$U.active" ;;
-  start|restart) touch "\$U.active" ;;
+  restart) [ ! -e "\$U.restart-fails" ] && touch "\$U.active" ;;
+  start) touch "\$U.active" ;;
   stop) rm -f "\$U.active" ;;
 esac
 SH
@@ -185,6 +188,16 @@ check "сбой возврата: прокси снова на ChatGPT" eq "$(up
 check "сбой возврата: config.toml на месте" \
   eq "$([ -f "$lab/$AG/.codex/config.toml" ] && echo y)" "y"
 check "сбой возврата: харнес прежний" eq "$(harness_of "$lab")" "codex"
+
+# 25а. Прокси не перезапустился и держит прежний адрес: это сбой, а не «Готово».
+round "$lab" "$home" claude true
+touch "$TMP/unit.restart-fails"
+round "$lab" "$home" codex true
+check "прокси не перезапущен: rc 1" eq "$?" "1"
+check "прокси не перезапущен: адрес в файле прежний" \
+  eq "$(upstream_of "$lab")" "https://api.anthropic.com"
+check "прокси не перезапущен: харнес прежний" eq "$(harness_of "$lab")" "claude"
+rm -f "$TMP/unit.restart-fails"
 
 # 26. Прокси у агента не было: после возврата нет ни env-файла, ни включённого юнита.
 rm -f "$TMP/unit.enabled" "$TMP/unit.active"
