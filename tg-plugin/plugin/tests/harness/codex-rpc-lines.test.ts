@@ -49,13 +49,17 @@ test('app-server: уведомление и ответ с U+2028 доходят 
   `
   const errors: string[] = []
   const notes: unknown[] = []
-  const stderr: string[] = []
+  // stderr — отдельная труба: строка может прийти позже ответа.
+  let gotStderr: (line: string) => void = () => undefined
+  const stderr = new Promise<string>(resolve => {
+    gotStderr = resolve
+  })
   const transport = spawnAppServer({
     bin: process.execPath,
     args: ['-e', script],
     cwd: process.cwd(),
     env: process.env,
-    onStderr: line => stderr.push(line),
+    onStderr: line => gotStderr(line),
   })
   const connection = new AppServerConnection(transport, message => errors.push(message))
   connection.onNotification((method, params) => notes.push([method, params]))
@@ -63,9 +67,7 @@ test('app-server: уведомление и ответ с U+2028 доходят 
     expect(await connection.request('thread/read', {})).toEqual({ odd: ODD })
     expect(notes).toEqual([['item/completed', { odd: ODD }]])
     expect(errors).toEqual([])
-    // stderr — отдельная труба: строка может прийти чуть позже ответа.
-    for (let i = 0; i < 100 && stderr.length === 0; i++) await Bun.sleep(10)
-    expect(stderr).toEqual([ODD])
+    expect(await stderr).toBe(ODD)
   } finally {
     connection.close()
   }
