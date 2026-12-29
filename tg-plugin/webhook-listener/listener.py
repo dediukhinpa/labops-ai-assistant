@@ -621,6 +621,11 @@ async def _spawn_headless(prompt: str, task_id: str, direct: bool = False) -> No
     asyncio.create_task(_wait_and_close())
 
 
+# Концы строк SSE. splitlines() режет ещё и по U+0085/U+2028/U+2029, а внутри JSON это обычные
+# символы: одна доставка с таким символом делала нечитаемым весь ответ.
+_SSE_LINE_END = re.compile(r"\r\n|\r|\n")
+
+
 async def _fetch_pending_task(agent: str) -> dict | None:
     """Pull freshest pending delivery from second_brain agent_router. Returns enriched dict or None.
 
@@ -662,7 +667,7 @@ async def _fetch_pending_task(agent: str) -> dict | None:
                     return None
         # Extract JSON from SSE-wrapped response
         envelope = None
-        for line in raw.splitlines():
+        for line in _SSE_LINE_END.split(raw):
             line = line.strip()
             if line.startswith("data:"):
                 line = line[5:].strip()
