@@ -105,5 +105,117 @@ mkdir -p "$TMP/broken"; printf 'не json' > "$TMP/broken/.mcp.json"
 harness_without_brain "$TMP/broken"; RC=$?
 check "битый .mcp.json: не считается «без памяти»" test "$RC" -eq 1
 
+# 5. Полный круг claude → codex → claude, дважды. Шаги те же, что у switch-harness.sh.
+tree() {  # <папка агента>: всё дерево с правами, целями ссылок и суммами; без state/ и logs/
+  (cd "$1" && find . \( -path ./state -o -path ./logs \) -prune -o -printf '%y %m %p %l\n' | sort
+   find . \( -path ./state -o -path ./logs \) -prune -o -type f -print0 | sort -z \
+     | xargs -0 sha256sum)
+}
+same_tree() { diff <(printf '%s\n' "$1") <(tree "$2"); }
+to_codex() {  # <home> <lab> <agent>
+  local ws="$2/$3/.claude"
+  HOME="$1" CLAUDE_LAB="$2" harness_identity_check "$ws" codex "$3" &&
+  CLAUDE_LAB="$2" harness_snapshot_agent "$3" &&
+  HOME="$1" CLAUDE_LAB="$2" harness_preseed_identity "$ws" codex "$3" &&
+  printf 'HARNESS=codex\n' > "$2/shared/swarm.env" &&
+  sed -i 's|^PII_PROXY_UPSTREAM=.*|PII_PROXY_UPSTREAM=codex-upstream|' \
+    "$ws/secrets/pii-proxy.env" &&
+  HOME="$1" CLAUDE_LAB="$2" harness_render_agent "$3" codex gpt-6.2-sol &&
+  CLAUDE_LAB="$2" harness_seal_agent "$3"
+}
+to_claude() {  # <home> <lab> <agent> <aside>
+  printf 'HARNESS=claude\n' > "$2/shared/swarm.env" &&
+  HOME="$1" CLAUDE_LAB="$2" harness_return_agent "$3" sonnet "$4"
+}
+pii_env() {  # <папка агента> <порт>
+  mkdir -p "$1/secrets"
+  printf 'PII_PROXY_PORT=%s\nPII_PROXY_UPSTREAM=https://api.anthropic.com\n' "$2" \
+    > "$1/secrets/pii-proxy.env"
+  chmod 600 "$1/secrets/pii-proxy.env"
+}
+
+for kind in brain solo; do
+  H="$TMP/h-$kind"; L="$TMP/l-$kind"; mkdir -p "$H" "$L/shared/skills/memory-consolidate"
+  printf 'HARNESS=claude\n' > "$L/shared/swarm.env"
+  extra=(); [ "$kind" = brain ] || extra=(CONVERT_WITHOUT_BRAIN=1)
+  env -i PATH="$PATH" HOME="$H" CLAUDE_LAB="$L" NONINTERACTIVE=1 ENABLE_ALL=n CONFIRM=y \
+    AGENT_NAME=Rt MCP_HOST=127.0.0.1 AGENT_BEARER=bearer-x AGENT_SCOPES=decisions \
+    ${extra[@]+"${extra[@]}"} bash "$AT/install.sh" > "$TMP/inst-$kind.log" 2>&1
+  W="$L/rt/.claude"; pii_env "$W" 6377
+  ln -s "$L/shared/skills" "$W/skills"
+  if [ "$kind" = solo ]; then
+    printf '{"mcpServers": {}}\n' > "$W/.mcp.json"
+    cp "$AT/hooks/heartbeat-hook.sh" "$W/hooks/"
+    echo 'СВОЙ-СТАРЫЙ-ИСХОДНИК' > "$W/AGENTS.src.md"
+  fi
+  before="$(tree "$W")"
+
+  for round in 1 2; do
+    n="$kind, круг $round"
+    check "$n: перевод на codex" to_codex "$H" "$L" rt
+    check "$n: личность из CLAUDE.md" grep -q 'Talking to the operator' "$W/AGENTS.src.md"
+    check "$n: навыки видны codex" test -d "$W/.agents/skills/memory-consolidate"
+    check "$n: порт прокси в config.toml" grep -q '127.0.0.1:6377/' "$L/rt/.codex/config.toml"
+    [ "$round" = 1 ] || check "$n: своя строка config.toml цела" \
+      grep -q '# СВОЯ-НАСТРОЙКА' "$L/rt/.codex/config.toml"
+    check "$n: возврат" to_claude "$H" "$L" rt "$TMP/aside-$kind-$round"
+    check "$n: дерево .claude побайтно прежнее" same_tree "$before" "$W"
+    check "$n: config.toml отложен" \
+      test ! -e "$L/rt/.codex/config.toml" -a -f "$L/rt/.codex/config.toml.parked"
+    [ "$round" = 2 ] || echo '# СВОЯ-НАСТРОЙКА' >> "$L/rt/.codex/config.toml.parked"
+  done
+
+  # Правки между кругами и на codex.
+  printf '\nПРАВКА-МЕЖДУ-КРУГАМИ\n' >> "$W/CLAUDE.md"
+  sed -i 's|^PII_PROXY_PORT=.*|PII_PROXY_PORT=6388|' "$W/secrets/pii-proxy.env"
+  check "$kind: третий перевод" to_codex "$H" "$L" rt
+  check "$kind: правка CLAUDE.md в личности" grep -q 'ПРАВКА-МЕЖДУ-КРУГАМИ' "$W/AGENTS.md"
+  check "$kind: порт в отложенном config.toml обновлён" \
+    grep -q '127.0.0.1:6388/' "$L/rt/.codex/config.toml"
+  echo 'ПРАВКА-НА-CODEX' >> "$W/AGENTS.src.md"
+  echo 'ПАМЯТЬ-USER' >> "$W/core/USER.md"
+  echo 'ПАМЯТЬ-ЭПИЗОД' >> "$W/core/active/episodic.md"
+  check "$kind: возврат с правками" to_claude "$H" "$L" rt "$TMP/aside-$kind-3"
+  check "$kind: правка личности сохранена рядом" \
+    bash -c "grep -q 'ПРАВКА-НА-CODEX' '$W'/AGENTS.src.codex-*.md"
+  check "$kind: CLAUDE.md не тронут" grep -q 'ПРАВКА-МЕЖДУ-КРУГАМИ' "$W/CLAUDE.md"
+  check "$kind: память USER цела" grep -q 'ПАМЯТЬ-USER' "$W/core/USER.md"
+  check "$kind: память эпизодов цела" grep -q 'ПАМЯТЬ-ЭПИЗОД' "$W/core/active/episodic.md"
+  if [ "$kind" = solo ]; then
+    check "solo: прежний AGENTS.src.md вернулся" grep -qx 'СВОЙ-СТАРЫЙ-ИСХОДНИК' "$W/AGENTS.src.md"
+    check "solo: поллер не добавлен" test ! -e "$W/scripts/task-poller.sh"
+  fi
+done
+
+# 6. Агент, рождённый на Codex: возврат на Claude, снова Codex и снова Claude.
+for kind in born bornsolo; do
+  H="$TMP/h-$kind"; L="$TMP/l-$kind"; mkdir -p "$H" "$L/shared"
+  printf 'HARNESS=codex\n' > "$L/shared/swarm.env"
+  extra=(); [ "$kind" = born ] || extra=(CONVERT_WITHOUT_BRAIN=1)
+  env -i PATH="$PATH" HOME="$H" CLAUDE_LAB="$L" NONINTERACTIVE=1 ENABLE_ALL=n CONFIRM=y \
+    AGENT_NAME=Rt MCP_HOST=brain.example AGENT_BEARER=born-token AGENT_SCOPES=decisions \
+    PII_PROXY_URL=http://127.0.0.1:6377 \
+    ${extra[@]+"${extra[@]}"} bash "$AT/install.sh" > "$TMP/inst-$kind.log" 2>&1
+  W="$L/rt/.claude"; pii_env "$W" 6377
+  [ "$kind" = born ] || harness_toml_without_brain "$L/rt/.codex/config.toml"
+  check "$kind: заготовка без CLAUDE.md" test ! -e "$W/CLAUDE.md" -a -f "$W/AGENTS.src.md"
+  echo 'ПРАВКА-РОЖДЁННОГО' >> "$W/AGENTS.src.md"
+  check "$kind: возврат на claude" to_claude "$H" "$L" rt "$TMP/aside-$kind"
+  check "$kind: CLAUDE.md посеян" grep -q 'ПРАВКА-РОЖДЁННОГО' "$W/CLAUDE.md"
+  check "$kind: settings.json и .mcp.json есть" test -f "$W/settings.json" -a -f "$W/.mcp.json"
+  check "$kind: config.toml отложен" test -f "$L/rt/.codex/config.toml.parked"
+  if [ "$kind" = born ]; then
+    check "born: токен в .mcp.json прежний" grep -q 'Bearer born-token' "$W/.mcp.json"
+    check "born: адрес памяти прежний" grep -q 'http://brain.example:5001/mcp' "$W/.mcp.json"
+    check "born: умолчаний нет" bash -c "! grep -qE 'CHANGE_ME|127\.0\.0\.1' '$W/.mcp.json'"
+  else
+    check "bornsolo: серверов памяти нет" bash -c "! grep -q second_brain '$W/.mcp.json'"
+  fi
+  before="$(tree "$W")"
+  check "$kind: снова codex" to_codex "$H" "$L" rt
+  check "$kind: и обратно" to_claude "$H" "$L" rt "$TMP/aside-$kind-2"
+  check "$kind: дерево прежнее" same_tree "$before" "$W"
+done
+
 echo "harness-convert-integration.test.sh: $PASS ok, $FAIL fail"
 [ "$FAIL" -eq 0 ]
