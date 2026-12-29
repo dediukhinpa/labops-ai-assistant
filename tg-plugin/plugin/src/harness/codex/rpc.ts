@@ -10,7 +10,8 @@
 // без запуска codex.
 
 import { spawn } from 'child_process'
-import { createInterface } from 'readline'
+import type { Readable } from 'stream'
+import { StringDecoder } from 'string_decoder'
 
 /** Код JSON-RPC «метод не найден». */
 export const RPC_METHOD_NOT_FOUND = -32601
@@ -236,6 +237,39 @@ export interface SpawnOptions {
 }
 
 /**
+ * Отдавать поток построчно; конец строки — только `\n`.
+ *
+ * readline не годится: в новых версиях Bun он режет строку ещё и по U+2028/U+2029, а внутри
+ * JSON это обычные символы. Сообщение с ними распадалось на обломки и терялось.
+ *
+ * @param stream Поток stdout или stderr процесса.
+ * @param cb Получает строку без `\n`; незаконченная последняя строка приходит в конце потока.
+ */
+export function readLines(stream: Readable, cb: (line: string) => void): void {
+  // Символ UTF-8 может прийти разрезанным между кусками.
+  const decoder = new StringDecoder('utf8')
+  // Куски незаконченной строки: сообщение бывает в мегабайты, склеиваем один раз.
+  let parts: string[] = []
+  const feed = (text: string): void => {
+    let from = 0
+    for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n', from)) {
+      parts.push(text.slice(from, end))
+      from = end + 1
+      const line = parts.join('')
+      parts = []
+      cb(line)
+    }
+    if (from < text.length) parts.push(text.slice(from))
+  }
+  stream.on('data', (chunk: Buffer) => feed(decoder.write(chunk)))
+  stream.on('end', () => {
+    feed(decoder.end())
+    if (parts.length > 0) cb(parts.join(''))
+    parts = []
+  })
+}
+
+/**
  * Запустить `codex app-server` и вернуть его строчный транспорт.
  *
  * @param opts Бинарь, аргументы, каталог и окружение.
@@ -247,10 +281,8 @@ export function spawnAppServer(opts: SpawnOptions): LineTransport {
     env: opts.env,
     stdio: ['pipe', 'pipe', 'pipe'],
   })
-  const stdout = createInterface({ input: child.stdout })
   if (opts.onStderr !== undefined) {
-    const onStderr = opts.onStderr
-    createInterface({ input: child.stderr }).on('line', line => onStderr(line))
+    readLines(child.stderr, opts.onStderr)
   } else {
     child.stderr.resume()
   }
@@ -270,7 +302,7 @@ export function spawnAppServer(opts: SpawnOptions): LineTransport {
       if (!exited) child.stdin.write(line)
     },
     onLine: cb => {
-      stdout.on('line', cb)
+      readLines(child.stdout, cb)
     },
     onClose: cb => {
       closeCbs.push(cb)
