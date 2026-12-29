@@ -99,6 +99,27 @@ check "kill -9: перевод оборван" eq "$(harness_of "$lab")" "codex"
 sw "$lab" "$home" true codex
 check "kill -9: повторный запуск отказывает" eq "$?" "1"
 check "kill -9: назван --recover" says "--recover"
+lab_sum() { (cd "$lab" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum); }
+before="$(lab_sum)"; : > "$TMP/unit.log"
+printf '#!/usr/bin/env bash\necho "$1" >> "%s"\n' "$TMP/unit.log" > "$TMP/unit-log"
+chmod +x "$TMP/unit-log"
+sw "$lab" "$home" "$TMP/unit-log" --recover --dry-run
+check "--recover --dry-run: rc 0" eq "$?" "0"
+check "--recover --dry-run: план назван" says "вернуть на claude"
+check "--recover --dry-run: агента не трогали" eq "$(wc -l < "$TMP/unit.log")" "0"
+check "--recover --dry-run: файлы прежние" eq "$(lab_sum)" "$before"
+sw "$lab" "$home" true --recover --agent "$AG"
+check "--recover с --agent: отказ" eq "$?" "1"
+# Пока замок держит другой процесс, ни перевод, ни восстановление, ни план не начинаются.
+exec {held}>> "$lab/shared/harness-switch.lock"; flock -n "$held"
+for args in "--recover" "codex" "codex --dry-run"; do
+  # shellcheck disable=SC2086
+  sw "$lab" "$home" "$TMP/unit-log" $args {held}>&-
+  check "замок занят ($args): rc 1" eq "$?" "1"
+  check "замок занят ($args): причина" says "уже идёт"
+done
+check "замок занят: агента не трогали" eq "$(wc -l < "$TMP/unit.log")" "0"
+exec {held}>&-
 sw "$lab" "$home" true --recover
 check "kill -9: --recover -> rc 0" eq "$?" "0"
 check "kill -9: харнес возвращён" eq "$(harness_of "$lab")" "claude"

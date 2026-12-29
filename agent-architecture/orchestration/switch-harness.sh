@@ -98,7 +98,10 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-if [ "$RECOVER" = "0" ]; then
+if [ "$RECOVER" = "1" ]; then
+  # Кого и куда возвращать, записано в отметке; молча пропущенный аргумент ввёл бы в заблуждение.
+  [ -z "$TARGET$ONLY_AGENT" ] || die "--recover запускается без харнеса и без --agent"
+else
   [ -n "$TARGET" ] || die "не указан целевой харнес: claude или codex"
   harness_is_known "$TARGET" || die "неизвестный харнес '$TARGET' (ожидается: $HARNESS_KNOWN)"
 fi
@@ -116,16 +119,21 @@ mark_running() {
   local tmp="$MARKER.$$"
   mkdir -p "$LAB/shared"
   ( umask 077; declare -p AGENTS RUNNING PROXY_BEFORE BACKUP_DIR CURRENT TARGET ONLY_AGENT \
-      | sed 's/^declare /declare -g /' > "$tmp"; echo "MARKER_PID=$$" >> "$tmp" ) \
+      | sed 's/^declare /declare -g /' > "$tmp" ) \
     && mv -f "$tmp" "$MARKER"
 }
-marker_alive() {   # перевод, оставивший отметку, ещё выполняется
-  local pid
-  pid="$(sed -n 's/^MARKER_PID=\([0-9]*\)$/\1/p' "$MARKER")"
-  [ -n "$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'switch-harness\.sh'
-}
+# Замок на всё время работы: два перевода или восстановления сразу затёрли бы друг друга. Снимается
+# сам, когда процесс умирает. Просмотр плана файлов не создаёт и замок лишь проверяет.
+LOCK="$LAB/shared/harness-switch.lock"
+if [ "$DRY_RUN" = "1" ]; then
+  if [ -f "$LOCK" ]; then exec {LOCK_FD}< "$LOCK"; else LOCK_FD=""; fi
+else
+  mkdir -p "$LAB/shared"
+  exec {LOCK_FD}>> "$LOCK"
+fi
+[ -z "$LOCK_FD" ] || flock -n "$LOCK_FD" || die "другой перевод или восстановление уже идёт."
+[ "$DRY_RUN" = "0" ] || [ -z "$LOCK_FD" ] || exec {LOCK_FD}<&-
 if [ -f "$MARKER" ]; then
-  marker_alive && die "другой перевод уже идёт (PID $(sed -n 's/^MARKER_PID=//p' "$MARKER"))."
   [ "$RECOVER" = "1" ] || die "прошлый перевод оборвался на полпути. Вернуть агентов из архива:
     bash $HERE/switch-harness.sh --recover
   Если они работают как надо и возвращать нечего, удалите отметку: $MARKER"
@@ -414,7 +422,9 @@ login_claude_interactive() {
   local sess="labops-login-$$"
   log "claude: нужен вход. В ДРУГОМ терминале на этом сервере выполни:  tmux attach -t =$sess"  # tmux-target-ok: текст подсказки оператору, не вызов tmux; цель уже точная (=$sess)
   log "       внутри набери /login и пройди вход — окно закроется само."
-  tmux new-session -d -s "$sess" "claude --dangerously-skip-permissions" 2>/dev/null || return 1
+  # Сервер tmux переживёт перевод: без закрытия он унаследовал бы замок и держал его.
+  tmux new-session -d -s "$sess" "claude --dangerously-skip-permissions" \
+    2>/dev/null {LOCK_FD}>&- || return 1
   local i=0 max="${CLAUDE_LOGIN_WAIT:-300}"
   while [ "$i" -lt "$max" ]; do creds_valid && break; sleep 3; i=$((i + 3)); done
   tmux kill-session -t "=$sess" 2>/dev/null || true
@@ -820,6 +830,11 @@ RESTARTED=0
 PROXY_TOUCHED=0
 if [ "$RECOVER" = "1" ]; then
   [ -d "$BACKUP_DIR" ] || die "нет бэкапа $BACKUP_DIR — восстановить нечем."
+  if [ "$DRY_RUN" = "1" ]; then
+    log "· (план) остановить, вернуть на $CURRENT и поднять: ${AGENTS[*]}; архив: $BACKUP_DIR"
+    log "dry-run завершён — изменений не внесено."
+    exit 0
+  fi
   RESTARTED=1
   PROXY_TOUCHED=1
   rollback
