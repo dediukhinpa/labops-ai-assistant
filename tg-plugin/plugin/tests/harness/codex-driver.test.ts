@@ -13,6 +13,7 @@ import {
   CodexDriver,
   ELICITATION_APPROVAL_POLICY,
   isUsageLimitError,
+  questionsToText,
   rotationDue,
   usageLimitNotice,
   usageLimitRetryDelayMs,
@@ -622,6 +623,49 @@ describe('асинхронный вопрос (request_user_input_async)', () =>
     expect(rec.finals).toEqual([{ chatId: '42', text: 'Как назвать агента?\n• Дизайнер\n• Арт-директор' }])
     // Ход не ждёт ответа: модель продолжает работу.
     expect(driver.busy).toBe(true)
+  })
+
+  test('текст сообщения сам повторяет вопрос с вариантами — в чат уходит один раз', async () => {
+    const { driver, server, rec } = setup()
+    await driver.start()
+    await driver.deliver(msg('42', 'создай агента'))
+    await tick()
+    const question = asyncQuestion('call_962', 'Как назвать агента?', ['Дизайнер', 'Арт-директор'])
+    const item = question.item as Record<string, unknown>
+    item.text = 'Как назвать агента?\n- Дизайнер\n- Арт-директор'
+    server.notify('item/completed', question)
+    await tick()
+    expect(rec.finals).toEqual([{ chatId: '42', text: 'Как назвать агента?\n- Дизайнер\n- Арт-директор' }])
+  })
+
+  test('вступление, которого нет в вопросе, сохраняется', async () => {
+    const { driver, server, rec } = setup()
+    await driver.start()
+    await driver.deliver(msg('42', 'создай агента'))
+    await tick()
+    const question = asyncQuestion('call_963', 'Как назвать агента?', ['Дизайнер', 'Арт-директор'])
+    const item = question.item as Record<string, unknown>
+    item.text = 'Папка готова. Как назвать агента?\n1. Дизайнер\n2. Арт-директор'
+    server.notify('item/completed', question)
+    await tick()
+    expect(rec.finals).toEqual([
+      { chatId: '42', text: 'Папка готова. Как назвать агента?\n1. Дизайнер\n2. Арт-директор' },
+    ])
+  })
+
+  test.each([
+    ['вариант только внутри фразы', 'Когда начать?', [{ title: 'Когда начать?', options: ['да'] }], 'Когда начать?\n• да'],
+    ['пересказан не весь список', 'Где?\n- А', [{ title: 'Где?', options: ['А', 'Б'] }], 'Где?\n- А\nГде?\n• А\n• Б'],
+    ['нет одного из вопросов', '- А', [{ title: 'Где?', options: ['А'] }], '- А\nГде?\n• А'],
+    [
+      'одна строка на два вопроса',
+      'Где?\n- А\nКто?',
+      [{ title: 'Где?', options: ['А'] }, { title: 'Кто?', options: ['А'] }],
+      'Где?\n- А\nКто?\nГде?\n• А\nКто?\n• А',
+    ],
+    ['пояснение после вариантов', 'Где?\n1. А\n2. Б\nСрок — завтра.', [{ title: 'Где?', options: ['А', 'Б'] }], 'Где?\n1. А\n2. Б\nСрок — завтра.'],
+  ])('ничего не теряется: %s', (_name, text, questions, expected) => {
+    expect(questionsToText(text, questions)).toBe(expected)
   })
 
   test('ответ на async-вопрос — обычное сообщение, начинает новый ход (без answer_to)', async () => {

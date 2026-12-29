@@ -318,6 +318,9 @@ export const ELICITATION_APPROVAL_POLICY = {
   },
 } as const
 
+/** Маркер пункта списка в начале строки: «- », «• », «1. », «2) ». */
+const LIST_MARKER = /^\s*(?:[-*•–—]|\d+[.)])\s+/
+
 /** Вопрос request_user_input от Codex. */
 export interface UserInputQuestion {
   id: string
@@ -360,6 +363,9 @@ export function asyncQuestionsOf(item: Record<string, unknown>): AsyncUserInputQ
  * заголовок и варианты списком. Оператор отвечает обычным сообщением. Используется и для
  * синхронного request_user_input, и для асинхронного request_user_input_async.
  *
+ * Модель часто пересказывает вопросы с вариантами в самом тексте: тогда уходит только текст,
+ * иначе человек видит вопрос дважды.
+ *
  * @param lead Ведущий текст (у async — текст самого сообщения агента; у sync — пусто).
  * @param questions Вопросы: заголовок и необязательные варианты.
  * @returns Текст сообщения; пустые заголовки/дубли ведущего текста не повторяются.
@@ -370,13 +376,40 @@ export function questionsToText(
 ): string {
   const parts: string[] = []
   const head = lead.trim()
-  if (head !== '') parts.push(head)
   for (const q of questions) {
     const title = q.title.trim()
     if (title !== '' && title !== head && !parts.includes(title)) parts.push(title)
     if (q.options !== null && q.options.length > 0) parts.push(q.options.map(o => `• ${o}`).join('\n'))
   }
-  return parts.join('\n')
+  const list = parts.join('\n')
+  if (head === '') return list
+  if (repeatsQuestions(head, questions)) return head
+  return list === '' ? head : `${head}\n${list}`
+}
+
+/** Строки текста без маркеров списка и лишних пробелов. */
+function bareLines(text: string): string[] {
+  return text.split('\n').map(l => normalizeForDedup(l.replace(LIST_MARKER, ''))).filter(l => l !== '')
+}
+
+/**
+ * Есть ли в тексте уже всё: каждый заголовок и каждый вариант отдельной строкой. Вариант внутри
+ * фразы не считается («да» нашлось бы и в «когда»), а одна строка — один вариант: у двух вопросов
+ * «Да/Нет» нужны два списка. Лучше повторить, чем потерять.
+ */
+function repeatsQuestions(
+  text: string,
+  questions: ReadonlyArray<{ title: string; options: readonly string[] | null }>,
+): boolean {
+  const lines = bareLines(text)
+  const takeLine = (option: string): boolean => {
+    const at = lines.indexOf(normalizeForDedup(option))
+    if (at >= 0) lines.splice(at, 1)
+    return at >= 0
+  }
+  const flat = normalizeForDedup(text)
+  return questions.every(q =>
+    flat.includes(normalizeForDedup(q.title)) && (q.options ?? []).every(takeLine))
 }
 
 /** Ответ на request_user_input: id вопроса → выбранные варианты/текст. */
