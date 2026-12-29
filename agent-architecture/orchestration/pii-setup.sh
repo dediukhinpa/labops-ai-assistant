@@ -9,6 +9,9 @@
 #                                # (рой на Codex: прокси к бэкенду ChatGPT; адрес прокси
 #                                #  попадает в config.toml при рендере воркспейса, поэтому
 #                                #  для Codex этот шаг выполняется ДО него)
+#   pii-setup.sh upstream <agent>  # после смены харнеса: только адрес бэкенда в env-файле
+#                                # прокси (и рестарт работающего юнита). settings.json, порт,
+#                                # код и исключения не трогает; SKIP_PII_PROXY не действует
 #
 # Зачем: агент должен ходить в модель ТОЛЬКО через локальный pii-proxy, иначе ПДн уходят
 # провайдеру немаскированными (152-ФЗ). По умолчанию включено; отключение - SKIP_PII_PROXY=1
@@ -26,6 +29,7 @@
 #   PII_UNIT_DIR      каталог user-юнитов (по умолчанию ~/.config/systemd/user)
 #   PII_SYSTEMCTL     команда systemctl (в тестах - заглушка)
 #   PII_SKIP_BUILD=1  не ставить зависимости (bun install, pip) - для тестов
+#   PII_HEALTH_WAIT_SEC       сколько секунд ждать /health (по умолчанию 20)
 #   PII_TESSERACT_CMD         путь к tesseract (по умолчанию - из PATH)
 #   PII_TESSDATA_PREFIX       каталог языковых данных Tesseract (хост без sudo)
 #   PII_TESSERACT_LD_LIBRARY_PATH  LD_LIBRARY_PATH для распакованного без sudo Tesseract
@@ -47,7 +51,7 @@ CONFIG_DIR="${PII_CONFIG_DIR:-$HOME/.config/labops-pii}"
 UNIT_DIR="${PII_UNIT_DIR:-$HOME/.config/systemd/user}"
 SYSTEMCTL="${PII_SYSTEMCTL:-systemctl}"
 # Сколько секунд ждём /health после запуска сервиса.
-HEALTH_WAIT_SEC=20
+HEALTH_WAIT_SEC="${PII_HEALTH_WAIT_SEC:-20}"
 # Сколько секунд ждём user-менеджер systemd после включения linger.
 USER_MANAGER_WAIT_SEC="${PII_USER_MANAGER_WAIT_SEC:-30}"
 # Пароль HTTP-токена: байт случайности для secrets.token_urlsafe (>= 32 по README сервиса).
@@ -487,7 +491,7 @@ cmd_agent() {
   # enable --now не трогает уже работающий юнит: без рестарта он держал бы прежний адрес.
   if [ "$restart" = "1" ]; then
     ucmd restart "labops-pii-proxy@$agent.service" \
-      || warn "не перезапустил labops-pii-proxy@$agent — прокси держит прежний адрес бэкенда"
+      || die "не перезапустил labops-pii-proxy@$agent — прокси держит прежний адрес бэкенда"
   fi
   if [ "$harness" = "codex" ]; then
     # Хука SessionEnd для сервиса нет: таблицу замен нити чистит срок хранения сервиса.
@@ -502,9 +506,35 @@ cmd_agent() {
   sync_allowed_words "$agent"
 }
 
+# cmd_upstream <agent> — прокси, уже настроенный у агента, направить на бэкенд его харнеса.
+# Нужен при переводе и откате: полный `agent` правит settings.json, а прокси в нём у агента может
+# быть выключен намеренно. SKIP_PII_PROXY не проверяем: env-файл с чужим адресом всё равно
+# сломал бы каждый ход, идущий через этот прокси.
+cmd_upstream() {
+  local agent="${1:?использование: pii-setup.sh upstream <agent-id>}" env_file harness upstream unit
+  [[ "$agent" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "недопустимое имя агента: $agent"
+  env_file="$(pii_proxy_env_file "$agent")"
+  [ -s "$env_file" ] || return 0
+  harness="$(harness_current "$agent")" || die "не прочитать харнес агента"
+  if [ "$harness" = "codex" ]; then
+    upstream="$UPSTREAM_CODEX"
+  else
+    upstream="$UPSTREAM_CLAUDE"
+  fi
+  align_upstream "$env_file" "$upstream" || return 0
+  unit="labops-pii-proxy@$agent.service"
+  # Остановленный юнит не поднимаем: новый адрес он прочтёт при следующем запуске.
+  ucmd is-active --quiet "$unit" 2>/dev/null || return 0
+  ucmd restart "$unit" \
+    || die "не перезапустил labops-pii-proxy@$agent — прокси держит прежний адрес бэкенда"
+  wait_health "http://127.0.0.1:$(pii_proxy_port "$agent")" "pii-proxy $agent" \
+    "labops-pii-proxy@$agent" || true
+}
+
 case "${1:-}" in
   host)  cmd_host ;;
   agent) shift; cmd_agent "${1:-}" ;;
+  upstream) shift; cmd_upstream "${1:-}" ;;
   allowed-words) if pii_enabled; then sync_allowed_words; fi ;;
-  *) echo "использование: pii-setup.sh host | agent <agent-id> | allowed-words" >&2; exit 2 ;;
+  *) echo "использование: pii-setup.sh host | agent <agent-id> | upstream <agent-id> | allowed-words" >&2; exit 2 ;;
 esac

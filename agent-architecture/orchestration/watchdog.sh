@@ -92,10 +92,8 @@ WATCHDOG_CHILD_PID=""
 # stop-agent. Без ловушки start-agent, который watchdog ждал в этот момент, переживал главный
 # процесс (KillMode=process) и поднимал агента после остановки юнита. Всё через `|| true`:
 # под set -e ненулевой код внутри ловушки — тот самый «самоубивающийся» watchdog.
-on_term() {
+kill_children() {
   local p k kids
-  trap - TERM INT
-  log "сигнал остановки — завершаю своих детей и выхожу (сессию снимает stop-agent)"
   # Внуков запоминаем заранее, а гасим ПОСЛЕ самого ребёнка: в обратном порядке start-agent, у
   # которого убили ожидаемый им процесс, успевал сделать следующий шаг — вплоть до создания
   # сессии; а после смерти ребёнка его дети уже не находятся по -P.
@@ -104,6 +102,11 @@ on_term() {
     kill -TERM "$p" 2>/dev/null || true
     for k in $kids; do kill -TERM "$k" 2>/dev/null || true; done
   done
+}
+on_term() {
+  trap - TERM INT
+  log "сигнал остановки — завершаю своих детей и выхожу (сессию снимает stop-agent)"
+  kill_children
   exit 0
 }
 trap on_term TERM INT
@@ -117,6 +120,9 @@ trap on_term TERM INT
 on_hup() {
   trap - HUP
   log "SIGHUP — харнес роя сменился, переподнимаю watchdog (exec, перечитываю swarm.env)"
+  # start-agent прежнего харнеса ждёт готовности до 90 с: переживи он exec — вмешался бы в
+  # сессию нового.
+  kill_children
   exec "$0" "$AGENT"
 }
 trap on_hup HUP

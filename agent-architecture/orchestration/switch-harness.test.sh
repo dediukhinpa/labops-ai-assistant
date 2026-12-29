@@ -5,39 +5,8 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"          # orchestration
 ROOT="$(cd "$HERE/.." && pwd)"                 # agent-architecture
 SWITCH="$HERE/switch-harness.sh"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-
-PASS=0; FAIL=0
-check() {
-  local name="$1"; shift
-  if "$@"; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL: $name" >&2; fi
-}
-eq() { [ "$1" = "$2" ] || { echo "  ожидалось '$2', получено '$1'" >&2; return 1; }; }
-harness_of() { sed -n 's/^HARNESS=//p' "$1/shared/swarm.env"; }
-
-# Пустой каркас лаборатории (для быстрых проверок аргументов).
-skel_lab() {
-  local lab="$TMP/lab-$1"
-  mkdir -p "$lab/shared" "$lab/developer/.claude/core" "$lab/vanessa/.claude/core"
-  printf 'HARNESS=%s\n' "${2:-claude}" > "$lab/shared/swarm.env"
-  printf '%s' "$lab"
-}
-# Уникальное имя тест-агента: НЕ "developer" — иначе реальный путь (pgrep watchdog.sh <agent>)
-# мог бы послать SIGHUP живому watchdog агента developer на хосте, где идёт тест.
-AG="swhprobe"
-# Лаборатория с ОДНИМ реально установленным claude-агентом (для прогонов перехода).
-real_lab() {
-  local lab="$TMP/real-$1" home="$TMP/home-$1"
-  mkdir -p "$lab/shared" "$home"
-  printf 'HARNESS=claude\n' > "$lab/shared/swarm.env"
-  env -i PATH="$PATH" HOME="$home" CLAUDE_LAB="$lab" NONINTERACTIVE=1 ENABLE_ALL=n CONFIRM=y \
-    AGENT_NAME="$AG" LANGUAGE=Russian COMMIT_LANGUAGE=English GITHUB_USERNAME=op \
-    MCP_HOST=127.0.0.1 AGENT_BEARER=bearer-x AGENT_SCOPES=decisions \
-    bash "$ROOT/agent-template/install.sh" >/dev/null 2>&1
-  echo 'ФАКТ-ПАМЯТИ-SW-4242' >> "$lab/$AG/.claude/core/USER.md"
-  printf '%s %s' "$lab" "$home"
-}
+# shellcheck source=lib/switch-harness-fixture.sh
+. "$HERE/lib/switch-harness-fixture.sh"
 run() { CLAUDE_LAB="$1" bash "$SWITCH" "${@:2}" >/dev/null 2>&1; }
 
 # 1-3. Разбор аргументов и no-op.
@@ -47,9 +16,12 @@ run "$lab";        check "без харнеса -> rc 1" eq "$?" "1"
 run "$lab" claude; check "claude→claude no-op -> rc 0" eq "$?" "0"
 
 # 4. dry-run ничего не меняет.
-lab="$(skel_lab 4)"
-CLAUDE_LAB="$lab" bash "$SWITCH" codex --dry-run >/dev/null 2>&1
+read -r lab home <<<"$(real_lab 4)"
+lab_sum() { (cd "$lab" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum); }
+before="$(lab_sum)"
+CLAUDE_LAB="$lab" HOME="$home" bash "$SWITCH" codex --dry-run >/dev/null 2>&1
 check "dry-run -> rc 0" eq "$?" "0"
+check "dry-run не изменил ни одного файла" eq "$(lab_sum)" "$before"
 check "dry-run не создал бэкап" eq "$(ls "$lab/shared/backups" 2>/dev/null | wc -l)" "0"
 check "dry-run не тронул swarm.env" eq "$(harness_of "$lab")" "claude"
 
@@ -96,8 +68,8 @@ check "реальный путь: память цела" \
 
 # 9. Откат возвращает то, чего нет в архиве: симлинк node_modules плагина и .git в рабочей папке.
 read -r lab home <<<"$(real_lab 9)"
-mkdir -p "$TMP/nm" "$lab/$AG/.claude/labops-tg-plugin/plugin" "$lab/$AG/.claude/work/.git"
-ln -s "$TMP/nm" "$lab/$AG/.claude/labops-tg-plugin/plugin/node_modules"
+mkdir -p "$TMP/nm" "$lab/$AG/.claude/work/.git"
+ln -sfn "$TMP/nm" "$lab/$AG/.claude/labops-tg-plugin/plugin/node_modules"
 echo 'ref: refs/heads/main' > "$lab/$AG/.claude/work/.git/HEAD"
 CLAUDE_LAB="$lab" HOME="$home" SKIP_LOGIN=1 SKIP_PII_PROXY=1 SKIP_RUNTIME_INSTALL=1 \
   SWITCH_UNITCTL=false bash "$SWITCH" codex >/dev/null 2>&1
@@ -115,6 +87,7 @@ env -i PATH="$PATH" HOME="$home" CLAUDE_LAB="$lab" NONINTERACTIVE=1 ENABLE_ALL=n
   AGENT_NAME="$OFF" LANGUAGE=Russian COMMIT_LANGUAGE=English GITHUB_USERNAME=op \
   MCP_HOST=127.0.0.1 AGENT_BEARER=bearer-x AGENT_SCOPES=decisions \
   bash "$ROOT/agent-template/install.sh" >/dev/null 2>&1
+give_plugin "$lab/$OFF/.claude"
 cat > "$TMP/sysctl-off" <<SH
 #!/usr/bin/env bash
 [ "\$1 \$2" = "is-enabled claude-agent-$OFF.service" ] && { echo disabled; exit 1; }
@@ -169,7 +142,7 @@ check "откат вернул upstream claude" \
   eq "$(sed -n 's/^PII_PROXY_UPSTREAM=//p' "$lab/$AG/.claude/secrets/pii-proxy.env")" \
   "https://api.anthropic.com"
 check "откат перезапустил прокси" \
-  eq "$(grep -c "try-restart labops-pii-proxy@$AG.service" "$TMP/pii-sysctl.log")" "1"
+  eq "$(tail -n 1 "$TMP/pii-sysctl.log")" "--user restart labops-pii-proxy@$AG.service"
 
 # 13. --agent: переводится только он; соседа не останавливают, его файлы и харнес роя прежние.
 NEIGH="swhneigh"
@@ -180,6 +153,7 @@ two_agents_lab() {   # <номер>
     AGENT_NAME="$NEIGH" LANGUAGE=Russian COMMIT_LANGUAGE=English GITHUB_USERNAME=op \
     MCP_HOST=127.0.0.1 AGENT_BEARER=bearer-x AGENT_SCOPES=decisions \
     bash "$ROOT/agent-template/install.sh" >/dev/null 2>&1
+  give_plugin "$lab/$NEIGH/.claude"
   printf '%s %s' "$lab" "$home"
 }
 tree_sum() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum); }

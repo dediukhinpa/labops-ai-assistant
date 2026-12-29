@@ -6,6 +6,8 @@
 # Куда: ~/.local/share/labops-codex/<версия>/ пользователя агентов и ссылка ~/.local/bin/codex.
 # НЕ в /usr/local/bin: общий для всех пользователей бинарь однажды уже зациклил рестарты роя
 # (watchdog сверяет бинарь с PATH systemd, 13.09.2026).
+# Чужую ~/.local/bin/codex (другая ссылка или обычный файл) не переписываем: ею пользуются
+# другие программы сервера. Рой тогда берёт копию из каталога версии (см. codex_bin).
 #
 # Версия закреплена: протокол app-server, на который опирается драйвер, меняется между
 # версиями. Новая версия — только вместе с прогоном драйвера против неё и новыми sha256.
@@ -58,18 +60,44 @@ codex_pinned_mismatch() {   # <bin>
   printf '%s\n' "${got:-неизвестна}"
 }
 
+# codex_link_is_ours <ссылка> — можно ли писать ~/.local/bin/codex: её нет или это ссылка прямо
+# в каталог установщика (в том числе битая). Цель берём из самой ссылки, без прохода по цепочке:
+# ссылка на чужую обёртку остаётся чужой, даже если та в итоге запускает нашу копию.
+codex_link_is_ours() {
+  local target root
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 0; fi
+  [ -L "$1" ] || return 1
+  target="$(readlink "$1")" || return 1
+  case "$target" in /*) ;; *) target="$(dirname "$1")/$target" ;; esac
+  target="$(realpath -ms "$target")" || return 1
+  root="$(realpath -ms "$(codex_install_root)")" || return 1
+  case "$target" in "$root"/*) return 0 ;; esac
+  return 1
+}
+
+# codex_publish_link <бинарь-версии> — обновить свою ссылку и напечатать путь, которым
+# пользоваться; при чужой ссылке — путь самой копии.
+codex_publish_link() {
+  local link="$HOME/.local/bin/codex"
+  if ! codex_link_is_ours "$link"; then
+    echo "codex: $link — не ссылка этой установки, не меняю; беру $1" >&2
+    printf '%s\n' "$1"
+    return 0
+  fi
+  mkdir -p "$HOME/.local/bin" && ln -sfn "$1" "$link" || return 1
+  printf '%s\n' "$link"
+}
+
 # codex_install_pinned — поставить закреплённую версию, если её ещё нет. Печатает путь к codex.
 # Коды: 0 — готово; 1 — не скачалось/не совпала сумма/платформа не поддерживается (причина в
 # stderr).
 codex_install_pinned() {
-  local target sum root dest tmp got link
+  local target sum root dest tmp got
   root="$(codex_install_root)"
   dest="$root/$CODEX_PINNED_VERSION"
-  link="$HOME/.local/bin/codex"
   if [ "$(codex_version_of "$dest/bin/codex")" = "$CODEX_PINNED_VERSION" ]; then
-    mkdir -p "$HOME/.local/bin" && ln -sfn "$dest/bin/codex" "$link"
-    printf '%s\n' "$link"
-    return 0
+    codex_publish_link "$dest/bin/codex"
+    return
   fi
   target="$(codex_package_target)" || {
     echo "codex: платформа $(uname -s)-$(uname -m) не поддерживается (нужен Linux x86_64 или aarch64)" >&2
@@ -100,6 +128,5 @@ codex_install_pinned() {
   # Каталог версии появляется целиком одним rename: прерванная установка не оставит полупакет.
   rm -rf "$dest"
   mv "$tmp/pkg" "$dest" && rm -rf "$tmp" || return 1
-  mkdir -p "$HOME/.local/bin" && ln -sfn "$dest/bin/codex" "$link" || return 1
-  printf '%s\n' "$link"
+  codex_publish_link "$dest/bin/codex"
 }
