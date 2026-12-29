@@ -71,6 +71,28 @@ RESUME_FLAG="${RESUME_FLAG:-$PII_CONTINUE_FLAG}"
 RESUME_ARGS=()
 [ -n "$RESUME_FLAG" ] && RESUME_ARGS=("$RESUME_FLAG")
 
+# Агенты, созданные до появления switchModelsOnFlag в шаблоне: settings.json после установки не
+# пересобирается, и без ключа CLI берёт настройку машины. Если там false, фильтр безопасности
+# ставит сессию на окно выбора модели, которого из Telegram не видно, и агент молчит. Дописываем
+# true, только когда ключа нет: явный false остаётся решением оператора. Сбой старту не мешает.
+if [ -f "$AGENT_WORKSPACE/settings.json" ]; then
+  python3 -I - "$AGENT_WORKSPACE/settings.json" <<'PY' \
+    || echo "session-exec: не удалось дописать switchModelsOnFlag в settings.json" >&2
+import json, os, shutil, sys
+path = os.path.realpath(sys.argv[1])
+with open(path, encoding="utf-8") as fh:
+    data = json.load(fh)
+if "switchModelsOnFlag" not in data:
+    data["switchModelsOnFlag"] = True
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    shutil.copymode(path, tmp)
+    os.replace(tmp, path)
+PY
+fi
+
 # Напрямую (pii-proxy не ответил на старте): та же настройка без ANTHROPIC_BASE_URL, иначе
 # claude ходил бы в мёртвый прокси. Копию пересобираем на каждом старте из settings.json, чтобы
 # хуки и модель не расходились с оригиналом; адрес из окружения тоже убираем. Через прокси
