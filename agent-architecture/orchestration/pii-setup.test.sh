@@ -231,4 +231,86 @@ allowed | grep -qx 'родригес' && fail "слова удалённого �
 allowed | grep -qx 'штурман' || fail "ручное слово потеряно при удалении агента"
 [ "$(stat -c %a "$envs")" = 600 ] || fail "env сервиса не 600"
 
+# 7. upstream: только адрес бэкенда в env-файле и рестарт работающего юнита.
+UP="$TMP/up"; mkdir -p "$UP"
+cat > "$UP/systemctl" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$UP/systemctl.log"
+case "\$2" in
+  is-active) [ -e "$UP/active" ] ;;
+  restart) [ ! -e "$UP/restart-fails" ] ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$UP/systemctl"
+upstream() {   # <agent> [VAR=значение...]
+  local a="$1"; shift
+  : > "$UP/systemctl.log"
+  env PII_SYSTEMCTL="$UP/systemctl" PII_HEALTH_WAIT_SEC=1 "$@" \
+    bash "$HERE/pii-setup.sh" upstream "$a" 2>&1
+}
+upenv="$CLAUDE_LAB/alpha/.claude/secrets/pii-proxy.env"
+settings="$CLAUDE_LAB/alpha/.claude/settings.json"
+# Прокси у агента намеренно выключен в settings.json: команда не должна включить его обратно.
+python3 - "$settings" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["env"].pop("ANTHROPIC_BASE_URL")
+json.dump(d, open(sys.argv[1], "w"), indent=2)
+PY
+cp "$settings" "$UP/settings.before"
+# Ни токена сервиса, ни кода прокси команда не требует и не создаёт.
+rm -rf "$TMP/runtime/pii-proxy"
+mv "$TMP/cfg" "$TMP/cfg.saved"
+
+# Всё уже на месте: ни правки, ни systemctl.
+cp "$upenv" "$UP/env.before"
+upstream alpha >/dev/null || fail "upstream без изменений упал"
+cmp -s "$upenv" "$UP/env.before" || fail "upstream изменил env без нужды"
+[ ! -s "$UP/systemctl.log" ] || fail "upstream без изменений позвал systemctl"
+
+# Агент переведён на codex, юнит активен: одна строка, рестарт, предупреждение о /health.
+# Порт заведомо пустой.
+sed -i 's/^PII_PROXY_PORT=.*/PII_PROXY_PORT=47751/' "$upenv"
+cp "$upenv" "$UP/env.before"
+echo "HARNESS_AGENT_ALPHA=codex" > "$CLAUDE_LAB/shared/swarm.env"
+: > "$UP/active"
+out="$(upstream alpha SKIP_PII_PROXY=1 PII_SKIP_BUILD=0)" || { echo "$out"; fail "upstream упал"; }
+grep -qx 'PII_PROXY_UPSTREAM=https://chatgpt.com' "$upenv" || fail "upstream не сменён на codex"
+[ "$(diff "$UP/env.before" "$upenv" | grep -c '^>')" = 1 ] || fail "upstream изменил лишнее"
+grep -qx -- '--user restart labops-pii-proxy@alpha.service' "$UP/systemctl.log" \
+  || fail "upstream не перезапустил активный прокси"
+echo "$out" | grep -q '/health не ответил' || fail "нет предупреждения о /health"
+grep -qE 'enable|daemon-reload|show-environment' "$UP/systemctl.log" \
+  && fail "upstream ставил юниты"
+cmp -s "$settings" "$UP/settings.before" || fail "upstream тронул settings.json"
+[ ! -e "$TMP/runtime/pii-proxy" ] || fail "upstream копировал код прокси"
+[ ! -e "$TMP/cfg" ] || fail "upstream создал конфиг сервиса"
+
+# Обратно на claude при остановленном юните: адрес меняется, рестарта нет.
+rm -f "$CLAUDE_LAB/shared/swarm.env" "$UP/active"
+upstream alpha >/dev/null || fail "upstream при остановленном юните упал"
+grep -qx 'PII_PROXY_UPSTREAM=https://api.anthropic.com' "$upenv" || fail "адрес не вернулся"
+grep -q ' restart ' "$UP/systemctl.log" && fail "рестарт остановленного юнита"
+
+# Рестарт не удался: код 1.
+echo "HARNESS_AGENT_ALPHA=codex" > "$CLAUDE_LAB/shared/swarm.env"
+: > "$UP/active"; : > "$UP/restart-fails"
+upstream alpha >/dev/null; [ "$?" = 1 ] || fail "неудачный рестарт — не код 1"
+rm -f "$UP/restart-fails"
+
+# Свой адрес оператора остаётся, с предупреждением.
+sed -i 's|^PII_PROXY_UPSTREAM=.*|PII_PROXY_UPSTREAM=https://gw.example|' "$upenv"
+out="$(upstream alpha)" || fail "upstream со своим адресом упал"
+grep -qx 'PII_PROXY_UPSTREAM=https://gw.example' "$upenv" || fail "upstream переписал свой адрес"
+echo "$out" | grep -q 'нестандартный' || fail "нет предупреждения о своём адресе"
+grep -q ' restart ' "$UP/systemctl.log" && fail "рестарт при своём адресе"
+
+# Нет env-файла: тихо 0, ничего не создаётся.
+out="$(upstream nobody)" || fail "upstream без env-файла упал"
+[ -z "$out" ] && [ ! -s "$UP/systemctl.log" ] && [ ! -e "$CLAUDE_LAB/nobody" ] \
+  || fail "upstream без env-файла не тихий"
+rm -f "$CLAUDE_LAB/shared/swarm.env"
+mv "$TMP/cfg.saved" "$TMP/cfg"
+
 echo "OK: pii-setup.test.sh"
