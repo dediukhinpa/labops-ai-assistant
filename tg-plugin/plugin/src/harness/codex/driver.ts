@@ -363,8 +363,8 @@ export function asyncQuestionsOf(item: Record<string, unknown>): AsyncUserInputQ
  * заголовок и варианты списком. Оператор отвечает обычным сообщением. Используется и для
  * синхронного request_user_input, и для асинхронного request_user_input_async.
  *
- * Модель часто пересказывает вопросы с вариантами в самом тексте: тогда уходит что-то одно, иначе
- * человек видит вопрос дважды.
+ * Модель часто пересказывает вопросы с вариантами в самом тексте: тогда уходит только текст,
+ * иначе человек видит вопрос дважды.
  *
  * @param lead Ведущий текст (у async — текст самого сообщения агента; у sync — пусто).
  * @param questions Вопросы: заголовок и необязательные варианты.
@@ -383,7 +383,7 @@ export function questionsToText(
   }
   const list = parts.join('\n')
   if (head === '') return list
-  if (repeatsQuestions(head, questions)) return bareLines(head).join(' ') === bareLines(list).join(' ') ? list : head
+  if (repeatsQuestions(head, questions)) return head
   return list === '' ? head : `${head}\n${list}`
 }
 
@@ -394,16 +394,22 @@ function bareLines(text: string): string[] {
 
 /**
  * Есть ли в тексте уже всё: каждый заголовок и каждый вариант отдельной строкой. Вариант внутри
- * фразы не считается («да» нашлось бы и в «когда»), лучше повторить, чем потерять.
+ * фразы не считается («да» нашлось бы и в «когда»), а одна строка — один вариант: у двух вопросов
+ * «Да/Нет» нужны два списка. Лучше повторить, чем потерять.
  */
 function repeatsQuestions(
   text: string,
   questions: ReadonlyArray<{ title: string; options: readonly string[] | null }>,
 ): boolean {
-  const lines = new Set(bareLines(text))
+  const lines = bareLines(text)
+  const takeLine = (option: string): boolean => {
+    const at = lines.indexOf(normalizeForDedup(option))
+    if (at >= 0) lines.splice(at, 1)
+    return at >= 0
+  }
   const flat = normalizeForDedup(text)
   return questions.every(q =>
-    flat.includes(normalizeForDedup(q.title)) && (q.options ?? []).every(o => lines.has(normalizeForDedup(o))))
+    flat.includes(normalizeForDedup(q.title)) && (q.options ?? []).every(takeLine))
 }
 
 /** Ответ на request_user_input: id вопроса → выбранные варианты/текст. */
