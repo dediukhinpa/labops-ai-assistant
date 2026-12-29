@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -505,6 +506,32 @@ class RouterClientTest(unittest.TestCase):
         with self.assertRaises(OSError):
             client._request("POST", b"{}", {})
 
+
+
+class SseReplyTest(unittest.TestCase):
+    """Ответ доски делится на строки только по CR, LF и CRLF."""
+
+    def _board(self, title: str, end: str = "\n") -> list[str]:
+        """Id задач доски из ответа SSE, где у первой задачи название title."""
+        tasks = [{"id": "1", "title": title}, {"id": "2", "title": "обычная"}]
+        data = json.dumps(
+            {"jsonrpc": "2.0", "id": 2, "result": {"structuredContent": {"result": tasks}}},
+            ensure_ascii=False,
+        )
+        reply = end.join(["event: message", f"data: {data}", "", ""])
+        client = RouterClient("http://127.0.0.1:1/mcp", lambda: "x")
+        with mock.patch.object(client, "_request", return_value=(200, reply, "sid")):
+            return [task["id"] for task in client.board_tasks("carmella")]
+
+    def test_unicode_separator_does_not_empty_the_board(self) -> None:
+        for char in ("\u2028", "\u2029", "\u0085"):
+            with self.subTest(char=ascii(char)):
+                self.assertEqual(self._board(f"до{char}после"), ["1", "2"])
+
+    def test_all_sse_line_ends(self) -> None:
+        for end in ("\n", "\r\n", "\r"):
+            with self.subTest(end=ascii(end)):
+                self.assertEqual(self._board("обычная", end), ["1", "2"])
 
 
 class TmuxPaneTest(unittest.TestCase):
