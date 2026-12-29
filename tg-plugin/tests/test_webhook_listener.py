@@ -21,6 +21,7 @@ import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LISTENER_PATH = REPO_ROOT / "webhook-listener" / "listener.py"
@@ -468,6 +469,58 @@ class EnrichmentSortKeyTest(unittest.TestCase):
             self.assertIsNotNone(result)
             self.assertEqual(result["task_id"], "new-10")
             self.assertEqual(result["title"], "new")
+
+
+class PendingReplyLinesTest(unittest.TestCase):
+    """Ответ SSE делится на строки только по CR, LF и CRLF."""
+
+    def _fetch(self, raw_reply: str) -> dict | None:
+        """Вызвать _fetch_pending_task с готовым текстом ответа вместо сети."""
+        response = mock.AsyncMock(status=200)
+        response.text.return_value = raw_reply
+        session = mock.MagicMock()
+        session.post.return_value.__aenter__ = mock.AsyncMock(return_value=response)
+        fake_aiohttp = mock.MagicMock()
+        fake_aiohttp.ClientSession.return_value.__aenter__ = mock.AsyncMock(return_value=session)
+        with tempfile.TemporaryDirectory() as raw:
+            module = _load_listener(Path(raw))
+            module.SECOND_BRAIN_AGENT_ROUTER_URL = "https://example.invalid/agent_router/mcp"
+            module.SECOND_BRAIN_TOKEN_PATH = Path(raw) / "second_brain.token"
+            module.SECOND_BRAIN_TOKEN_PATH.write_text("t\n", encoding="utf-8")
+            with mock.patch.dict(sys.modules, {"aiohttp": fake_aiohttp}):
+                return asyncio.run(module._fetch_pending_task("testagent"))
+
+    def _reply(self, body: str, end: str) -> str:
+        """Ответ SSE с двумя доставками; body — у старой, новая обычная."""
+        deliveries = [
+            {"id": 1, "payload": {"task_id": "old", "title": "old", "body": body}},
+            {"id": 2, "payload": {"task_id": "new", "title": "new", "body": "обычная"}},
+        ]
+        data = json.dumps(
+            {"result": {"structuredContent": {"result": deliveries}}}, ensure_ascii=False
+        )
+        return end.join([": ping", "event: message", f"data: {data}", "", ""])
+
+    def test_unicode_separators_do_not_split_json(self) -> None:
+        for char in ("\u2028", "\u2029", "\u0085"):
+            with self.subTest(char=ascii(char)):
+                result = self._fetch(self._reply(f"до{char}после", "\n"))
+                self.assertIsNotNone(result)
+                self.assertEqual(result["task_id"], "new")
+
+    def test_body_with_separator_is_kept(self) -> None:
+        data = {"result": {"structuredContent": {"result": [
+            {"id": 1, "payload": {"task_id": "t", "body": "до\u2028после"}}]}}}
+        result = self._fetch(f"data: {json.dumps(data, ensure_ascii=False)}\n\n")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["body"], "до\u2028после")
+
+    def test_all_sse_line_ends(self) -> None:
+        for end in ("\n", "\r\n", "\r"):
+            with self.subTest(end=ascii(end)):
+                result = self._fetch(self._reply("обычная", end))
+                self.assertIsNotNone(result)
+                self.assertEqual(result["task_id"], "new")
 
 
 class EnrichmentWritebackTest(unittest.TestCase):

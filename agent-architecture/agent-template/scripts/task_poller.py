@@ -152,6 +152,10 @@ class BearerCache:
         return ""
 
 
+# Концы строк SSE. splitlines() режет ещё и по U+0085/U+2028/U+2029, а внутри JSON это обычные
+# символы: из-за одной такой задачи вся доска выглядела пустой.
+SSE_LINE_END = re.compile(r"\r\n|\r|\n")
+
 AGENT_ENV_BEARER_RE = re.compile(r"""^(?:export\s+)?AGENT_BEARER=(["']?)(.*)\1\s*$""")
 CODEX_INBOX_DIR = Path("state") / "codex-inbox"
 ROUTER_URL_VAR = "SECOND_BRAIN_MEMORY_ROUTER_URL"
@@ -513,7 +517,7 @@ class RouterClient:
         """Разобрать ответ: обычный JSON или последний кадр SSE."""
         text = payload
         if "data:" in text:
-            for line in text.splitlines():
+            for line in SSE_LINE_END.split(payload):
                 if line.startswith("data:"):
                     text = line[len("data:"):].strip()
         try:
