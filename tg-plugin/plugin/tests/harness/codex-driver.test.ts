@@ -624,6 +624,34 @@ describe('асинхронный вопрос (request_user_input_async)', () =>
     expect(driver.busy).toBe(true)
   })
 
+  test('текст сообщения сам повторяет вопрос с вариантами — в чат уходит один раз', async () => {
+    const { driver, server, rec } = setup()
+    await driver.start()
+    await driver.deliver(msg('42', 'создай агента'))
+    await tick()
+    const question = asyncQuestion('call_962', 'Как назвать агента?', ['Дизайнер', 'Арт-директор'])
+    const item = question.item as Record<string, unknown>
+    item.text = 'Как назвать агента?\n- Дизайнер\n- Арт-директор'
+    server.notify('item/completed', question)
+    await tick()
+    expect(rec.finals).toEqual([{ chatId: '42', text: 'Как назвать агента?\n• Дизайнер\n• Арт-директор' }])
+  })
+
+  test('вступление, которого нет в вопросе, сохраняется', async () => {
+    const { driver, server, rec } = setup()
+    await driver.start()
+    await driver.deliver(msg('42', 'создай агента'))
+    await tick()
+    const question = asyncQuestion('call_963', 'Как назвать агента?', ['Дизайнер', 'Арт-директор'])
+    const item = question.item as Record<string, unknown>
+    item.text = 'Папка готова. Как назвать агента?\n1. Дизайнер\n2. Арт-директор'
+    server.notify('item/completed', question)
+    await tick()
+    expect(rec.finals).toEqual([
+      { chatId: '42', text: 'Папка готова. Как назвать агента?\n1. Дизайнер\n2. Арт-директор' },
+    ])
+  })
+
   test('ответ на async-вопрос — обычное сообщение, начинает новый ход (без answer_to)', async () => {
     const { driver, server, rec } = setup()
     await driver.start()
