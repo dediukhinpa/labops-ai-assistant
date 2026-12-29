@@ -29,9 +29,17 @@ codex_shared_home() {
   printf '%s/shared/codex' "${CLAUDE_LAB:-$HOME/.claude-lab}"
 }
 
-# Путь к бинарю codex: CODEX_BIN, затем закреплённая установщиком копия, затем PATH.
+# Путь к бинарю codex: CODEX_BIN, закреплённая копия установщика, ~/.local/bin/codex, PATH.
+# Копия раньше ссылки: ~/.local/bin/codex может быть чужой и другой версии.
 codex_bin() {
+  local pinned self="${BASH_SOURCE[0]}"
   if [ -n "${CODEX_BIN:-}" ] && [ -x "$CODEX_BIN" ]; then printf '%s\n' "$CODEX_BIN"; return 0; fi
+  # Версию знает только установщик; подключаем лениво, как agents.sh в codex_state_root.
+  # shellcheck source=codex-install.sh
+  command -v codex_install_root >/dev/null 2>&1 \
+    || . "${self%/*}/codex-install.sh"   # без dirname: PATH может быть урезан
+  pinned="$(codex_install_root)/$CODEX_PINNED_VERSION/bin/codex"
+  if [ -x "$pinned" ]; then printf '%s\n' "$pinned"; return 0; fi
   if [ -x "$HOME/.local/bin/codex" ]; then printf '%s\n' "$HOME/.local/bin/codex"; return 0; fi
   command -v codex 2>/dev/null || return 1
 }

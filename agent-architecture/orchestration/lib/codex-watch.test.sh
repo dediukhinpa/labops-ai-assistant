@@ -5,6 +5,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 export CLAUDE_LAB="$TMP/lab"
+# Свой HOME: codex_bin смотрит в ~/.local — настоящие копии на машине не должны влиять.
+export HOME="$TMP/userhome"
 # shellcheck source=codex-watch.sh
 . "$HERE/codex-watch.sh"
 
@@ -60,6 +62,24 @@ due() { if codex_auth_check_due "$1" "$2"; then echo y; else echo n; fi; }
 eq "$(due 1 10)$(due 2 10)$(due 10 10)$(due 11 10)$(due 21 10)" "ynnyy" "проверка входа раз в 10 проходов"
 eq "$(due 1 1)$(due 2 1)$(due 3 1)" "yyy" "N=1 — каждый проход"
 eq "$(due 1 0)$(due 2 0)" "yy" "N=0 — как каждый проход, без деления на ноль"
+
+# Порядок поиска без CODEX_BIN: закреплённая копия, ~/.local/bin/codex, PATH.
+. "$HERE/codex-install.sh"
+PINNED="$(codex_install_root)/$CODEX_PINNED_VERSION/bin/codex"
+mkdir -p "$(dirname "$PINNED")" "$HOME/.local/bin" "$TMP/pathbin"
+for f in "$PINNED" "$HOME/.local/bin/codex" "$TMP/pathbin/codex"; do
+  cp "$TMP/codex" "$f"
+done
+found() { (unset CODEX_BIN; PATH="$TMP/pathbin:$PATH" codex_bin); }
+eq "$(found)" "$PINNED" "закреплённая копия главнее чужой ~/.local/bin/codex"
+eq "$(PATH="$TMP/pathbin:$PATH" codex_bin)" "$TMP/codex" "CODEX_BIN главнее копии"
+# Без заранее подключённого установщика версия берётся из него лениво.
+eq "$(env -u CODEX_BIN bash -c 'set -u; . "$1"; codex_bin' _ "$HERE/codex-watch.sh")" \
+  "$PINNED" "ленивое подключение codex-install.sh"
+rm "$PINNED"
+eq "$(found)" "$HOME/.local/bin/codex" "копии нет — ~/.local/bin/codex"
+rm "$HOME/.local/bin/codex"
+eq "$(found)" "$TMP/pathbin/codex" "нет и её — PATH"
 
 HB="$TMP/hb"
 codex_heartbeat_stale "$HB" 60; eq "$?" 0 "нет heartbeat = устарел"

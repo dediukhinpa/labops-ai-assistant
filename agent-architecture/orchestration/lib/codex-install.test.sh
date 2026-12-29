@@ -70,5 +70,46 @@ eq "$(codex_pinned_mismatch "$TMP/vers/old")" "0.1.0" "другая версия
 codex_pinned_mismatch "$TMP/vers/old" >/dev/null; eq "$?" 0 "другая версия — расхождение"
 eq "$(codex_pinned_mismatch "$TMP/vers/broken")" "неизвестна" "версию не узнать — расхождение"
 
+# 7. Чужая ~/.local/bin/codex не переписывается (на сервере ею пользуются другие программы):
+# печатается путь закреплённой копии. Своя ссылка, в том числе битая, обновляется.
+CODEX_RELEASE_BASE="file://$TMP/rel"
+mkdir -p "$REL" "$TMP/foreign" "$HOME/.local/bin"
+make_pkg "$CODEX_PINNED_VERSION" "$REL/codex-package-$TARGET.tar.gz"
+GOOD_SUM="$(sha256sum "$REL/codex-package-$TARGET.tar.gz" | cut -d' ' -f1)"
+CODEX_SHA256_X86_64="$GOOD_SUM"; CODEX_SHA256_AARCH64="$GOOD_SUM"
+LINK="$HOME/.local/bin/codex"
+PINNED="$(codex_install_root)/$CODEX_PINNED_VERSION/bin/codex"
+printf '#!/usr/bin/env bash\necho "codex-cli 0.163.0"\n' > "$TMP/foreign/codex"
+chmod +x "$TMP/foreign/codex"
+
+ln -sfn "$TMP/foreign/codex" "$LINK"
+rm -rf "$(codex_install_root)"
+out="$(codex_install_pinned 2>"$TMP/err")"; eq "$?" 0 "чужая ссылка: свежая установка"
+eq "$out" "$PINNED" "чужая ссылка: путь копии после установки"
+eq "$(readlink "$LINK")" "$TMP/foreign/codex" "чужая ссылка цела после установки"
+grep -qF "$LINK" "$TMP/err"; eq "$?" 0 "о чужой ссылке сказано в stderr"
+out="$(codex_install_pinned 2>/dev/null)"; eq "$out" "$PINNED" "чужая ссылка: повтор"
+eq "$(readlink "$LINK")" "$TMP/foreign/codex" "чужая ссылка цела после повтора"
+
+ln -sfn "$TMP/foreign/нет" "$LINK"
+codex_install_pinned >/dev/null 2>&1
+eq "$(readlink "$LINK")" "$TMP/foreign/нет" "чужая битая ссылка цела"
+
+ln -sfn "$(codex_install_root)/../other/codex" "$LINK"
+codex_install_pinned >/dev/null 2>&1
+eq "$(readlink "$LINK")" "$(codex_install_root)/../other/codex" "выход из каталога через .. — чужая"
+
+rm -f "$LINK"; cp "$TMP/foreign/codex" "$LINK"
+out="$(codex_install_pinned 2>/dev/null)"; eq "$out" "$PINNED" "обычный файл: путь копии"
+[ -f "$LINK" ] && [ ! -L "$LINK" ] && cmp -s "$LINK" "$TMP/foreign/codex"
+eq "$?" 0 "обычный файл не тронут"
+
+ln -sfn "$(codex_install_root)/0.0.1/bin/codex" "$LINK"
+out="$(codex_install_pinned 2>/dev/null)"; eq "$out" "$LINK" "своя битая: путь ссылки"
+eq "$(readlink "$LINK")" "$PINNED" "своя битая ссылка обновлена"
+rm -f "$LINK"
+out="$(codex_install_pinned 2>/dev/null)"; eq "$out" "$LINK" "ссылки нет: путь ссылки"
+eq "$(readlink "$LINK")" "$PINNED" "ссылка создана"
+
 echo "codex-install.test.sh: $pass ok, $fail fail"
 [ "$fail" -eq 0 ]
