@@ -45,6 +45,8 @@ export interface ChoiceDialog {
   readonly options: readonly ChoiceOption[]
   /** Номер пункта, на котором сейчас стоит «❯». */
   readonly selected: number
+  /** Найдена ли верхняя граница окна; без неё в `body` может быть чужая переписка. */
+  readonly bounded: boolean
   /** Отпечаток окна: одно и то же окно на разных опросах даёт тот же отпечаток. */
   readonly fingerprint: string
 }
@@ -63,8 +65,10 @@ export interface SafeguardPause {
 const SELECTED_OPTION_RE = /^\s*❯\s*(\d{1,2})\.\s+(\S.*?)\s*$/
 // Любой пункт, выбранный или нет.
 const OPTION_RE = /^\s*(?:❯\s*)?(\d{1,2})\.\s+(\S.*?)\s*$/
-// Горизонтальная линия, которой Claude Code отделяет окно и поле ввода.
-const RULE_RE = /^\s*[─━]{3,}/
+// Горизонтальная линия, которой Claude Code отделяет окно и поле ввода. «▔» — верх окна
+// «Switch model?» (ручной /model): пока его здесь не было, текстом окна считался весь экран
+// над ним, и 29.12.2026 кусок переписки оператора ушёл второму пользователю бота.
+const RULE_RE = /^\s*[─━▔]{3,}/
 // Строка режима под полем ввода: если она ниже «❯», это поле ввода, не окно.
 const STATUS_LINE_RE = /bypass permissions|shift\+tab to cycle/
 // Сколько строк-продолжений может стоять между соседними пунктами.
@@ -159,7 +163,7 @@ export function parseChoiceDialog(pane: string): ChoiceDialog | null {
   const firstIdx = found.get(1) ?? markerIdx
   const body = lines.slice(ruleIdx + 1, firstIdx).map((l) => l.trim()).filter((l) => l.length > 0)
   const fingerprint = JSON.stringify([body, options.map((o) => o.label)])
-  return { body, options, selected, fingerprint }
+  return { body, options, selected, bounded: ruleIdx >= 0, fingerprint }
 }
 
 // Пауза по фильтру: «<модель>'s safeguards flagged this session» + «Switch to <модель>».
@@ -278,6 +282,8 @@ const DEFAULT_SETTLE_MS = 1500
 // Цифрой выбираются только пункты 1–9: «1» в окне из 12 пунктов уже выбрало бы первый.
 const MAX_KEY_OPTIONS = 9
 const MAX_BODY_CHARS = 1500
+// Вместо текста окна, у которого не нашлась верхняя граница.
+const UNBOUNDED_BODY = '(Текст окна не удалось отделить от переписки, он виден только в tmux.)'
 const MAX_BUTTON_CHARS = 60
 
 interface PendingMessage {
@@ -303,7 +309,9 @@ function truncate(text: string, max: number): string {
 }
 
 function dialogText(dialog: ChoiceDialog, header: string, footer: string): string {
-  const body = truncate(dialog.body.join('\n'), MAX_BODY_CHARS)
+  // Без верхней границы текст окна не отличить от переписки над ним — на экран агента
+  // попадают чужие данные, поэтому наружу идут только пункты.
+  const body = dialog.bounded ? truncate(dialog.body.join('\n'), MAX_BODY_CHARS) : UNBOUNDED_BODY
   const options = dialog.options.map((o) => `${o.n}. ${o.label}`).join('\n')
   return [header, '', body, '', options, '', footer].join('\n')
 }

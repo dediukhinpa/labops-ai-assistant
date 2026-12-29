@@ -52,6 +52,21 @@ const GENERIC_DIALOG = [
   '  Enter to confirm · Esc to cancel',
 ].join('\n')
 
+// Окно ручного /model 29.12.2026: верх окна — «▔», над ним переписка оператора.
+const PRIVATE_LINE = '● Ответил оператору: сумма выплаты 1 234 567'
+const SWITCH_MODEL_BODY = [
+  '  Switch model?',
+  '  Your next response will be slower and use more tokens',
+  '',
+  '  ❯ 1. Yes, switch to Opus 5.6',
+  '    2. No, go back',
+  '',
+  '  enter to confirm · esc to cancel',
+].join('\n')
+const SWITCH_MODEL = [PRIVATE_LINE, '', '▔'.repeat(80), SWITCH_MODEL_BODY].join('\n')
+// То же окно с неизвестной рамкой: где кончается переписка, определить нельзя.
+const UNKNOWN_BORDER = [PRIVATE_LINE, '', '░'.repeat(80), SWITCH_MODEL_BODY].join('\n')
+
 const IDLE = '────────\n❯ \n────────\n  ⏵⏵ bypass permissions on'
 // Оператор набрал нумерованный текст прямо в поле ввода — это не окно.
 const TYPED_NUMBERED = [
@@ -92,6 +107,16 @@ describe('parseChoiceDialog', () => {
     expect(d?.options.length).toBe(3)
     expect(d?.selected).toBe(2)
     expect(d?.body).toEqual(['Usage limit reached'])
+  })
+
+  test('верх окна «▔»: переписка над ним в текст окна не попадает', () => {
+    const d = parseChoiceDialog(SWITCH_MODEL)
+    expect(d?.bounded).toBe(true)
+    expect(d?.body).toEqual([
+      'Switch model?',
+      'Your next response will be slower and use more tokens',
+    ])
+    expect(d?.options.map((o) => o.label)).toEqual(['Yes, switch to Opus 5.6', 'No, go back'])
   })
 
   test('поле ввода — не окно, даже с набранным «1. …»', () => {
@@ -214,6 +239,32 @@ function callback(data: string, fromUserId = OPERATOR) {
     },
   }
 }
+
+describe('relay: переписка с экрана не уходит в Telegram', () => {
+  test('окно «Switch model?» уходит без текста над ним', async () => {
+    const h = harness({ initial: SWITCH_MODEL })
+    await h.relay.tick()
+    await h.relay.tick()
+    expect(h.sent.length).toBe(1)
+    expect(h.sent[0]?.text).toContain('Switch model?')
+    expect(h.sent[0]?.text).not.toContain('1 234 567')
+  })
+
+  test('граница не найдена — только пункты, и в сообщении, и в его правке', async () => {
+    const h = harness({ initial: UNKNOWN_BORDER })
+    await h.relay.tick()
+    await h.relay.tick()
+    expect(h.sent.length).toBe(1)
+    expect(h.sent[0]?.text).toContain('1. Yes, switch to Opus 5.6')
+    expect(h.sent[0]?.buttons.length).toBe(2)
+    h.setScreen(IDLE)
+    await h.relay.tick()
+    expect(h.edits.length).toBe(1)
+    for (const text of [...h.sent.map((m) => m.text), ...h.edits]) {
+      expect(text).not.toContain('1 234 567')
+    }
+  })
+})
 
 describe('relay: пауза по фильтру безопасности', () => {
   test('после двух опросов сам жмёт «Switch to» и сообщает оператору', async () => {
