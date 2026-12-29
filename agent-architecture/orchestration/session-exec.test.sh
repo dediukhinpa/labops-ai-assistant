@@ -68,6 +68,25 @@ run X=1
 grep -q '^BRIDGE_ENV=1$' "$TMP/out.log" || fail "без .mcp.json: нет метки"
 mv "$WS/.mcp.json.bak" "$WS/.mcp.json"
 
+# 4a. switchModelsOnFlag: нет ключа — дописан true, остальное и права целы; явный false не трогаем;
+# битый settings.json не меняется и старту не мешает.
+SETTINGS="$WS/settings.json"
+printf '{"model":"m","env":{"A":"б"}}' > "$SETTINGS"; chmod 600 "$SETTINGS"
+run X=1
+python3 - "$SETTINGS" <<'PY' || fail "switchModelsOnFlag не дописан или потеряны другие ключи"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data == {"model": "m", "env": {"A": "б"}, "switchModelsOnFlag": True}, data
+PY
+[ "$(stat -c %a "$SETTINGS")" = 600 ] || fail "права settings.json изменились"
+for content in '{"switchModelsOnFlag": false}' '{битый'; do
+  printf '%s' "$content" > "$SETTINGS"
+  run X=1
+  [ -f "$TMP/out.log" ] || fail "claude не запущен при settings.json: $content"
+  [ "$(cat "$SETTINGS")" = "$content" ] || fail "settings.json не должен был измениться: $content"
+done
+echo '{}' > "$SETTINGS"
+
 # 5. Сбой сборки JSON (python3 падает) — запуск как раньше, без метки.
 printf '#!/usr/bin/env bash\nexit 1\n' > "$TMP/bin/python3"; chmod +x "$TMP/bin/python3"
 run X=1
