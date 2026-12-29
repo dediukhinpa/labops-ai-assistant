@@ -5,7 +5,9 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 D="$(mktemp -d)"
-unset TMUX TMUX_PANE
+# shellcheck source=tmux-test-isolation.sh
+. "$(dirname "$0")/tmux-test-isolation.sh"
+tmux_test_isolate "$D"
 export HOME="$D/home" CLAUDE_LAB="$D/lab" PYTHONDONTWRITEBYTECODE=1
 export HARNESS_READY_POLL_SEC=0.2 D
 SOCK="$D/sock"

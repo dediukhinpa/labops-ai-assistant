@@ -46,7 +46,7 @@ check "защитный хук: swarm.env прежний" eq "$(harness_of "$lab
 sw "$lab" "$home" true codex --dry-run
 check "защитный хук: dry-run тоже отказывает" eq "$?" "1"
 # Хук перенесён, но владелец его не подтвердил (терминала нет, флага нет) — тоже отказ.
-cmd="python3 -I $home/zz/my-guard.py --codex"
+cmd="python3 -I $home/zz/my-guard.py --token=ZZSECRET --codex"
 chan "$lab" "CODEX_REQUIRED_HOOK=\"$cmd\""
 mkdir -p "$lab/$AG/.codex"
 jq -n --arg c "$cmd" '{hooks:{PreToolUse:[{matcher:"",hooks:[{type:"command",command:$c}]}]}}' \

@@ -76,6 +76,9 @@ required = os.environ.get("HARNESS_REQUIRED_HOOK", "")
 SHELLS = {"bash", "sh", "dash", "zsh"}
 INTERPRETERS = SHELLS | {"python", "python3", "node", "bun", "env", "timeout", "nice", "exec"}
 INLINE_FLAGS = {"-c", "-m", "-e"}
+PLUGIN = os.path.join(workspace, "labops-tg-plugin", "plugin", ".claude")
+# Единственный аргумент, который перенос вправе добавить: режим вывода для Codex.
+CODEX_FLAG = "--codex"
 MATCH_ALL = (None, "", "*", ".*")
 SCRIPT_NAME = re.compile(r"^[\w.-]{1,64}\.(py|sh|js|ts|mjs|cjs|rb|pl)$")
 
@@ -106,9 +109,10 @@ def tokens_of(command):
 
 
 def script_of(command):
-    """Абсолютный путь скрипта, который запускает команда, или None."""
+    """Абсолютный путь скрипта и его аргументы (без --codex) или None."""
     interpreted = False
-    for word in tokens_of(command) or []:
+    words = tokens_of(command) or []
+    for index, word in enumerate(words):
         if re.match(r"^[A-Za-z_]\w*=", word):
             continue
         if os.path.basename(word) in INTERPRETERS:
@@ -120,7 +124,10 @@ def script_of(command):
             continue
         if interpreted and word.isdigit():
             continue
-        return os.path.realpath(word) if os.path.isabs(word) else None
+        if not os.path.isabs(word):
+            return None
+        rest = [arg for arg in words[index + 1:] if arg != CODEX_FLAG]
+        return os.path.realpath(word), rest
     return None
 
 
@@ -166,6 +173,9 @@ problems = []
 sources = (
     ("settings.json агента", os.path.join(workspace, "settings.json")),
     ("settings.local.json агента", os.path.join(workspace, "settings.local.json")),
+    # Рабочая папка сессии — папка плагина: её проектные настройки тоже действуют.
+    ("settings.json папки плагина", os.path.join(PLUGIN, "settings.json")),
+    ("settings.local.json папки плагина", os.path.join(PLUGIN, "settings.local.json")),
     ("~/.claude/settings.json", os.path.join(home, ".claude", "settings.json")),
     ("~/.claude/settings.local.json", os.path.join(home, ".claude", "settings.local.json")),
 )
@@ -206,7 +216,7 @@ for label, command in protective:
         todo = ("задайте в channel.env CODEX_REQUIRED_HOOK с запуском этого же скрипта и "
                 "добавьте ту же команду в .codex/hooks.json (PreToolUse, matcher «*»)")
     elif not same:
-        todo = ("CODEX_REQUIRED_HOOK запускает другой скрипт, а переносится только один "
+        todo = ("CODEX_REQUIRED_HOOK запускает другой скрипт или с другими аргументами, а переносится только один "
                 "защитный хук — объедините проверки в одном скрипте или уберите лишний хук")
     elif hooks_broken:
         todo = "файл .codex/hooks.json не читается или это не тот JSON — исправьте его"

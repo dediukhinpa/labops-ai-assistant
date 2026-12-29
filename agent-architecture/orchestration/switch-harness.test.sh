@@ -69,7 +69,7 @@ check "реальный путь: память цела" \
 # 9. Откат возвращает то, чего нет в архиве: симлинк node_modules плагина и .git в рабочей папке.
 read -r lab home <<<"$(real_lab 9)"
 mkdir -p "$TMP/nm" "$lab/$AG/.claude/work/.git"
-ln -s "$TMP/nm" "$lab/$AG/.claude/labops-tg-plugin/plugin/node_modules"
+ln -sfn "$TMP/nm" "$lab/$AG/.claude/labops-tg-plugin/plugin/node_modules"
 echo 'ref: refs/heads/main' > "$lab/$AG/.claude/work/.git/HEAD"
 CLAUDE_LAB="$lab" HOME="$home" SKIP_LOGIN=1 SKIP_PII_PROXY=1 SKIP_RUNTIME_INSTALL=1 \
   SWITCH_UNITCTL=false bash "$SWITCH" codex >/dev/null 2>&1

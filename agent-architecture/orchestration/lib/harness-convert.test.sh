@@ -103,6 +103,26 @@ check "порт: чужой провайдер не тронут" grep -q '127.0
 check "порт: прочее цело, права 600" \
   test "$(grep -c 'своя строка' "$TMP/c.toml")$(stat -c %a "$TMP/c.toml")" = 1600
 
+# --- адреса общей памяти в отложенном config.toml ---
+cat > "$TMP/b.toml" <<'EOF'
+[mcp_servers.second_brain-memory]
+url = "http://old:5001/mcp"
+bearer_token_env_var = "AGENT_BEARER"
+
+[mcp_servers.second_brain-memory_router]
+url = "http://old:5002/mcp"
+
+[mcp_servers.own]
+url = "http://own/mcp"
+EOF
+chmod 600 "$TMP/b.toml"
+echo 'export SECOND_BRAIN_MEMORY_URL="http://new:5001/mcp"' > "$TMP/b.env"
+check "память: правка прошла" _hc_sync_brain_urls "$TMP/b.toml" "$TMP/b.env"
+check "память: адрес из agent.env" grep -qx 'url = "http://new:5001/mcp"' "$TMP/b.toml"
+check "память: не заданный в agent.env не тронут" grep -qx 'url = "http://old:5002/mcp"' "$TMP/b.toml"
+check "память: чужой сервер не тронут" grep -qx 'url = "http://own/mcp"' "$TMP/b.toml"
+check "память: права 600" test "$(stat -c %a "$TMP/b.toml")" = 600
+
 # --- общие правила владельца ---
 export HOME="$TMP/home"; mkdir -p "$HOME/.claude/rules"
 CH="$TMP/ch"

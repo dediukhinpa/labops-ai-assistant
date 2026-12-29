@@ -101,6 +101,14 @@ _harness_aside() {
   mkdir -p "$(dirname "$target")" && cp -a "$1/$3" "$target"
 }
 
+# harness_modules_missing <agent> <repo_root> <план> — 0, если каналу агента не на чем запускаться:
+# своих node_modules нет, а обновление плагина их не принесёт.
+harness_modules_missing() {
+  local dest="${CLAUDE_LAB:-$HOME/.claude-lab}/$1/.claude/$HARNESS_PLUGIN_REL"
+  [ ! -d "$dest/node_modules/" ] || return 1
+  [ -z "$3" ] || [ ! -d "$2/tg-plugin/plugin/node_modules/" ]
+}
+
 harness_files_apply() {
   local agent="$1" repo="$2" aside="$3"
   local ws="${CLAUDE_LAB:-$HOME/.claude-lab}/$agent/.claude"
@@ -110,6 +118,15 @@ harness_files_apply() {
   plan="$(harness_files_plan "$agent" "$repo")" || rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
   mkdir -p "$aside" && chmod "$HARNESS_ASIDE_MODE" "$aside" || return 1
+  # Рабочие модули агента запоминаем: provision_plugin переставил бы ссылку на checkout, из
+  # которого идёт перевод, или снял бы её вовсе, если там модулей нет.
+  local modules="" link="$dest/node_modules"
+  if [ -d "$link/" ]; then
+    modules="$(readlink -f "$link")" || return 1
+    if [ ! -L "$ws/labops-tg-plugin" ] && [ ! -L "$dest" ] && [ -L "$link" ]; then
+      modules="$(readlink "$link")" || return 1
+    fi
+  fi
 
   # Ссылки вместо самого плагина снимаем: иначе правки ушли бы в чужой checkout.
   if [ -L "$ws/labops-tg-plugin" ]; then
@@ -133,7 +150,12 @@ harness_files_apply() {
     rm -f "$ws/$rel" || return 1
   done <<<"$plan"
   if [ "$provision" -eq 1 ]; then
-    provision_plugin "$repo/tg-plugin" "$ws" >&2 || return 1
+    provision_plugin "$repo/tg-plugin" "$ws" >&2 || rc=$?
+    # Собственный каталог модулей (не ссылку) provision_plugin не трогает.
+    if [ -n "$modules" ] && { [ -L "$link" ] || [ ! -e "$link" ]; }; then
+      ln -sfn "$modules" "$link" || return 1
+    fi
+    [ "$rc" -eq 0 ] || return 1
   fi
 
   while IFS=$'\t' read -r kind rel; do

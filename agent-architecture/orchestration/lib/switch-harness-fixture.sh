@@ -28,6 +28,8 @@ give_plugin() {   # <воркспейс>
   mkdir -p "$1/labops-tg-plugin"
   (cd "$REPO/tg-plugin" && tar --exclude=node_modules -cf - plugin) \
     | tar -xf - -C "$1/labops-tg-plugin"
+  mkdir -p "$TMP/modules/zz-dep"
+  ln -s "$TMP/modules" "$1/labops-tg-plugin/plugin/node_modules"
 }
 # real_lab <номер> [noplugin]
 # Лаборатория с ОДНИМ реально установленным claude-агентом (для прогонов перехода).

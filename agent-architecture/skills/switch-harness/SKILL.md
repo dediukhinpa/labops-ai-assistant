@@ -39,6 +39,7 @@ Useful variables: `PRIMARY_MODEL=<model>` (default is the target harness's own d
 
 The checks run before any agent is stopped, so a refusal changes nothing. Relay the reason and the exact command it prints. Do not add these flags on your own, each one is the operator's decision:
 
+- `--recover`: the previous switch was cut off (killed, reboot); this puts the agents back from the backup.
 - `--refresh-files`: the agent's plugin or scripts carry edits the repository does not have; they are replaced and kept in the backup.
 - `--keep-codex-identity`: keep a hand-written `AGENTS.src.md` instead of rebuilding it from `CLAUDE.md`.
 - `--trust-hook`: the operator has reviewed the protective hook ported to Codex.

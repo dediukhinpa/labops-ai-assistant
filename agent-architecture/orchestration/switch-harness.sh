@@ -27,6 +27,7 @@
 #   --refresh-files          перезаписать плагин и скрипты агента, даже если в них свои правки
 #                            (прежние файлы останутся в бэкапе)
 #   --trust-hook             ВЛАДЕЛЕЦ подтверждает защитный хук агента (CODEX_REQUIRED_HOOK)
+#   --recover                прошлый перевод оборвался (kill -9, перезагрузка): вернуть агентов
 #
 # Переменные:
 #   PRIMARY_MODEL=<модель>   модель для всех агентов после перехода (умолчание — дефолт
@@ -82,6 +83,7 @@ ONLY_AGENT=""
 KEEP_IDENTITY=0
 REFRESH_FILES=0
 TRUST_HOOK=0
+RECOVER=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     claude|codex) TARGET="$1" ;;
@@ -90,69 +92,109 @@ while [ "$#" -gt 0 ]; do
     --keep-codex-identity) KEEP_IDENTITY=1 ;;
     --refresh-files) REFRESH_FILES=1 ;;
     --trust-hook) TRUST_HOOK=1 ;;
+    --recover)    RECOVER=1 ;;
     -h|--help)    sed -n '2,/^set -euo/{/^#/p}' "$0"; exit 0 ;;
     *)            die "неизвестный аргумент: $1 (ожидается: claude|codex [--agent <id>] [--dry-run])" ;;
   esac
   shift
 done
-[ -n "$TARGET" ] || die "не указан целевой харнес: claude или codex"
-harness_is_known "$TARGET" || die "неизвестный харнес '$TARGET' (ожидается: $HARNESS_KNOWN)"
+if [ "$RECOVER" = "0" ]; then
+  [ -n "$TARGET" ] || die "не указан целевой харнес: claude или codex"
+  harness_is_known "$TARGET" || die "неизвестный харнес '$TARGET' (ожидается: $HARNESS_KNOWN)"
+fi
 
 if [ "$(id -u)" -eq 0 ]; then
   die "запусти от пользователя агентов, не от root (swarm.env лежит в его лаборатории)."
 fi
 
-# ── Предполётная проверка ─────────────────────────────────────────
-CURRENT="$(harness_current "$ONLY_AGENT")" || die "не удалось прочитать текущий харнес из swarm.env"
 LAB="${CLAUDE_LAB:-$HOME/.claude-lab}"
-MODEL="${PRIMARY_MODEL:-$(harness_default_model "$TARGET")}"
-
-mapfile -t AGENTS < <(list_agents)
-if [ "${#AGENTS[@]}" -eq 0 ]; then
-  die "в лаборатории $LAB нет агентов — переключать нечего (для нового роя просто поставь его на нужном харнесе)."
-fi
-if [ -n "$ONLY_AGENT" ]; then
-  printf '%s\n' "${AGENTS[@]}" | grep -qxF -- "$ONLY_AGENT" \
-    || die "агента '$ONLY_AGENT' нет в лаборатории $LAB (есть: ${AGENTS[*]})"
-  AGENTS=("$ONLY_AGENT")
-  SCOPE="агент $ONLY_AGENT"
-else
-  # Собственный харнес агента сильнее харнеса роя: перевод роя его бы не коснулся, а конфиги
-  # агента были бы уже сконвертированы. Поэтому сначала агента возвращают к харнесу роя.
-  OVERRIDES="$(harness_agent_overrides)"
-  [ -z "$OVERRIDES" ] \
-    || die "у агентов свой харнес ($(tr '\n' ' ' <<< "$OVERRIDES")): сначала верни их: switch-harness.sh $CURRENT --agent <id>"
-  SCOPE="рой"
-fi
-
-# agent_disabled <agent> — агент отключён оператором: юнит есть, но disabled, и watchdog не
-# запущен. Такого агента конвертируем вместе с роем (харнес один на всех), но не останавливаем и
-# не поднимаем: watchdog у него нет, и ожидание его готовности откатывало перевод всего роя.
-# Нет юнита вовсе (is-enabled не отвечает disabled) — агент не отключён, это ошибка, как раньше.
-agent_disabled() {
-  pgrep -f "watchdog\.sh[[:space:]]+$1\$" >/dev/null 2>&1 && return 1
-  [ "$("${SWITCH_SYSTEMCTL:-systemctl}" is-enabled "claude-agent-$1.service" 2>/dev/null || true)" \
-    = "disabled" ]
+# ── Отметка «перевод идёт» ────────────────────────────────────────
+# kill -9, нехватка памяти и перезагрузка ловушками не ловятся: swarm.env уже новый, а файлы агента
+# нет. По отметке следующий запуск это видит, а --recover возвращает агентов из архива.
+MARKER="$LAB/shared/harness-switch.running"
+mark_running() {
+  local tmp="$MARKER.$$"
+  mkdir -p "$LAB/shared"
+  ( umask 077; declare -p AGENTS RUNNING PROXY_BEFORE BACKUP_DIR CURRENT TARGET ONLY_AGENT \
+      | sed 's/^declare /declare -g /' > "$tmp"; echo "MARKER_PID=$$" >> "$tmp" ) \
+    && mv -f "$tmp" "$MARKER"
 }
-# Состояние снимаем один раз, до остановки: после неё работавший агент неотличим от отключённого.
-RUNNING=()
-DISABLED=()
-for agent in "${AGENTS[@]}"; do
-  if agent_disabled "$agent"; then DISABLED+=("$agent"); else RUNNING+=("$agent"); fi
-done
-
-log "рой: $LAB"
-log "агенты (${#AGENTS[@]}): ${AGENTS[*]}"
-[ "${#DISABLED[@]}" -eq 0 ] \
-  || log "отключены оператором (конвертирую, но не запускаю): ${DISABLED[*]}"
-[ -z "$ONLY_AGENT" ] || log "перевожу только: $ONLY_AGENT (остальные агенты не затрагиваются)"
-log "харнес: $CURRENT → $TARGET"
-[ "${SKIP_LOGIN:-0}" = "1" ] && log "встроенный вход: пропущен (SKIP_LOGIN=1)"
-[ "$DRY_RUN" = "1" ] && log "режим: --dry-run (ничего не меняется)"
-
-if [ "$CURRENT" = "$TARGET" ]; then
-  log "$SCOPE уже на $TARGET — делать нечего."
+marker_alive() {   # перевод, оставивший отметку, ещё выполняется
+  local pid
+  pid="$(sed -n 's/^MARKER_PID=\([0-9]*\)$/\1/p' "$MARKER")"
+  [ -n "$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'switch-harness\.sh'
+}
+if [ -f "$MARKER" ]; then
+  marker_alive && die "другой перевод уже идёт (PID $(sed -n 's/^MARKER_PID=//p' "$MARKER"))."
+  [ "$RECOVER" = "1" ] || die "прошлый перевод оборвался на полпути. Вернуть агентов из архива:
+    bash $HERE/switch-harness.sh --recover
+  Если они работают как надо и возвращать нечего, удалите отметку: $MARKER"
+elif [ "$RECOVER" = "1" ]; then
+  log "оборванного перевода нет — восстанавливать нечего."
   exit 0
+fi
+
+# ── Предполётная проверка ─────────────────────────────────────────
+# detect_state — кого и откуда переводим.
+detect_state() {
+  CURRENT="$(harness_current "$ONLY_AGENT")" || die "не удалось прочитать текущий харнес из swarm.env"
+  MODEL="${PRIMARY_MODEL:-$(harness_default_model "$TARGET")}"
+
+  mapfile -t AGENTS < <(list_agents)
+  if [ "${#AGENTS[@]}" -eq 0 ]; then
+    die "в лаборатории $LAB нет агентов — переключать нечего (для нового роя просто поставь его на нужном харнесе)."
+  fi
+  if [ -n "$ONLY_AGENT" ]; then
+    printf '%s\n' "${AGENTS[@]}" | grep -qxF -- "$ONLY_AGENT" \
+      || die "агента '$ONLY_AGENT' нет в лаборатории $LAB (есть: ${AGENTS[*]})"
+    AGENTS=("$ONLY_AGENT")
+    SCOPE="агент $ONLY_AGENT"
+  else
+    # Собственный харнес агента сильнее харнеса роя: перевод роя его бы не коснулся, а конфиги
+    # агента были бы уже сконвертированы. Поэтому сначала агента возвращают к харнесу роя.
+    OVERRIDES="$(harness_agent_overrides)"
+    [ -z "$OVERRIDES" ] \
+      || die "у агентов свой харнес ($(tr '\n' ' ' <<< "$OVERRIDES")): сначала верни их: switch-harness.sh $CURRENT --agent <id>"
+    SCOPE="рой"
+  fi
+
+  # agent_disabled <agent> — агент отключён оператором: юнит есть, но disabled, и watchdog не
+  # запущен. Такого агента конвертируем вместе с роем (харнес один на всех), но не останавливаем и
+  # не поднимаем: watchdog у него нет, и ожидание его готовности откатывало перевод всего роя.
+  # Нет юнита вовсе (is-enabled не отвечает disabled) — агент не отключён, это ошибка, как раньше.
+  agent_disabled() {
+    pgrep -f "watchdog\.sh[[:space:]]+$1\$" >/dev/null 2>&1 && return 1
+    [ "$("${SWITCH_SYSTEMCTL:-systemctl}" is-enabled "claude-agent-$1.service" 2>/dev/null || true)" \
+      = "disabled" ]
+  }
+  # Состояние снимаем один раз, до остановки: после неё работавший агент неотличим от отключённого.
+  RUNNING=()
+  DISABLED=()
+  for agent in "${AGENTS[@]}"; do
+    if agent_disabled "$agent"; then DISABLED+=("$agent"); else RUNNING+=("$agent"); fi
+  done
+
+  log "рой: $LAB"
+  log "агенты (${#AGENTS[@]}): ${AGENTS[*]}"
+  [ "${#DISABLED[@]}" -eq 0 ] \
+    || log "отключены оператором (конвертирую, но не запускаю): ${DISABLED[*]}"
+  [ -z "$ONLY_AGENT" ] || log "перевожу только: $ONLY_AGENT (остальные агенты не затрагиваются)"
+  log "харнес: $CURRENT → $TARGET"
+  [ "${SKIP_LOGIN:-0}" = "1" ] && log "встроенный вход: пропущен (SKIP_LOGIN=1)"
+  [ "$DRY_RUN" = "1" ] && log "режим: --dry-run (ничего не меняется)"
+
+  if [ "$CURRENT" = "$TARGET" ]; then
+    log "$SCOPE уже на $TARGET — делать нечего."
+    exit 0
+  fi
+}
+if [ "$RECOVER" = "1" ]; then
+  # shellcheck source=/dev/null
+  . "$MARKER"   # AGENTS, RUNNING, PROXY_BEFORE, BACKUP_DIR, CURRENT, TARGET, ONLY_AGENT
+  DISABLED=()
+  log "восстанавливаю после оборванного перевода $CURRENT → $TARGET: ${AGENTS[*]}"
+else
+  detect_state
 fi
 
 # ── Проверки до любых изменений ───────────────────────────────────
@@ -172,15 +214,22 @@ agent_model() {
 }
 # confirm_hook <agent> <команда> — доверие к защитному хуку даёт владелец, и спросить его надо
 # до остановки агента. 0 — подтвердил сейчас, флагом или раньше.
+declare -A HOOK_OK=()
+# Подтверждение относится к паре «команда + hooks.json»: сменилось любое — спросить заново.
+hook_sum() { { printf '%s\n' "$2"; cat "$LAB/$1/.codex/hooks.json"; } | sha256sum | cut -d' ' -f1; }
+hook_record() { printf '%s/%s/.codex/labops-hook-trusted.sha256' "$LAB" "$1"; }
 confirm_hook() {
-  local home="$LAB/$1/.codex" answer=""
-  [ "$TRUST_HOOK" = "1" ] && return 0
-  grep -qs 'trusted_hash' "$home/config.toml" "$home/config.toml.parked" && return 0
+  local answer=""
+  if [ "$TRUST_HOOK" = "1" ] \
+     || [ "$(cat "$(hook_record "$1")" 2>/dev/null || true)" = "$(hook_sum "$1" "$2")" ]; then
+    HOOK_OK[$1]=1
+    return 0
+  fi
   [ -t 0 ] && [ "$DRY_RUN" != "1" ] || return 1
   printf '[switch-harness] %s: защитный хук на Codex: %s\nПодтвердить его? Введите «да»: ' "$1" "$2"
   read -r answer || true
   [ "$answer" = "да" ] || return 1
-  TRUST_HOOK=1
+  HOOK_OK[$1]=1
 }
 # preflight_codex <agent> — причины отказа по строке в BLOCKS, остальное — предупреждения.
 preflight_codex() {
@@ -213,6 +262,9 @@ preflight_codex() {
     2) BLOCKS+=("$a: нет плагина канала ($ws/labops-tg-plugin/plugin), драйвер Codex запускать нечем"); return 0 ;;
     *) BLOCKS+=("$a: не удалось сверить плагин с $REPO_ROOT/tg-plugin (код $rc)"); return 0 ;;
   esac
+  if harness_modules_missing "$a" "$REPO_ROOT" "$plan"; then
+    BLOCKS+=("$a: у плагина нет node_modules, канал не запустится: cd $REPO_ROOT/tg-plugin/plugin && bun install")
+  fi
   [ -n "$plan" ] || return 0
   foreign="$(sed -n 's/^foreign\t//p' <<< "$plan")"
   if [ -n "$foreign" ] && [ "$REFRESH_FILES" != "1" ]; then
@@ -284,7 +336,7 @@ shared_auth() { codex_auth_state_home "$(codex_shared_home)" 2>/dev/null || true
 
 # ── Бэкап ─────────────────────────────────────────────────────────
 TS="$(date +%Y%m%d-%H%M%S)"
-BACKUP_DIR="$LAB/shared/backups/harness-switch-$CURRENT-to-$TARGET-$TS"
+[ "$RECOVER" = "1" ] || BACKUP_DIR="$LAB/shared/backups/harness-switch-$CURRENT-to-$TARGET-$TS"
 # Общие файлы — сразу; папки агентов — после их остановки (archive_agents).
 backup_shared() {
   step "Бэкап → $BACKUP_DIR"
@@ -595,11 +647,12 @@ trust_hook() {
   local a="$1" ws="$LAB/$1/.claude" hook args=()
   hook="$(harness_required_hook "$a")"
   [ -n "$hook" ] || return 0
-  [ "$TRUST_HOOK" != "1" ] || args=(--yes)
+  [ "${HOOK_OK[$a]:-0}" != "1" ] || args=(--yes)
   (cd "$ws/labops-tg-plugin/plugin" \
     && CODEX_HOME="$LAB/$a/.codex" AGENT_WORKSPACE="$ws" CODEX_REQUIRED_HOOK="$hook" \
        CODEX_BIN="$(codex_bin)" bun scripts/codex-hook-trust.ts "${args[@]}") \
     || { warn "$a: защитный хук не подтверждён"; return 1; }
+  hook_sum "$a" "$hook" > "$(hook_record "$a")"
 }
 convert_all() {
   step "Конвертация воркспейсов → $TARGET"
@@ -617,6 +670,7 @@ restart_all() {
   local a since
   since="$(date +%s)"
   RESTARTED=1
+  : > "$BACKUP_DIR/$STARTED_STAMP" || return 1
   for a in "${RUNNING[@]}"; do
     agent_ctl restart "$a" || { warn "$a: переподъём агента не удался"; return 1; }
   done
@@ -634,26 +688,71 @@ restart_all() {
 # числе симлинк node_modules плагина) и .git, поэтому текущую папку не удаляем, а откладываем и
 # переносим из неё ровно то, чего нет в архиве. Иначе после отката плагин канала не стартовал
 # бы, а git-история в рабочей папке пропадала. Отложенная копия остаётся в бэкапе.
+# Архив сначала распаковывается рядом целиком: если он не распакуется (кончилось место), нынешняя
+# папка агента остаётся нетронутой, а не половинчатой.
 restore_agent() {
-  local a="$1" aside="$BACKUP_DIR/replaced-$1" part path
-  mkdir -p "$aside" || return 1
-  for part in .claude .codex; do
-    [ -e "$LAB/$a/$part" ] || continue
-    mv "$LAB/$a/$part" "$aside/$part" || return 1
+  local a="$1" fresh="$BACKUP_DIR/restore-$1" aside="$BACKUP_DIR/replaced-$1" part n=1 old
+  # Повторное восстановление (--recover) не должно класть папку внутрь отложенной раньше.
+  while [ -e "$LAB/$a/.claude" ] && [ -e "$aside/.claude" ]; do
+    aside="$BACKUP_DIR/replaced-$a.$n"; n=$((n + 1))
   done
+  mkdir -p "$aside" && rm -rf "${fresh:?}" && mkdir -p "$fresh" || return 1
   # -p: без него права режет umask, и 664 после отката становилось 644.
-  tar -C "$LAB" -xpzf "$BACKUP_DIR/$a.tgz" || return 1
-  # Каталоги, которых в архиве не было вовсе, — целиком; затем node_modules и .git внутри прочих.
+  if ! tar -C "$fresh" -xpzf "$BACKUP_DIR/$a.tgz" || [ ! -d "$fresh/$a/.claude" ]; then
+    rm -rf "${fresh:?}"
+    return 1
+  fi
+  for part in .claude .codex; do
+    if [ -e "$LAB/$a/$part" ]; then mv "$LAB/$a/$part" "$aside/$part" || return 1; fi
+    [ -e "$fresh/$a/$part" ] || continue
+    if ! mv "$fresh/$a/$part" "$LAB/$a/$part"; then
+      [ ! -e "$aside/$part" ] || mv "$aside/$part" "$LAB/$a/$part"
+      return 1
+    fi
+  done
+  rm -rf "${fresh:?}"
+  for old in "$aside" "$BACKUP_DIR/replaced-$a" "$BACKUP_DIR/replaced-$a".*; do
+    [ -d "$old" ] || continue
+    bring_back "$a" "$old" || return 1
+    keep_new_memory "$a" "$old" \
+      || warn "$a: память, записанная на $TARGET, осталась в $old/.claude/core"
+  done
+  return 0
+}
+# bring_back <агент> <отложенная папка> — вернуть то, чего нет в архиве: рабочие каталоги целиком,
+# затем node_modules и .git внутри прочих.
+bring_back() {
+  local a="$1" aside="$2" path
   while IFS= read -r -d '' path; do
-    part="${path##*/}"
-    case " $ARCHIVE_DIRS " in *" $part "*) continue ;; esac
-    mv "$aside/$path" "$LAB/$a/$path" || return 1
-  done < <(cd "$aside" && find .claude -mindepth 1 -maxdepth 1 -type d -print0)
+    case " $ARCHIVE_DIRS " in *" ${path##*/} "*) continue ;; esac
+    [ -e "$LAB/$a/$path" ] || mv "$aside/$path" "$LAB/$a/$path" || return 1
+  done < <(cd "$aside" && find .claude -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
   while IFS= read -r -d '' path; do
     [ -e "$LAB/$a/$path" ] || [ -L "$LAB/$a/$path" ] && continue
     mkdir -p "$LAB/$a/$(dirname "$path")" && mv "$aside/$path" "$LAB/$a/$path" || return 1
   done < <(cd "$aside" && find . \( -name node_modules -o -name .git \) -prune -print0)
   return 0
+}
+# Доки памяти, текст которых перевод приспосабливает к харнесу: целиком назад их не вернуть.
+ADAPTED_DOCS="core/AGENTS.md core/USER.md core/rules.md"
+STARTED_STAMP="started"
+# keep_new_memory <agent> <отложенная папка> — агент успел поработать на новом харнесе и записал в
+# core/: архив снят раньше и этого не знает. Такие файлы возвращаются, приспособленные к другому
+# харнесу кладутся рядом.
+keep_new_memory() {
+  local a="$1" old="$2/.claude" ws="$LAB/$1/.claude" stamp="$BACKUP_DIR/$STARTED_STAMP" rel to rc=0
+  [ -f "$stamp" ] && [ -d "$old/core" ] || return 0
+  while IFS= read -r -d '' rel; do
+    cmp -s "$old/$rel" "$ws/$rel" && continue
+    to="$rel"
+    case " $ADAPTED_DOCS " in *" $rel "*) to="${rel%.md}.$TARGET-$TS.md" ;; esac
+    if mkdir -p "$(dirname "$ws/$to")" && cp -p "$old/$rel" "$ws/$to"; then
+      log "$a: сохранена память, записанная на $TARGET: $to"
+    else
+      rc=1
+    fi
+  done < <(cd "$old" && find core -type f -newer "$stamp" -print0)
+  return "$rc"
 }
 
 # rollback — вернуть всё из архива и проверить, что агенты снова работают. Повторно не входит.
@@ -661,8 +760,9 @@ rollback() {
   set +e   # отказ одного шага не должен обрывать откат остальных
   MIDWAY=0
   trap '' INT TERM HUP
-  warn "СБОЙ перехода — откат из бэкапа $BACKUP_DIR"
-  local a since failed=()
+  if [ "$RECOVER" = "1" ]; then step "Восстановление из бэкапа $BACKUP_DIR"
+  else warn "СБОЙ перехода — откат из бэкапа $BACKUP_DIR"; fi
+  local a since failed=() lost=()
   # Полуподнятый агент снимается, пока swarm.env ещё целевой: stop-agent.sh судит о харнесе по
   # нему и иначе не остановил бы драйвер Codex как положено.
   if [ "$RESTARTED" = "1" ]; then
@@ -672,13 +772,18 @@ rollback() {
   if [ -f "$BACKUP_DIR/swarm.env" ]; then cp -a "$BACKUP_DIR/swarm.env" "$LAB/shared/swarm.env"; fi
   for a in "${AGENTS[@]}"; do
     if [ -f "$BACKUP_DIR/$a.tgz" ]; then
-      restore_agent "$a" \
-        || warn "$a: восстановление не удалось, прежняя папка — $BACKUP_DIR/replaced-$a"
+      restore_agent "$a" || {
+        lost+=("$a")
+        warn "$a: файлы из архива НЕ восстановлены (место на диске?): архив $BACKUP_DIR/$a.tgz," \
+          "отложенное — $BACKUP_DIR/replaced-$a"
+      }
     fi
     if [ "$PROXY_TOUCHED" = "1" ]; then
       proxy_unit_restore "$a" "${PROXY_BEFORE[$a]}" || warn "$a: прокси не вернулся в прежнее состояние"
     fi
   done
+  # Не восстановленный агент продолжит писать память: по отметке её вернёт --recover.
+  [ -e "$BACKUP_DIR/$STARTED_STAMP" ] || : > "$BACKUP_DIR/$STARTED_STAMP"
   since="$(date +%s)"
   for a in "${RUNNING[@]}"; do agent_ctl restart "$a" 2>/dev/null || failed+=("$a"); done
   for a in "${RUNNING[@]}"; do
@@ -689,8 +794,21 @@ rollback() {
       failed+=("$a"); warn "$a: после отката не готов на $CURRENT: ${HARNESS_READY_REASON:-?}"
     fi
   done
+  # Отметка остаётся, пока файлы не возвращены: после освобождения места поможет --recover.
+  if [ "${#lost[@]}" -gt 0 ]; then
+    AGENTS=("${lost[@]}")
+    local running=()
+    for a in "${RUNNING[@]}"; do
+      case " ${lost[*]} " in *" $a "*) running+=("$a") ;; esac
+    done
+    RUNNING=("${running[@]}")
+    mark_running || true
+    die "откат НЕ ЗАВЕРШЁН, файлы не восстановлены: ${lost[*]}. Освободите место и запустите: bash $HERE/switch-harness.sh --recover"
+  fi
+  rm -f "$MARKER"
   [ "${#failed[@]}" -eq 0 ] \
     || die "файлы возвращены к $CURRENT, но НЕ РАБОТАЮТ: ${failed[*]}. Проверьте: systemctl status claude-agent-<id>. Бэкап: $BACKUP_DIR"
+  if [ "$RECOVER" = "1" ]; then log "агенты восстановлены на $CURRENT. Бэкап: $BACKUP_DIR"; exit 0; fi
   die "переход откатан к $CURRENT. Бэкап сохранён: $BACKUP_DIR"
 }
 
@@ -700,6 +818,12 @@ rollback() {
 MIDWAY=0
 RESTARTED=0
 PROXY_TOUCHED=0
+if [ "$RECOVER" = "1" ]; then
+  [ -d "$BACKUP_DIR" ] || die "нет бэкапа $BACKUP_DIR — восстановить нечем."
+  RESTARTED=1
+  PROXY_TOUCHED=1
+  rollback
+fi
 declare -A PROXY_BEFORE=()
 
 preflight
@@ -711,6 +835,7 @@ ensure_pii
 
 if [ "$DRY_RUN" != "1" ]; then
   for agent in "${AGENTS[@]}"; do PROXY_BEFORE[$agent]="$(proxy_unit_state "$agent")"; done
+  mark_running || die "не записал отметку $MARKER — перевод не начат."
   MIDWAY=1
   # Обрыв SSH перевод не прерывает: он доходит до конца или откатывается сам.
   trap '' HUP PIPE
@@ -725,6 +850,7 @@ snapshot_agents || rollback
 pii_agents      || rollback
 convert_all     || rollback
 restart_all     || rollback
+[ "$DRY_RUN" = "1" ] || rm -f "$MARKER"
 MIDWAY=0
 trap - INT TERM
 

@@ -98,6 +98,21 @@ BEAT="bash \${HOME}/.claude-lab/$A/.claude/hooks/heartbeat-hook.sh"
 GUARD="python3 \${HOME}/.claude-lab/$A/.claude/hooks/tony-guard.py"
 REQ="python3 $WS/hooks/tony-guard.py --codex"
 
+# Хук только в настройках рабочей папки сессии (папка плагина) тоже защитный.
+reset
+mkdir -p "$WS/labops-tg-plugin/plugin/.claude"
+hook_json "$WS/labops-tg-plugin/plugin/.claude/settings.local.json" "*" command "$GUARD"
+check "хук папки плагина — защитный" has "$(problem)" tony-guard.py
+rm -f "$WS/labops-tg-plugin/plugin/.claude/settings.local.json"
+# Тот же скрипт с другими аргументами — другая защита.
+hook_json "$WS/settings.json" "*" command "$GUARD bash-rules"
+channel "CODEX_REQUIRED_HOOK=\"python3 $WS/hooks/tony-guard.py log-only\""
+hook_json "$CODEX/hooks.json" "*" command "python3 $WS/hooks/tony-guard.py log-only"
+check "другие аргументы — не перенесён" has "$(problem)" tony-guard.py
+channel "CODEX_REQUIRED_HOOK=\"python3 $WS/hooks/tony-guard.py bash-rules --codex\""
+hook_json "$CODEX/hooks.json" "*" command "python3 $WS/hooks/tony-guard.py bash-rules --codex"
+check "те же аргументы и --codex — перенесён" test -z "$(problem)"
+
 reset
 check "файлов нет — пусто" test -z "$(problem)"
 hook_json "$WS/settings.json" "*" command "$BEAT"

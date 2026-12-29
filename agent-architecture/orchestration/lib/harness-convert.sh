@@ -312,6 +312,43 @@ if new != text:
 PY
 }
 
+# _hc_sync_brain_urls <config.toml> <agent.env> — адреса общей памяти из agent.env в отложенный
+# ранее config.toml: пока агент жил на Claude, они могли смениться. Чего в agent.env нет, не трогаем.
+_hc_sync_brain_urls() {
+  local toml="$1" env_file="$2" key name value args=()
+  for key in MEMORY MEMORY_ROUTER AGENT_ROUTER TASKS; do
+    value="$(_hc_env_value "$env_file" "SECOND_BRAIN_${key}_URL")"
+    name="$(tr '[:upper:]' '[:lower:]' <<< "$key")"
+    [ -z "$value" ] || args+=("second_brain-$name" "$value")
+  done
+  [ "${#args[@]}" -gt 0 ] || return 0
+  python3 -I - "$toml" "${args[@]}" <<'PY2'
+import json
+import os
+import re
+import stat
+import sys
+
+path, pairs = sys.argv[1], sys.argv[2:]
+with open(path, encoding="utf-8", newline="") as handle:
+    text = handle.read()
+new = text
+for name, url in zip(pairs[::2], pairs[1::2]):
+    pattern = re.compile(
+        r"(?m)^(\[mcp_servers\.%s\][^\n]*\n(?:(?!\[)[^\n]*\n)*?url\s*=\s*)\"[^\"\n]*\""
+        % re.escape(name)
+    )
+    new = pattern.sub(lambda match: match.group(1) + json.dumps(url), new)
+if new != text:
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as handle:
+        handle.write(new)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+PY2
+}
+
 # _hc_env_value <agent.env> <ключ> — значение из agent.env: установщик пишет «export KEY="…"».
 # Значения не печатаются никуда, кроме подстановки у вызывающего.
 _hc_env_value() {
@@ -361,6 +398,7 @@ harness_render_agent() {
     [ -n "$port" ] && pii_env="http://127.0.0.1:$port"
     if [ ! -f "$toml" ] && [ -f "$toml.parked" ]; then
       mv "$toml.parked" "$toml" || return 1
+      _hc_sync_brain_urls "$toml" "$env_file" || return 1
     fi
     harness_seed_global_rules "$agent" "$codex_home" || return 1
   fi
