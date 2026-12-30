@@ -155,20 +155,36 @@ export function limitNotice(
     ? 'Когда он обновится, пока неизвестно.'
     : `Он обновится ${formatResetTime(resetsAt, now, timeZone)}.`
   return `${KIND_TEXT[kind]} ${when} ` +
-    'Ваше сообщение я вижу и отвечу сам, присылать его снова не нужно.'
+    'После этого я продолжу сам, присылать сообщение снова не нужно.'
 }
 
 /** Указание модели при продолжении после лимита. */
 export function resumeContext(
-  messages: ReadonlyArray<{ chatId: string; messageId: string }>,
+  messages: ReadonlyArray<{ chatId: string; messageId: string; answered: boolean }>,
 ): string {
-  const list = messages.map((m) => `message_id=${m.messageId} (chat_id=${m.chatId})`).join(', ')
-  return 'Лимит подписки прервал ответы на сообщения из Telegram: ' +
-    `${list}. Ответь на каждое из них ровно один раз через инструмент reply канала ` +
-    'labops-channel. Уже сделанное не повторяй.'
+  const list = (answered: boolean): string => messages
+    .filter((m) => m.answered === answered)
+    .map((m) => `message_id=${m.messageId} (chat_id=${m.chatId})`)
+    .join(', ')
+  const parts = ['Лимит подписки прервал работу над сообщениями из Telegram.']
+  const silent = list(false)
+  const answered = list(true)
+  if (silent !== '') {
+    parts.push(`Без ответа: ${silent}. Ответь на каждое из них ровно один раз через ` +
+      'инструмент reply канала labops-channel.')
+  }
+  if (answered !== '') {
+    parts.push(`Ответ уже уходил: ${answered}. Доведи начатое до конца; пиши снова, только ` +
+      'если есть новый результат.')
+  }
+  return `${parts.join(' ')} Уже сделанное не повторяй.`
 }
 
 /** Пометка перед повторно выданным сообщением. */
-export const REDELIVERY_NOTE =
-  '[Этот запрос прерван лимитом подписки, ответа на него не было. Часть работы могла быть ' +
-  'уже сделана: проверь это, не повторяй сделанное и ответь один раз.]'
+export function redeliveryNote(answered: boolean): string {
+  return answered
+    ? '[Работа над этим запросом прервана лимитом подписки, первый ответ человеку уже ушёл. ' +
+      'Проверь, что сделано, доведи до конца и напиши, только если есть новый результат.]'
+    : '[Этот запрос прерван лимитом подписки. Часть работы могла быть уже сделана: проверь ' +
+      'это, не повторяй сделанное и ответь один раз.]'
+}

@@ -415,5 +415,7 @@ export const LimitHookRequestSchema = z.object({
   error: z.string().optional(),
   last_assistant_message: z.string().optional(),
   resumed: z.boolean().optional(),
+  // Ход уже продолжали из-за хука Stop.
+  stop_hook_active: z.boolean().optional(),
 })
 export type LimitHookRequest = z.infer<typeof LimitHookRequestSchema>

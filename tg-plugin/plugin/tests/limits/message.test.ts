@@ -70,14 +70,17 @@ describe('тексты', () => {
   test('клиенту: вид лимита, время, ответ придёт сам', () => {
     expect(limitNotice('five_hour', Date.UTC(2026, 11, 30, 21, 10), NOW, 'UTC')).toBe(
       'Закончился пятичасовой лимит подписки Claude. Он обновится в 21:10 (UTC). ' +
-      'Ваше сообщение я вижу и отвечу сам, присылать его снова не нужно.')
+      'После этого я продолжу сам, присылать сообщение снова не нужно.')
     expect(limitNotice('weekly', null, NOW, 'UTC')).toContain('недельный')
     expect(limitNotice('weekly', null, NOW, 'UTC')).toContain('пока неизвестно')
     expect(limitNotice('model', null, NOW, 'UTC')).toContain('на эту модель')
   })
 
   test('модели: список message_id и ответить один раз', () => {
-    const text = resumeContext([{ chatId: '1', messageId: '7' }, { chatId: '1', messageId: '8' }])
+    const text = resumeContext([
+      { chatId: '1', messageId: '7', answered: false },
+      { chatId: '1', messageId: '8', answered: false },
+    ])
     expect(text).toContain('message_id=7')
     expect(text).toContain('message_id=8')
     expect(text).toContain('ровно один раз')

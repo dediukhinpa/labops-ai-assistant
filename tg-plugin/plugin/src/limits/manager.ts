@@ -18,7 +18,7 @@ import {
   limitKind,
   limitNotice,
   parseResetTime,
-  REDELIVERY_NOTE,
+  redeliveryNote,
   resolveTimeZone,
   resumeContext,
 } from './message.js'
@@ -33,6 +33,13 @@ const JOURNAL_RETRIES = 8
 const REDELIVERY_DELAY_MS = 3 * 60 * 1000
 // Сколько после сброса помнить сообщение, на которое так и не было успешного хода.
 const ENTRY_TTL_MS = 24 * 60 * 60 * 1000
+// Попытка упала не на лимите (сбой сервера, вход): пауза растёт от пяти минут до часа.
+const RETRY_MIN_MS = 5 * 60 * 1000
+const RETRY_MAX_MS = 60 * 60 * 1000
+// Ход кончился без ответа. Обычно его тут же продолжает reply_guard, ждём этого.
+const SILENT_STOP_MS = 10 * 60 * 1000
+// Названный срок сброса уже прошёл, а отказ всё ещё идёт: проверяем снова через столько.
+const STALE_RESET_MS = 10 * 60 * 1000
 
 export interface LimitHookResponse {
   status: 'ok' | 'ignored'
@@ -56,6 +63,8 @@ export interface LimitManagerDeps {
 
 export interface LimitManager {
   handleHook(request: LimitHookRequest): Promise<LimitHookResponse>
+  /** Ответ агента ушёл в чат. Не бросает. */
+  noteReply(chatId: string): void
   /** Один такт: повторная выдача и уборка файла. Не бросает. */
   tick(): Promise<void>
   /** Запускает такты; возвращает функцию остановки. */
@@ -66,14 +75,35 @@ function sameMessage(a: LimitEntry, b: { chatId: string; messageId: string }): b
   return a.chatId === b.chatId && a.messageId === b.messageId
 }
 
-/** Снимает «продолжается» с записей сессии; `true` — было что снимать. */
-function releaseSession(state: LimitState, sessionId: string): boolean {
-  const held = state.entries.filter((e) => e.sessionId === sessionId && e.resuming)
-  for (const entry of held) entry.resuming = false
-  return held.length > 0
+function isWaiting(entry: LimitEntry): boolean {
+  return !entry.resuming && !entry.redelivered
 }
 
-/** Создаёт менеджер лимита. Отметки «продолжается» от прошлого процесса сбрасываются. */
+/** Возвращает запись в ожидание: следующая попытка не раньше `notBefore`. */
+function release(entry: LimitEntry, notBefore: number): void {
+  Object.assign(entry, {
+    answered: entry.answered || entry.replied,
+    resuming: false,
+    redelivered: false,
+    replied: false,
+    stoppedSilent: false,
+    notBefore,
+  })
+}
+
+/** Над этой записью работал завершившийся ход сессии? */
+function inTurnOf(entry: LimitEntry, sessionId: string, records: JournalRecord[]): boolean {
+  // После перезапуска сессия новая: выданное заново узнаём по её журналу.
+  return entry.redelivered
+    ? hasMessage(records, entry.chatId, entry.messageId, entry.redeliveredAt)
+    : entry.resuming && entry.sessionId === sessionId
+}
+
+function retryPause(attempts: number): number {
+  return Math.min(RETRY_MIN_MS * 2 ** Math.max(attempts - 1, 0), RETRY_MAX_MS)
+}
+
+/** Создаёт менеджер лимита. Незаконченное прошлым процессом снова ждёт. */
 export function createLimitManager(deps: LimitManagerDeps): LimitManager {
   const { stateRoot, telegramApi, log } = deps
   const now = deps.now ?? Date.now
@@ -111,32 +141,49 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
     }
   }
 
-  const readTurn = async (request: LimitHookRequest): Promise<InterruptedTurn> => {
+  const readTurn = async (
+    request: LimitHookRequest,
+  ): Promise<{ turn: InterruptedTurn; records: JournalRecord[] }> => {
     const text = request.last_assistant_message ?? ''
     for (let attemptNo = 0; ; attemptNo += 1) {
       const records = await journal(request.transcript_path)
       const turn = findInterruptedTurn(records, text, request.prompt_id)
-      if (turn.error !== null || attemptNo >= JOURNAL_RETRIES) return turn
+      if (turn.error !== null || attemptNo >= JOURNAL_RETRIES) return { turn, records }
       await sleep(JOURNAL_RETRY_MS)
     }
   }
 
+  // Попытка ответить после лимита упала на другой ошибке: записи снова ждут, с паузой.
+  const onOtherFailure = (
+    request: LimitHookRequest,
+    records: JournalRecord[],
+  ): LimitHookResponse => {
+    const state = loadState(stateRoot)
+    const failedNow = state?.entries.filter((e) => inTurnOf(e, request.session_id, records)) ?? []
+    if (state !== null && failedNow.length > 0) {
+      for (const entry of failedNow) release(entry, now() + retryPause(entry.attempts))
+      save(state)
+    }
+    return { status: 'ignored' }
+  }
+
   const onFailure = async (request: LimitHookRequest): Promise<LimitHookResponse> => {
     if (request.error !== undefined && request.error !== 'rate_limit') {
-      // Продолжение после лимита упало на другом сбое: записи снова ждут выдачи.
-      const state = loadState(stateRoot)
-      if (state !== null && releaseSession(state, request.session_id)) save(state)
-      return { status: 'ignored' }
+      const known = loadState(stateRoot) !== null
+      return onOtherFailure(request, known ? await journal(request.transcript_path) : [])
     }
     const text = request.last_assistant_message ?? ''
-    const { error, messages } = await readTurn(request)
+    const { turn: { error, messages }, records } = await readTurn(request)
     const subscription = error?.apiError === 'usage_limit_reached'
       || error?.status === 'rejected'
       || isLimitText(text)
-    if (!subscription) return { status: 'ignored' }
+    if (!subscription) return onOtherFailure(request, records)
 
     const at = now()
-    const resetsAt = error?.resetsAt ?? parseResetTime(text, at)
+    const named = error?.resetsAt ?? parseResetTime(text, at)
+    // Срок из прошлого клиенту не называем и по кругу на нём не выдаём.
+    const stale = named !== null && named <= at
+    const resetsAt = stale ? at + STALE_RESET_MS : named
     const kind = limitKind(error?.rateLimitType, text)
     const previous = loadState(stateRoot)
     const active = previous !== null && at < deadlineOf(previous)
@@ -147,28 +194,40 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
     // названо уже неверное время, поэтому о нём сообщаем снова.
     const replaced = active && resetsAt !== null && kind !== state.kind
       && resetsAt > deadlineOf(state)
-    if (!active || replaced) {
+    // Тот же лимит, чей срок уже прошёл: о нём клиент знает.
+    const same = stale && previous !== null
+    if ((!active && !same) || replaced) {
       state.notified = []
       state.limitedAt = at
     }
-    if (!active || resetsAt !== null) {
+    if (!active || (resetsAt !== null && !stale)) {
       state.resetsAt = resetsAt
       state.kind = kind
     }
 
-    releaseSession(state, request.session_id)
+    for (const entry of state.entries) {
+      if (inTurnOf(entry, request.session_id, records)) release(entry, 0)
+    }
     const allowed = messages.filter((m) => deps.isChatAllowed(m.chatId))
     for (const message of allowed) {
       const known = state.entries.find((e) => sameMessage(e, message))
       if (known === undefined) {
         state.entries.push({
-          ...message, sessionId: request.session_id, resuming: false, redelivered: false,
+          ...message,
+          sessionId: request.session_id,
+          resuming: false,
+          redelivered: false,
+          redeliveredAt: 0,
+          replied: false,
+          attempts: 0,
+          notBefore: 0,
+          stoppedSilent: false,
         })
       } else {
         // Повторно выданное снова упёрлось в лимит: ждёт заново, исходный текст сохраняем.
-        Object.assign(known, {
-          sessionId: request.session_id, resuming: false, redelivered: false,
-        })
+        known.sessionId = request.session_id
+        known.answered ||= message.answered
+        release(known, 0)
       }
     }
     const chats = [...new Set(allowed.map((m) => m.chatId))]
@@ -182,7 +241,8 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
     for (const message of allowed) {
       await react(message.chatId, message.messageId, INTERRUPTED_REACTION)
     }
-    const notice = limitNotice(state.kind, state.resetsAt, at, timeZone)
+    const notice = limitNotice(
+      state.kind, stale && !active ? null : state.resetsAt, at, timeZone)
     for (const chatId of unnotified) {
       if (await attempt('notice', () => telegramApi.sendMessage(chatId, notice, {}))) continue
       const current = loadState(stateRoot)
@@ -194,18 +254,21 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
   }
 
   const onStop = async (request: LimitHookRequest): Promise<LimitHookResponse> => {
-    const before = loadState(stateRoot)
-    if (before === null) return { status: 'ok' }
-    // После перезапуска сессия новая: повторно выданное узнаём по её журналу.
-    const foreign = before.entries.filter(
-      (e) => e.redelivered && e.sessionId !== request.session_id)
-    const records = foreign.length > 0 ? await journal(request.transcript_path) : []
-    const adopted = foreign.filter((e) => hasMessage(records, e.chatId, e.messageId))
+    if (loadState(stateRoot) === null) return { status: 'ok' }
+    const records = await journal(request.transcript_path)
 
     const state = loadState(stateRoot)
     if (state === null) return { status: 'ok' }
-    const done = state.entries.filter(
-      (e) => e.sessionId === request.session_id || adopted.some((a) => sameMessage(e, a)))
+    const ended = state.entries.filter((e) => inTurnOf(e, request.session_id, records))
+    // Выданное заново модель видела отдельным сообщением и ход закончила: дальше как с любым
+    // сообщением. Продолжение без ответа — ещё не конец: его может вернуть reply_guard.
+    const done = ended.filter(
+      (e) => e.replied || e.answered || e.redelivered || request.stop_hook_active === true)
+    for (const entry of ended) {
+      if (done.includes(entry)) continue
+      entry.stoppedSilent = true
+      entry.notBefore = now() + SILENT_STOP_MS
+    }
     state.entries = state.entries.filter((e) => !done.includes(e))
     save(state)
     for (const entry of done) await react(entry.chatId, entry.messageId, DONE_REACTION)
@@ -218,19 +281,34 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
     // прерванное должен уже этот ход. Не сняли — StopFailure вернёт записи в ожидание.
     if (state === null) return { status: 'ok' }
     const waiting = state.entries.filter(
-      (e) => e.sessionId === request.session_id && !e.resuming && !e.redelivered)
+      (e) => e.sessionId === request.session_id && isWaiting(e))
     if (waiting.length === 0) return { status: 'ok' }
-    for (const entry of waiting) entry.resuming = true
+    for (const entry of waiting) {
+      entry.resuming = true
+      entry.attempts += 1
+    }
     save(state)
     return { status: 'ok', context: resumeContext(waiting) }
   }
 
-  const setRedelivered = (entry: LimitEntry, value: boolean): void => {
+  const update = (entry: LimitEntry, change: (current: LimitEntry) => void): void => {
     const state = loadState(stateRoot)
     const current = state?.entries.find((e) => sameMessage(e, entry))
     if (state === null || current === undefined) return
-    current.redelivered = value
+    change(current)
     save(state)
+  }
+
+  const noteReply = (chatId: string): void => {
+    try {
+      const state = loadState(stateRoot)
+      const active = state?.entries.filter((e) => e.chatId === chatId && !isWaiting(e)) ?? []
+      if (state === null || active.length === 0) return
+      for (const entry of active) entry.replied = true
+      save(state)
+    } catch (err) {
+      failed('reply mark', err)
+    }
   }
 
   const redeliver = async (): Promise<void> => {
@@ -251,14 +329,21 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
     for (const entry of state.entries) {
       // Перечитываем: пока шла прошлая выдача, хук мог изменить или снять запись.
       const current = loadState(stateRoot)?.entries.find((e) => sameMessage(e, entry))
-      if (current === undefined || current.resuming || current.redelivered) continue
+      if (current === undefined || now() < current.notBefore) continue
+      const silent = current.stoppedSilent && !current.replied
+      if (!isWaiting(current) && !silent) continue
       // Отметка на диске раньше выдачи: сбой посередине не приведёт ко второй выдаче.
-      setRedelivered(current, true)
+      update(current, (e) => {
+        release(e, 0)
+        e.redelivered = true
+        e.redeliveredAt = now()
+        e.attempts += 1
+      })
       const delivered = await deps.deliver({
-        content: `${REDELIVERY_NOTE}\n${current.content}`,
+        content: `${redeliveryNote(current.answered)}\n${current.content}`,
         meta: current.meta,
       })
-      if (!delivered) setRedelivered(current, false)
+      if (!delivered) update(current, (e) => release(e, 0))
     }
   }
 
@@ -274,14 +359,20 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
     }
   }
 
+  // Прошлый процесс не доработал: отвеченное закрываем, остальное снова ждёт. Пауза даёт
+  // сессии, поднятой с --continue, продолжить самой.
   const restored = loadState(stateRoot)
-  if (restored !== null && restored.entries.some((e) => e.resuming)) {
-    for (const entry of restored.entries) entry.resuming = false
+  const unfinished = restored?.entries.filter((e) => !isWaiting(e)) ?? []
+  if (restored !== null && unfinished.length > 0) {
+    const closed = unfinished.filter((e) => e.replied)
+    for (const entry of unfinished) release(entry, now() + REDELIVERY_DELAY_MS)
+    restored.entries = restored.entries.filter((e) => !closed.includes(e))
     try {
       save(restored)
     } catch (err) {
       failed('state reset', err)
     }
+    for (const entry of closed) void react(entry.chatId, entry.messageId, DONE_REACTION)
   }
 
   return {
@@ -290,6 +381,7 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
       if (request.event === 'Stop') return onStop(request)
       return onPrompt(request)
     },
+    noteReply,
     tick,
     start(intervalMs) {
       const timer = setInterval(() => void tick(), intervalMs)

@@ -11,6 +11,9 @@ const CHANNEL_TAG_RE =
   /^\s*<channel((?:\s+\w+="[^"]*")*)\s*>\n?([\s\S]*?)(?:\n?<\/channel>\s*)?$/
 const ATTR_RE = /(\w+)="([^"]*)"/g
 const TELEGRAM_SOURCE = 'source="telegram"'
+// Хук Stop не дал закончить ход: после end_turn идёт такая запись, и ход продолжается.
+const BLOCKED_STOP_PREFIX = 'Stop hook feedback:'
+const REPLY_TOOL_SUFFIX = '__reply'
 
 const QuotaSchema = z.object({
   status: z.string().optional(),
@@ -22,6 +25,7 @@ const RecordSchema = z.object({
   type: z.string(),
   isSidechain: z.boolean().optional(),
   promptId: z.string().optional(),
+  timestamp: z.string().optional(),
   isApiErrorMessage: z.boolean().optional(),
   apiError: z.string().optional(),
   quotaLimits: QuotaSchema.nullish(),
@@ -32,6 +36,18 @@ const RecordSchema = z.object({
 export type JournalRecord = z.infer<typeof RecordSchema>
 
 const TextBlockSchema = z.object({ type: z.literal('text'), text: z.string() })
+
+const ReplyUseSchema = z.object({
+  type: z.literal('tool_use'),
+  id: z.string(),
+  name: z.string().endsWith(REPLY_TOOL_SUFFIX),
+  input: z.object({ chat_id: z.coerce.string() }),
+})
+const ToolResultSchema = z.object({
+  type: z.literal('tool_result'),
+  tool_use_id: z.string(),
+  is_error: z.boolean().optional(),
+})
 
 /** Сообщение из Telegram, найденное в журнале. */
 export interface ChannelMessage {
@@ -50,11 +66,16 @@ export interface ErrorInfo {
   rateLimitType: string | undefined
 }
 
+/** Сообщение прерванного хода; `answered` — в этом ходе в чат уже ушёл ответ после него. */
+export interface InterruptedMessage extends ChannelMessage {
+  answered: boolean
+}
+
 /** Итог разбора прерванного хода. */
 export interface InterruptedTurn {
   /** `null` — записи об этой ошибке в журнале (ещё) нет. */
   error: ErrorInfo | null
-  messages: ChannelMessage[]
+  messages: InterruptedMessage[]
 }
 
 function textOf(content: unknown): string {
@@ -119,6 +140,16 @@ function messageIn(record: JournalRecord): ChannelMessage | null {
   return null
 }
 
+function blocksOf(record: JournalRecord): unknown[] {
+  const content = record.message?.content
+  return Array.isArray(content) ? content : []
+}
+
+function isBlockedStop(record: JournalRecord | undefined): boolean {
+  return record?.type === 'user'
+    && textOf(record.message?.content).startsWith(BLOCKED_STOP_PREFIX)
+}
+
 function isTurnEnd(record: JournalRecord): boolean {
   return record.type === 'assistant'
     && (record.isApiErrorMessage === true || record.message?.stop_reason === 'end_turn')
@@ -164,20 +195,38 @@ export function findInterruptedTurn(
   }
   // Записи об ошибке ещё нет — ход тянется до конца файла.
   const end = errorIdx < 0 ? records.length : errorIdx
-  const messages: ChannelMessage[] = []
+  const messages: InterruptedMessage[] = []
+  const delivered = new Set<string>()
+  const repliedChats = new Set<string>()
   for (let i = end - 1; i >= 0; i -= 1) {
     const record = records[i]
-    if (record === undefined || isTurnEnd(record)) break
+    if (record === undefined) break
+    if (isTurnEnd(record) && !isBlockedStop(records[i + 1])) break
+    for (const block of blocksOf(record)) {
+      // Идём с конца: результат инструмента встречается раньше самого вызова.
+      const result = ToolResultSchema.safeParse(block)
+      if (result.success && result.data.is_error !== true) delivered.add(result.data.tool_use_id)
+      const use = ReplyUseSchema.safeParse(block)
+      if (use.success && delivered.has(use.data.id)) repliedChats.add(use.data.input.chat_id)
+    }
     const message = messageIn(record)
-    if (message !== null) messages.unshift(message)
+    if (message !== null) {
+      messages.unshift({ ...message, answered: repliedChats.has(message.chatId) })
+    }
   }
   const found = records[errorIdx]
   return { error: found === undefined ? null : errorInfo(found), messages }
 }
 
-/** Есть ли сообщение в журнале (попала ли повторная выдача в эту сессию). */
-export function hasMessage(records: JournalRecord[], chatId: string, messageId: string): boolean {
+/** Дошло ли до сессии сообщение, выданное не раньше `since` (мс). */
+export function hasMessage(
+  records: JournalRecord[],
+  chatId: string,
+  messageId: string,
+  since: number,
+): boolean {
   return records.some((record) => {
+    if (record.timestamp === undefined || !(Date.parse(record.timestamp) >= since)) return false
     const message = messageIn(record)
     return message !== null && message.chatId === chatId && message.messageId === messageId
   })

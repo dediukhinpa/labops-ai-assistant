@@ -12,10 +12,12 @@ import { createLogger } from '../../src/log.js'
 import type { LimitHookRequest } from '../../src/schemas.js'
 import {
   apiError,
+  blockedStop,
   CHAT,
   endTurn,
   jsonl,
   LIMIT_TEXT,
+  replied,
   RESETS_AT_SEC,
   tag,
   user,
@@ -203,6 +205,7 @@ describe('Stop и UserPromptSubmit', () => {
     expect(first.context).toContain('message_id=8')
     expect((await m.handleHook(hook('UserPromptSubmit', 's1', { resumed: true }))).context)
       .toBeUndefined()
+    m.noteReply(CHAT)
     await m.handleHook(hook('Stop'))
     expect(reactions()).toContain(`react ${CHAT}:7 👌`)
     expect(reactions()).toContain(`react ${CHAT}:8 👌`)
@@ -229,9 +232,91 @@ describe('Stop и UserPromptSubmit', () => {
     await m.handleHook(hook('UserPromptSubmit', 's1', { resumed: true }))
     expect((await m.handleHook(failure(path, { error: 'server_error' }))).status).toBe('ignored')
     expect(sends().length).toBe(1)
-    clock = RESETS_AT + 3 * MINUTE
+    clock = Math.max(RESETS_AT + 3 * MINUTE, START + 5 * MINUTE)
     await m.tick()
     expect(delivered.length).toBe(1)
+  })
+
+  test('краткий 429 при продолжении: сообщение снова ждёт', async () => {
+    const m = manager()
+    const path = interrupted()
+    await m.handleHook(failure(path))
+    clock = RESETS_AT + MINUTE
+    await m.handleHook(hook('UserPromptSubmit', 's1', { resumed: true }))
+    await m.handleHook(failure(path, { last_assistant_message: 'API Error: 429' }))
+    await m.handleHook(hook('Stop'))
+    expect(reactions().some((r) => r.endsWith('👌'))).toBe(false)
+    clock += 5 * MINUTE
+    await m.tick()
+    expect(delivered.length).toBe(1)
+  })
+
+  test('уже отвеченное: модели не велят отвечать снова, в выдаче об этом сказано', async () => {
+    const m = manager()
+    await m.handleHook(failure(journal([user(tag('7', 'вопрос')), ...replied(), apiError()])))
+    const { context } = await m.handleHook(hook('UserPromptSubmit', 's1', { resumed: true }))
+    expect(context).toContain('Ответ уже уходил: message_id=7')
+    expect(context).not.toContain('Без ответа')
+    clock = RESETS_AT + 10 * MINUTE
+    await manager().tick()
+    clock += 10 * MINUTE
+    await manager().tick()
+    expect(delivered[0]?.content).toContain('первый ответ человеку уже ушёл')
+  })
+
+  test('Stop без ответа: ждём reply_guard, потом выдаём заново', async () => {
+    const m = manager()
+    await m.handleHook(failure(interrupted()))
+    clock = RESETS_AT + MINUTE
+    await m.handleHook(hook('UserPromptSubmit', 's1', { resumed: true }))
+    await m.handleHook(hook('Stop'))
+    expect(loadState(root)?.entries.length).toBe(1)
+    clock += 9 * MINUTE
+    await m.tick()
+    expect(delivered).toEqual([])
+    clock += MINUTE
+    await m.tick()
+    expect(delivered.length).toBe(1)
+  })
+
+  test('reply_guard вернул ход и ответ ушёл: 👌 без повторной выдачи', async () => {
+    const m = manager()
+    await m.handleHook(failure(interrupted()))
+    clock = RESETS_AT + MINUTE
+    await m.handleHook(hook('UserPromptSubmit', 's1', { resumed: true }))
+    await m.handleHook(hook('Stop'))
+    m.noteReply(CHAT)
+    clock += 11 * MINUTE
+    await m.tick()
+    await m.handleHook(hook('Stop', 's1', { stop_hook_active: true }))
+    expect(delivered).toEqual([])
+    expect(reactions()).toContain(`react ${CHAT}:7 👌`)
+  })
+
+  test('лимит после возврата хода хуком Stop: клиент узнаёт о лимите (L1)', async () => {
+    await manager().handleHook(failure(
+      journal([user(tag('7', 'вопрос')), endTurn(), blockedStop(), apiError()])))
+    expect(sends().length).toBe(1)
+    expect(loadState(root)?.entries.length).toBe(1)
+  })
+
+  test('срок сброса в прошлом: одно сообщение без времени, выдачи с паузой', async () => {
+    const m = manager()
+    clock = RESETS_AT + HOUR
+    const path = interrupted()
+    for (let i = 0; i < 3; i += 1) {
+      await m.handleHook(failure(path))
+      await m.tick()
+      clock += MINUTE
+    }
+    expect(sends().length).toBe(1)
+    expect(sends()[0]).toContain('пока неизвестно')
+    expect(delivered).toEqual([])
+    clock += 13 * MINUTE
+    await m.tick()
+    expect(delivered.length).toBe(1)
+    await m.handleHook(failure(path))
+    expect(sends().length).toBe(1)
   })
 
   test('без успешного хода запись живёт сутки после сброса', async () => {
@@ -305,8 +390,50 @@ describe('повторная выдача', () => {
     clock = RESETS_AT + 3 * MINUTE
     await m.tick()
     expect(delivered).toEqual([])
-    await manager().tick()
+    // Новый процесс: сперва даём сессии с --continue продолжить самой.
+    const next = manager()
+    await next.tick()
+    expect(delivered).toEqual([])
+    clock += 3 * MINUTE
+    await next.tick()
     expect(delivered.length).toBe(1)
+  })
+
+  test('перезапуск посреди выданного: без ответа выдаётся снова, с ответом нет', async () => {
+    const m = manager()
+    await m.handleHook(failure(interrupted('7')))
+    clock = RESETS_AT + 3 * MINUTE
+    await m.tick()
+    const second = manager()
+    clock += 3 * MINUTE
+    await second.tick()
+    expect(delivered.length).toBe(2)
+    second.noteReply(CHAT)
+    const third = manager()
+    clock += HOUR
+    await third.tick()
+    expect(delivered.length).toBe(2)
+    expect(reactions()).toContain(`react ${CHAT}:7 👌`)
+  })
+
+  test('выданное упало на другой ошибке: чужой Stop не закрывает, пауза растёт', async () => {
+    const m = manager()
+    await m.handleHook(failure(interrupted()))
+    clock = RESETS_AT + 3 * MINUTE
+    for (const pause of [5, 10, 20]) {
+      await m.tick()
+      const count = delivered.length
+      const path = journal([{ ...user(tag('7', 'вопрос')),
+        timestamp: new Date(clock).toISOString() }])
+      await m.handleHook(failure(path, { error: 'server_error' }))
+      await m.handleHook(hook('Stop'))
+      clock += pause * MINUTE - 1
+      await m.tick()
+      expect(delivered.length).toBe(count)
+      clock += 1
+    }
+    expect(delivered.length).toBe(3)
+    expect(reactions().some((r) => r.endsWith('👌'))).toBe(false)
   })
 
   test('повторно выданное снова упёрлось в лимит: ждёт заново', async () => {
@@ -331,7 +458,11 @@ describe('повторная выдача', () => {
     journal([user('задача'), endTurn()], 's2')
     await m.handleHook(hook('Stop', 's2'))
     expect(loadState(root)?.entries.length).toBe(1)
-    journal([user(tag('7', 'вопрос')), endTurn()], 's2')
+    // Старая запись о том же сообщении не считается: выдано заново оно позже.
+    journal([{ ...user(tag('7', 'вопрос')), timestamp: new Date(clock - 1).toISOString() }], 's2')
+    await m.handleHook(hook('Stop', 's2'))
+    expect(loadState(root)?.entries.length).toBe(1)
+    journal([{ ...user(tag('7', 'вопрос')), timestamp: new Date(clock).toISOString() }], 's2')
     await m.handleHook(hook('Stop', 's2'))
     expect(reactions()).toContain(`react ${CHAT}:7 👌`)
     expect(existsSync(statePath(root))).toBe(false)

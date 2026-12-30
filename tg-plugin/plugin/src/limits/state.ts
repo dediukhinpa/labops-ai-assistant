@@ -16,8 +16,22 @@ const EntrySchema = z.object({
   sessionId: z.string(),
   content: z.string(),
   meta: z.record(z.string()),
+  /** Человеку уже отвечали до сбоя (например, «делаю»): доводим до конца, а не отвечаем снова. */
+  answered: z.boolean(),
+  /** Сессия продолжает ход сама. */
   resuming: z.boolean(),
+  /** Выдано сессии заново. */
   redelivered: z.boolean(),
+  /** Когда выдано заново, мс. */
+  redeliveredAt: z.number(),
+  /** В текущей попытке ответ уже ушёл. */
+  replied: z.boolean(),
+  /** Сколько раз пробовали ответить после лимита: от этого зависит пауза. */
+  attempts: z.number(),
+  /** Раньше этого времени, мс, заново не выдавать. */
+  notBefore: z.number(),
+  /** Ход кончился без ответа: после notBefore выдать заново, хотя запись числится в работе. */
+  stoppedSilent: z.boolean(),
 })
 export type LimitEntry = z.infer<typeof EntrySchema>
 

@@ -15,7 +15,7 @@ import {
   LIMIT_TEXT,
   queued,
   tag,
-  user,
+  replied, user,
 } from './fixtures.js'
 
 const turn = (records: object[], promptId?: string) =>
@@ -67,15 +67,28 @@ describe('findInterruptedTurn', () => {
     }
   })
 
+  test('ответ после сообщения отмечается, неудачный и более ранний — нет', () => {
+    const answered = (records: object[]) =>
+      turn([...records, apiError()]).messages.map((m) => m.answered)
+    expect(answered([user(tag('1', 'a')), ...replied()])).toEqual([true])
+    expect(answered([user(tag('1', 'a')), ...replied('1001', true)])).toEqual([false])
+    expect(answered([user(tag('1', 'a')), ...replied('999')])).toEqual([false])
+    expect(answered([user(tag('1', 'a')), ...replied(), user(tag('2', 'b'))]))
+      .toEqual([true, false])
+  })
+
   test('ход без сообщения из Telegram пуст', () => {
     const result = turn([user(tag('1', 'a')), endTurn(), user('напоминание'), apiError()])
     expect(result.messages).toEqual([])
   })
 
   test('недописанная строка пропускается; hasMessage видит сообщение', () => {
-    const records = parseJournal(`${jsonl([user(tag('5', 'a'))])}{"type":"us`)
+    const records = parseJournal(`${jsonl([
+      { ...user(tag('5', 'a')), timestamp: '2026-12-30T20:00:00.000Z' }])}{"type":"us`)
+    const at = Date.parse('2026-12-30T20:00:00.000Z')
     expect(records.length).toBe(1)
-    expect(hasMessage(records, '1001', '5')).toBe(true)
-    expect(hasMessage(records, '1001', '6')).toBe(false)
+    expect(hasMessage(records, '1001', '5', at)).toBe(true)
+    expect(hasMessage(records, '1001', '5', at + 1)).toBe(false)
+    expect(hasMessage(records, '1001', '6', at)).toBe(false)
   })
 })

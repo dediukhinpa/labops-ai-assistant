@@ -123,7 +123,7 @@ import {
 import { MediaConsent } from './channel/media-consent.js'
 import { createElicitationRelay } from './channel/elicitation.js'
 import { createLimitManager } from './limits/index.js'
-import { gateTelegramMessage } from './telegram/gate.js'
+import { assertAllowedChat, gateTelegramMessage } from './telegram/gate.js'
 import { sendChannelNotification } from './channel/notify.js'
 import { createClientRelayFromEnv } from './telegram/client-relay.js'
 import { createSupportReplyFromEnv, registerSupportReply } from './telegram/support-reply.js'
@@ -718,8 +718,15 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: listTools(localApi, { mediaConsent: mediaConsent !== undefined }),
 }))
 
+// Ответ ушёл в чат: src/limits закрывает прерванное лимитом сообщение (задаётся ниже).
+let noteLimitReply: ((chatId: string) => void) | undefined
+
 mcp.setRequestHandler(CallToolRequestSchema, async (req): Promise<ServerResult> => {
   const result = await callTool(req, toolDeps)
+  const repliedChat = req.params.arguments?.chat_id
+  if (req.params.name === 'reply' && result.isError !== true && repliedChat !== undefined) {
+    noteLimitReply?.(String(repliedChat))
+  }
   // Our internal CallToolResult shape is structurally a subset of the SDK's;
   // we widen explicitly so TS doesn't try to match other ServerResult variants.
   return result as unknown as CallToolResult
@@ -1253,11 +1260,19 @@ const limitManager = codexMode
         if (delivered) scheduleEnsureSubmit(event.content, log)
         return delivered
       },
-      isChatAllowed: chatId => config.allowed_chat_ids.some(c => String(c) === chatId),
+      isChatAllowed: chatId => {
+        try {
+          assertAllowedChat(chatId, config, multichatPolicy)
+          return true
+        } catch {
+          return false
+        }
+      },
       log,
       timeZone: process.env.TELEGRAM_LIMIT_TZ,
     })
 stopLimitManager = limitManager?.start(LIMIT_TICK_MS)
+noteLimitReply = limitManager?.noteReply
 
 /** Отправляет ответ агента без его участия тем же кодом, что у инструмента reply. */
 async function sendFinalReply(chatId: string, text: string): Promise<void> {
@@ -1266,6 +1281,7 @@ async function sendFinalReply(chatId: string, text: string): Promise<void> {
     toolDeps,
   )
   if (result.isError === true) throw new Error('reply tool refused the final message')
+  noteLimitReply?.(chatId)
 }
 
 try {

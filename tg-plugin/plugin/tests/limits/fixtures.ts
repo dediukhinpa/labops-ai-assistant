@@ -23,6 +23,25 @@ export function queued(prompt: string): object {
   return { type: 'attachment', attachment: { type: 'queued_command', prompt } }
 }
 
+/** Успешный вызов reply: вызов и его результат. */
+export function replied(chatId: string = CHAT, isError = false): object[] {
+  return [
+    { type: 'assistant', message: { stop_reason: 'tool_use', content: [{
+      type: 'tool_use', id: 't1', name: 'mcp__labops-channel__reply',
+      input: { chat_id: chatId, text: 'делаю' },
+    }] } },
+    { type: 'user', message: { role: 'user', content: [{
+      type: 'tool_result', tool_use_id: 't1', is_error: isError, content: 'sent',
+    }] } },
+  ]
+}
+
+/** Хук Stop не дал закончить ход. */
+export function blockedStop(): object {
+  return { type: 'user', isMeta: true,
+    message: { role: 'user', content: 'Stop hook feedback:\nОтветь в чат' } }
+}
+
 export function endTurn(): object {
   return {
     type: 'assistant',
