@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 
 import {
   createChoiceDialogRelay,
+  detectLimitWait,
   detectSafeguardPause,
   detectSwitchNotice,
   parseChoiceDialog,
@@ -425,5 +426,83 @@ describe('relay: обычное окно выбора', () => {
       },
     })
     await relay.tick()
+  })
+})
+
+// Окно лимита после перезапуска с --continue (Claude Code 2.1.358, захват стенда).
+const limitWindow = (tail: string) => [
+  '❯ r-one',
+  "  ⎿  You've hit your 5-hour limit · resets 8:08pm (UTC)",
+  '▔'.repeat(80),
+  '  What do you want to do?',
+  '  ❯ 1. Stop and wait for limit to reset',
+  `    2. Wait here, then continue automatically ${tail}`,
+  '    3. Upgrade your plan',
+  '  enter to confirm · esc to cancel',
+].join('\n')
+const LIMIT_AT = limitWindow('at 8:08pm')
+const LIMIT_SHORTLY = limitWindow('shortly')
+const LIMIT_WEEKLY = limitWindow('at Jan 2, 2027, 8:20pm')
+
+describe('relay: окно лимита подписки', () => {
+  test('распознаётся по заголовку и пункту, хвост пункта не меняет отпечаток', () => {
+    const a = parseChoiceDialog(LIMIT_AT)
+    const b = parseChoiceDialog(LIMIT_SHORTLY)
+    expect(a === null ? null : detectLimitWait(a)?.n).toBe(2)
+    expect(parseChoiceDialog(LIMIT_WEEKLY)).not.toBeNull()
+    expect(a?.fingerprint).toBe(b?.fingerprint ?? '')
+    const other = parseChoiceDialog(GENERIC_DIALOG)
+    expect(other === null ? null : detectLimitWait(other)).toBeNull()
+  })
+
+  test('сам выбирает ожидание и никому не пишет', async () => {
+    const h = harness({ initial: LIMIT_AT, afterPress: IDLE })
+    await h.relay.tick()
+    await h.relay.tick()
+    await h.relay.tick()
+    expect(h.pressed).toEqual(['2'])
+    expect(h.sent).toEqual([])
+  })
+
+  test('текст пункта сменился между опросами — нажатие всё равно одно', async () => {
+    const h = harness({ initial: LIMIT_AT, afterPress: IDLE })
+    await h.relay.tick()
+    h.setScreen(LIMIT_SHORTLY)
+    await h.relay.tick()
+    expect(h.pressed).toEqual(['2'])
+  })
+
+  test('окно не закрылось (и сменило хвост) — кнопки оператору, без второго нажатия', async () => {
+    const h = harness({ initial: LIMIT_AT, afterPress: LIMIT_SHORTLY })
+    for (let i = 0; i < 5; i += 1) await h.relay.tick()
+    expect(h.pressed).toEqual(['2'])
+    expect(h.sent.length).toBe(1)
+    expect(h.sent[0]?.buttons.length).toBe(3)
+  })
+
+  test('окно закрылось до нажатия — ничего не жмёт и не шлёт', async () => {
+    const h = harness({ initial: LIMIT_AT })
+    await h.relay.tick()
+    let captures = 0
+    const relay = createChoiceDialogRelay({
+      session: 'labops-developer',
+      recipients: [OPERATOR],
+      log: noopLog,
+      stableTicks: 1,
+      runner: {
+        capturePane: async () => (captures++ === 0 ? LIMIT_AT : IDLE),
+        pressKey: async () => {
+          throw new Error('не должно нажиматься')
+        },
+      },
+      telegramApi: {
+        sendMessage: async () => {
+          throw new Error('не должно отправляться')
+        },
+        editMessageText: async () => {},
+      },
+    })
+    await relay.tick()
+    expect(captures).toBe(2)
   })
 })

@@ -12,7 +12,9 @@
 // нажатая кнопка (или ответ цифрой) нажимает тот же пункт в панели. Пауза по
 // фильтру безопасности — особый случай: пункт «Switch to <модель>» выбирается
 // сам (решение владельца 26.11.2026: агент переключает модель автоматически),
-// оператору приходит уведомление. Переключение, которое сделал сам Claude Code
+// оператору приходит уведомление. Окно лимита подписки («What do you want to do?») тоже
+// закрывается само пунктом «Wait here, then continue automatically», без сообщений: о лимите
+// клиенту пишет src/limits. Переключение, которое сделал сам Claude Code
 // (настройка switchModelsOnFlag), тоже сообщается — один раз на текст плашки.
 //
 // Окна старта сессии (вопрос о каналах разработки, гейт Bypass Permissions,
@@ -80,6 +82,11 @@ const STARTUP_DIALOG_RE = new RegExp([
   'Choose the text style that looks best',
   'Select login method',
 ].join('|'))
+
+// Окно лимита подписки. Хвост пункта меняется на глазах («at 8:08pm» → «shortly»), поэтому
+// в отпечаток окна он не входит: иначе то же окно считалось бы новым.
+const LIMIT_TITLE = 'What do you want to do?'
+const LIMIT_WAIT_RE = /^(Wait here, then continue automatically)\b.*$/
 
 /**
  * Распознаёт окно выбора на экране.
@@ -162,7 +169,10 @@ export function parseChoiceDialog(pane: string): ChoiceDialog | null {
 
   const firstIdx = found.get(1) ?? markerIdx
   const body = lines.slice(ruleIdx + 1, firstIdx).map((l) => l.trim()).filter((l) => l.length > 0)
-  const fingerprint = JSON.stringify([body, options.map((o) => o.label)])
+  const fingerprint = JSON.stringify([
+    body,
+    options.map((o) => o.label.replace(LIMIT_WAIT_RE, '$1')),
+  ])
   return { body, options, selected, bounded: ruleIdx >= 0, fingerprint }
 }
 
@@ -191,6 +201,17 @@ export function detectSafeguardPause(dialog: ChoiceDialog): SafeguardPause | nul
     }
   }
   return null
+}
+
+/**
+ * Это окно лимита подписки? Если да — пункт «ждать здесь и продолжить самому».
+ *
+ * @param dialog - Распознанное окно.
+ * @returns Пункт или `null`.
+ */
+export function detectLimitWait(dialog: ChoiceDialog): ChoiceOption | null {
+  if (!dialog.body.includes(LIMIT_TITLE)) return null
+  return dialog.options.find((o) => LIMIT_WAIT_RE.test(o.label)) ?? null
 }
 
 // Плашка, которую Claude Code закрепляет, переключив модель сам.
@@ -504,6 +525,21 @@ export function createChoiceDialogRelay(deps: ChoiceDialogRelayDeps): ChoiceDial
       await closeMessages(stalePending, 'Окно сменилось другим.')
     }
     pending = null
+
+    const wait = detectLimitWait(dialog)
+    if (wait !== null) {
+      const result = await press(dialog, wait.n)
+      if (result === 'ok') {
+        log.info('choice-dialog: limit window → wait and continue')
+        pending = { id: '', dialog, messages: [], resolved: true }
+        return
+      }
+      // Окно успело закрыться или смениться: следующий опрос посмотрит заново.
+      if (result === 'stale') return
+      log.warn('choice-dialog: limit auto-wait failed, relaying', { result })
+      await relay(dialog, 'Закончился лимит подписки, выбрать ожидание автоматически не вышло')
+      return
+    }
 
     const pause = detectSafeguardPause(dialog)
     if (pause !== null && autoSwitch) {
