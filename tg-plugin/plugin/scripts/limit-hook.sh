@@ -48,7 +48,6 @@ def main():
         value = data.get(key)
         if isinstance(value, str):
             body[key] = value[:MAX_MESSAGE_CHARS] if key == "last_assistant_message" else value
-    body["stop_hook_active"] = data.get("stop_hook_active") is True
     prompt = data.get("prompt")
     body["resumed"] = isinstance(prompt, str) and prompt.startswith(RESUME_PREFIX)
     conn = http.client.HTTPConnection(

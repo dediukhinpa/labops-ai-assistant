@@ -36,7 +36,8 @@ const ENTRY_TTL_MS = 24 * 60 * 60 * 1000
 // Попытка упала не на лимите (сбой сервера, вход): пауза растёт от пяти минут до часа.
 const RETRY_MIN_MS = 5 * 60 * 1000
 const RETRY_MAX_MS = 60 * 60 * 1000
-// Ход кончился без ответа. Обычно его тут же продолжает reply_guard, ждём этого.
+// Ход кончился без ответа. Обычно его тут же продолжает reply_guard, ждём этого. Столько же
+// выданное сообщение задерживает следующее в том же чате.
 const SILENT_STOP_MS = 10 * 60 * 1000
 // Названный срок сброса уже прошёл, а отказ всё ещё идёт: проверяем снова через столько.
 const STALE_RESET_MS = 10 * 60 * 1000
@@ -64,7 +65,7 @@ export interface LimitManagerDeps {
 export interface LimitManager {
   handleHook(request: LimitHookRequest): Promise<LimitHookResponse>
   /** Ответ агента ушёл в чат. Не бросает. */
-  noteReply(chatId: string): void
+  noteReply(chatId: string): Promise<void>
   /** Один такт: повторная выдача и уборка файла. Не бросает. */
   tick(): Promise<void>
   /** Запускает такты; возвращает функцию остановки. */
@@ -82,7 +83,6 @@ function isWaiting(entry: LimitEntry): boolean {
 /** Возвращает запись в ожидание: следующая попытка не раньше `notBefore`. */
 function release(entry: LimitEntry, notBefore: number): void {
   Object.assign(entry, {
-    answered: entry.answered || entry.replied,
     resuming: false,
     redelivered: false,
     replied: false,
@@ -110,6 +110,8 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
   const timeZone = resolveTimeZone(deps.timeZone)
   let ticking = false
+  // Журнал текущей сессии, известен после первого её хука.
+  let transcript: string | undefined
 
   const save = (state: LimitState): void => saveState(stateRoot, state, now())
 
@@ -259,11 +261,12 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
 
     const state = loadState(stateRoot)
     if (state === null) return { status: 'ok' }
-    const ended = state.entries.filter((e) => inTurnOf(e, request.session_id, records))
+    // Ход без ответа уже отмечен: чужие ходы не должны ни закрывать запись, ни двигать срок.
+    const ended = state.entries.filter(
+      (e) => !e.stoppedSilent && inTurnOf(e, request.session_id, records))
     // Выданное заново модель видела отдельным сообщением и ход закончила: дальше как с любым
     // сообщением. Продолжение без ответа — ещё не конец: его может вернуть reply_guard.
-    const done = ended.filter(
-      (e) => e.replied || e.answered || e.redelivered || request.stop_hook_active === true)
+    const done = ended.filter((e) => e.replied || e.answered || e.redelivered)
     for (const entry of ended) {
       if (done.includes(entry)) continue
       entry.stoppedSilent = true
@@ -272,6 +275,8 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
     state.entries = state.entries.filter((e) => !done.includes(e))
     save(state)
     for (const entry of done) await react(entry.chatId, entry.messageId, DONE_REACTION)
+    // Следующее сообщение чата ждало конца этого хода.
+    if (done.length > 0) await tick()
     return { status: 'ok' }
   }
 
@@ -280,9 +285,15 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
     // Срок сброса не проверяем: лимит могли снять раньше (докупили), и тогда ответить на
     // прерванное должен уже этот ход. Не сняли — StopFailure вернёт записи в ожидание.
     if (state === null) return { status: 'ok' }
-    const waiting = state.entries.filter(
-      (e) => e.sessionId === request.session_id && isWaiting(e))
-    if (waiting.length === 0) return { status: 'ok' }
+    // Начался другой ход: ответ в нём уже не относится к ходу, что кончился молча.
+    const silent = state.entries.filter((e) => e.stoppedSilent)
+    for (const entry of silent) release(entry, entry.notBefore)
+    const waiting = state.entries.filter((e) => e.sessionId === request.session_id
+      && isWaiting(e) && (request.resumed === true || now() >= e.notBefore))
+    if (waiting.length === 0) {
+      if (silent.length > 0) save(state)
+      return { status: 'ok' }
+    }
     for (const entry of waiting) {
       entry.resuming = true
       entry.attempts += 1
@@ -299,13 +310,26 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
     save(state)
   }
 
-  const noteReply = (chatId: string): void => {
+  const noteReply = async (chatId: string): Promise<void> => {
     try {
       const state = loadState(stateRoot)
       const active = state?.entries.filter((e) => e.chatId === chatId && !isWaiting(e)) ?? []
       if (state === null || active.length === 0) return
+      // Ход кончился молча, и reply_guard добился ответа: больше ждать нечего.
+      const closed = active.filter((e) => e.stoppedSilent)
       for (const entry of active) entry.replied = true
+      state.entries = state.entries.filter((e) => !closed.includes(e))
       save(state)
+      for (const entry of closed) await react(entry.chatId, entry.messageId, DONE_REACTION)
+
+      // «Ответ уже уходил» пишем, только когда точно ясно, о каком сообщении речь.
+      const [only] = active
+      if (only === undefined || active.length > 1 || closed.length > 0) return
+      if (only.redelivered) {
+        const records = transcript === undefined ? [] : await journal(transcript)
+        if (!hasMessage(records, chatId, only.messageId, only.redeliveredAt)) return
+      }
+      update(only, (e) => { e.answered = true })
     } catch (err) {
       failed('reply mark', err)
     }
@@ -330,8 +354,11 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
       // Перечитываем: пока шла прошлая выдача, хук мог изменить или снять запись.
       const current = loadState(stateRoot)?.entries.find((e) => sameMessage(e, entry))
       if (current === undefined || now() < current.notBefore) continue
-      const silent = current.stoppedSilent && !current.replied
-      if (!isWaiting(current) && !silent) continue
+      if (!isWaiting(current) && !current.stoppedSilent) continue
+      // В чат по одному: иначе не понять, на какое из выданных ушёл ответ.
+      const busy = loadState(stateRoot)?.entries.some((e) => e.chatId === current.chatId
+        && e.redelivered && now() < e.redeliveredAt + SILENT_STOP_MS)
+      if (busy === true) continue
       // Отметка на диске раньше выдачи: сбой посередине не приведёт ко второй выдаче.
       update(current, (e) => {
         release(e, 0)
@@ -359,24 +386,22 @@ export function createLimitManager(deps: LimitManagerDeps): LimitManager {
     }
   }
 
-  // Прошлый процесс не доработал: отвеченное закрываем, остальное снова ждёт. Пауза даёт
-  // сессии, поднятой с --continue, продолжить самой.
+  // Прошлый процесс не доработал: всё незаконченное снова ждёт, даже если ответ уходил — это
+  // могло быть «делаю». Пауза даёт сессии, поднятой с --continue, продолжить самой.
   const restored = loadState(stateRoot)
   const unfinished = restored?.entries.filter((e) => !isWaiting(e)) ?? []
   if (restored !== null && unfinished.length > 0) {
-    const closed = unfinished.filter((e) => e.replied)
     for (const entry of unfinished) release(entry, now() + REDELIVERY_DELAY_MS)
-    restored.entries = restored.entries.filter((e) => !closed.includes(e))
     try {
       save(restored)
     } catch (err) {
       failed('state reset', err)
     }
-    for (const entry of closed) void react(entry.chatId, entry.messageId, DONE_REACTION)
   }
 
   return {
     handleHook: async (request) => {
+      transcript = request.transcript_path
       if (request.event === 'StopFailure') return onFailure(request)
       if (request.event === 'Stop') return onStop(request)
       return onPrompt(request)

@@ -145,9 +145,11 @@ function blocksOf(record: JournalRecord): unknown[] {
   return Array.isArray(content) ? content : []
 }
 
-function isBlockedStop(record: JournalRecord | undefined): boolean {
-  return record?.type === 'user'
-    && textOf(record.message?.content).startsWith(BLOCKED_STOP_PREFIX)
+// Между концом хода и записью о блокировке бывают служебные записи (mode, last-prompt).
+function isStopBlocked(records: JournalRecord[], endIdx: number): boolean {
+  const next = records.slice(endIdx + 1).find((r) => r.type === 'user' || r.type === 'assistant')
+  return next?.type === 'user'
+    && textOf(next.message?.content).startsWith(BLOCKED_STOP_PREFIX)
 }
 
 function isTurnEnd(record: JournalRecord): boolean {
@@ -201,7 +203,7 @@ export function findInterruptedTurn(
   for (let i = end - 1; i >= 0; i -= 1) {
     const record = records[i]
     if (record === undefined) break
-    if (isTurnEnd(record) && !isBlockedStop(records[i + 1])) break
+    if (isTurnEnd(record) && !isStopBlocked(records, i)) break
     for (const block of blocksOf(record)) {
       // Идём с конца: результат инструмента встречается раньше самого вызова.
       const result = ToolResultSchema.safeParse(block)

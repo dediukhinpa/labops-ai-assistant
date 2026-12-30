@@ -119,7 +119,7 @@ describe('limit-hook.sh', () => {
           prompt_id: 'p1',
           error: 'rate_limit',
           last_assistant_message: failure.last_assistant_message,
-          resumed: false, stop_hook_active: false,
+          resumed: false,
         },
       },
     ])
@@ -133,9 +133,7 @@ describe('limit-hook.sh', () => {
       prompt: PROMPT,
     })
     expect(res).toMatchObject({ code: 0, out: 'ответь на 5, 7\n' })
-    expect(seen[0]?.body).toEqual({
-      event: 'UserPromptSubmit', session_id: 's1', resumed: false, stop_hook_active: false,
-    })
+    expect(seen[0]?.body).toEqual({ event: 'UserPromptSubmit', session_id: 's1', resumed: false })
   })
 
   test('UserPromptSubmit после сброса лимита: resumed=true', async () => {

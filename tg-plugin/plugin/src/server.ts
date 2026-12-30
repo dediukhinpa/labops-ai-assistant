@@ -719,13 +719,13 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
 }))
 
 // Ответ ушёл в чат: src/limits закрывает прерванное лимитом сообщение (задаётся ниже).
-let noteLimitReply: ((chatId: string) => void) | undefined
+let noteLimitReply: ((chatId: string) => Promise<void>) | undefined
 
 mcp.setRequestHandler(CallToolRequestSchema, async (req): Promise<ServerResult> => {
   const result = await callTool(req, toolDeps)
   const repliedChat = req.params.arguments?.chat_id
   if (req.params.name === 'reply' && result.isError !== true && repliedChat !== undefined) {
-    noteLimitReply?.(String(repliedChat))
+    await noteLimitReply?.(String(repliedChat))
   }
   // Our internal CallToolResult shape is structurally a subset of the SDK's;
   // we widen explicitly so TS doesn't try to match other ServerResult variants.
@@ -1281,7 +1281,7 @@ async function sendFinalReply(chatId: string, text: string): Promise<void> {
     toolDeps,
   )
   if (result.isError === true) throw new Error('reply tool refused the final message')
-  noteLimitReply?.(chatId)
+  await noteLimitReply?.(chatId)
 }
 
 try {
