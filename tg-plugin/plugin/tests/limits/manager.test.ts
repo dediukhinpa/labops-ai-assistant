@@ -295,7 +295,7 @@ describe('Stop и UserPromptSubmit', () => {
   test('лимит после возврата хода хуком Stop: клиент узнаёт о лимите (L1)', async () => {
     await manager().handleHook(failure(
       journal([
-        user(tag('7', 'вопрос')), endTurn(), { type: 'mode' }, blockedStop(), apiError()])))
+        user(tag('7', 'вопрос')), endTurn(), endTurn(), { type: 'mode' }, blockedStop(), apiError()])))
     expect(sends().length).toBe(1)
     expect(loadState(root)?.entries.length).toBe(1)
   })

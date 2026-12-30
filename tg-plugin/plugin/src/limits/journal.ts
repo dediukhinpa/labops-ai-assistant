@@ -145,9 +145,11 @@ function blocksOf(record: JournalRecord): unknown[] {
   return Array.isArray(content) ? content : []
 }
 
-// Между концом хода и записью о блокировке бывают служебные записи (mode, last-prompt).
+// Между концом хода и записью о блокировке бывают служебные записи (mode, last-prompt), а сам
+// конец хода может занимать несколько записей: размышление и текст, обе с end_turn.
 function isStopBlocked(records: JournalRecord[], endIdx: number): boolean {
-  const next = records.slice(endIdx + 1).find((r) => r.type === 'user' || r.type === 'assistant')
+  const next = records.slice(endIdx + 1).find(
+    (r) => r.type === 'user' || (r.type === 'assistant' && r.message?.stop_reason !== 'end_turn'))
   return next?.type === 'user'
     && textOf(next.message?.content).startsWith(BLOCKED_STOP_PREFIX)
 }
