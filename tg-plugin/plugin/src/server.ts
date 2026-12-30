@@ -122,6 +122,7 @@ import {
 } from './telegram/handlers.js'
 import { MediaConsent } from './channel/media-consent.js'
 import { createElicitationRelay } from './channel/elicitation.js'
+import { createLimitManager } from './limits/index.js'
 import { gateTelegramMessage } from './telegram/gate.js'
 import { sendChannelNotification } from './channel/notify.js'
 import { createClientRelayFromEnv } from './telegram/client-relay.js'
@@ -1086,6 +1087,7 @@ bot.catch(err => {
 // ─────────────────────────────────────────────────────────────────────
 
 let shuttingDown = false
+let stopLimitManager: (() => void) | undefined
 let poller: TelegramPoller | undefined
 let webhookHandle: WebhookServerHandle | null = null
 let codexDriver: CodexDriver | undefined
@@ -1098,6 +1100,7 @@ function shutdown(exitCode = 0): void {
   log.info('shutting down', { exit_code: exitCode })
   // Останавливаем опрос окон: на выходе нажимать в панели уже некому и незачем.
   stopChoiceDialog?.()
+  stopLimitManager?.()
 
   // Best-effort: clean up any pulsing status messages so the chat doesn't
   // show a stale "Печатает..." after the bot dies. Errors are swallowed
@@ -1236,6 +1239,26 @@ const mcpHttp = codexMode
     })
   : undefined
 
+// Лимит подписки Claude: сообщение клиенту и ответ после сброса (см. src/limits). Только
+// Claude: у Codex нет этих хуков и каналов. Пояс времени в тексте — TELEGRAM_LIMIT_TZ.
+const LIMIT_TICK_MS = 30_000
+const limitManager = codexMode
+  ? undefined
+  : createLimitManager({
+      stateRoot: statePaths.root,
+      telegramApi,
+      statusManager,
+      deliver: async event => {
+        const delivered = await sendChannelNotification(mcp, event, log)
+        if (delivered) scheduleEnsureSubmit(event.content, log)
+        return delivered
+      },
+      isChatAllowed: chatId => config.allowed_chat_ids.some(c => String(c) === chatId),
+      log,
+      timeZone: process.env.TELEGRAM_LIMIT_TZ,
+    })
+stopLimitManager = limitManager?.start(LIMIT_TICK_MS)
+
 /** Отправляет ответ агента без его участия тем же кодом, что у инструмента reply. */
 async function sendFinalReply(chatId: string, text: string): Promise<void> {
   const result = await callTool(
@@ -1271,6 +1294,7 @@ try {
       telegramApi.setMessageReaction(chatId, messageId, emoji),
     sendReply: sendFinalReply,
     elicitation,
+    ...(limitManager !== undefined ? { limitHook: limitManager.handleHook } : {}),
   })
 } catch (err) {
   log.error('webhook server failed to start', {

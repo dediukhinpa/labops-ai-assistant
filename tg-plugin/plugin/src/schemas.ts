@@ -405,3 +405,15 @@ export const RequestMediaConsentArgsSchema = z.object({
   reason: z.string().max(500).optional(),
 })
 export type RequestMediaConsentArgs = z.infer<typeof RequestMediaConsentArgsSchema>
+
+// POST /hooks/limit: тело от scripts/limit-hook.sh (StopFailure, Stop, UserPromptSubmit).
+export const LimitHookRequestSchema = z.object({
+  event: z.enum(['StopFailure', 'Stop', 'UserPromptSubmit']),
+  session_id: z.string().min(1),
+  transcript_path: z.string().min(1),
+  prompt_id: z.string().optional(),
+  error: z.string().optional(),
+  last_assistant_message: z.string().optional(),
+  resumed: z.boolean().optional(),
+})
+export type LimitHookRequest = z.infer<typeof LimitHookRequestSchema>

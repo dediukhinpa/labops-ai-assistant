@@ -34,9 +34,11 @@ import {
   type ClaudeHookPayload,
   type WebhookPayload,
   ElicitationRouteRequestSchema,
+  LimitHookRequestSchema,
 } from '../schemas.js'
 import { sendChannelNotification, normalizeMeta } from '../channel/notify.js'
 import type { ElicitationRelay } from '../channel/elicitation.js'
+import type { LimitManager } from '../limits/index.js'
 import { toActivityEvent, toTodoWriteEvent } from '../hooks/claude-events.js'
 import type {
   AskUserQuestionRelay,
@@ -64,6 +66,8 @@ const REACT_BODY_LIMIT_BYTES = 4 * 1024
 const REPLY_BODY_LIMIT_BYTES = 256 * 1024
 // Сколько последних досланных ответов помнить, чтобы не отправить их дважды.
 const MAX_DELIVERED_KEYS = 200
+// Тело хука лимита: пути, идентификаторы и строка ошибки.
+const LIMIT_BODY_LIMIT_BYTES = 64 * 1024
 const DEFAULT_AGENT_ID = 'labops-channel'
 
 // Margin added on top of the configured AskUserQuestion timeout to set
@@ -185,6 +189,8 @@ export interface WebhookDeps {
   sendReply?: (chatId: string, text: string) => Promise<void>
   // Релей запросов MCP elicitation (маршрут /hooks/elicitation). Нет - маршрут отвечает 503.
   elicitation?: ElicitationRelay
+  // Лимит подписки (маршрут /hooks/limit). Нет - маршрут отвечает 503.
+  limitHook?: LimitManager['handleHook']
   // Харнес Codex: инструменты канала по MCP over HTTP (маршрут /mcp), см.
   // harness/codex/mcp-http.ts. Доступ проверяет сам обработчик (loopback + свой токен).
   mcpHttp?: (req: IncomingMessage, res: ServerResponse) => Promise<void>
@@ -460,6 +466,11 @@ async function handleRequest(
 
   if (method === 'POST' && path === '/hooks/reply') {
     await handleReplyFallback(req, res, deps, webhookToken)
+    return
+  }
+
+  if (method === 'POST' && path === '/hooks/limit') {
+    await handleLimitHook(req, res, deps, webhookToken)
     return
   }
 
@@ -860,6 +871,39 @@ async function handleReplyFallback(
     message_id: messageId,
   })
   reply(res, 200, { status: 'delivered' })
+}
+
+// POST /hooks/limit: StopFailure, Stop и UserPromptSubmit от scripts/limit-hook.sh.
+async function handleLimitHook(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: WebhookDeps,
+  webhookToken: string | undefined,
+): Promise<void> {
+  const { log, limitHook } = deps
+
+  if (!authGate(req, res, webhookToken)) return
+  if (!limitHook) {
+    reply(res, 503, { status: 'limits_unavailable' })
+    return
+  }
+
+  const parsed = await readJsonBody(
+    req,
+    res,
+    log,
+    LIMIT_BODY_LIMIT_BYTES,
+    LimitHookRequestSchema,
+    'limit',
+  )
+  if (!parsed.ok) return
+
+  try {
+    reply(res, 200, { ...(await limitHook(parsed.value)) })
+  } catch (err) {
+    log.warn('limit hook failed', { error: err instanceof Error ? err.message : String(err) })
+    reply(res, 500, { error: 'limit hook failed' })
+  }
 }
 
 /**

@@ -239,6 +239,10 @@ So the user can see the agent is alive and working:
 
 This is noticeably more responsive than "eyes-on-read" on the actual read event. The ✅/❌ symbols are **not** in Telegram's reaction whitelist — we use 👀/👌.
 
+## Subscription limit notice
+
+When a turn started from Telegram hits the Claude subscription limit, the chat gets one message saying which limit it is and when it resets, and the interrupted message is marked 😴; after the reset the session continues by itself, and if it has not done so within three minutes the plugin delivers the interrupted messages again; 👌 follows the answer. The time in the message uses the `TELEGRAM_LIMIT_TZ` time zone (an IANA name such as `Europe/Moscow`), by default the server's zone. It works through `scripts/limit-hook.sh`, which `session-exec.sh` of agent-architecture registers at agent start; Claude harness only.
+
 ## Voice and media
 
 - **Incoming voice/audio** is downloaded into the state dir's inbox and transcribed; the agent receives the text. Transcription is done by the local `voice-transcriber` service (faster-whisper on the same host, see `voice-transcriber/` in the monorepo); audio is never sent to an external service. Without the service the message carries a short "transcription unavailable" note.
