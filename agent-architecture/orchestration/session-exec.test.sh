@@ -120,7 +120,7 @@ hooks = data["hooks"]
 assert data["model"] == "m" and hooks["PreCompact"] == [], data
 assert hooks["Stop"][0]["hooks"][0]["command"] == "bash stop.sh", hooks
 assert hooks["StopFailure"][0]["hooks"][0]["command"] == "bash my-limit-hook.sh", hooks
-for event, matcher in (("StopFailure", "rate_limit"), ("Stop", "*"), ("UserPromptSubmit", "*")):
+for event, matcher in (("StopFailure", "*"), ("Stop", "*"), ("UserPromptSubmit", "*")):
     found = [(g, h) for g in hooks[event] for h in g["hooks"]
              if "/scripts/limit-hook.sh" in h["command"]]
     assert len(found) == 1, (event, found)

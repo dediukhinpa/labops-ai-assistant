@@ -103,7 +103,8 @@ if [ -f "$AGENT_WORKSPACE/settings.json" ]; then
 import copy, json, os, shutil, sys
 MARK = "/scripts/limit-hook.sh"
 TIMEOUT_S = 5
-EVENTS = {"StopFailure": "rate_limit", "Stop": "*", "UserPromptSubmit": "*"}
+EVENTS = ("StopFailure", "Stop", "UserPromptSubmit")
+MATCHER = "*"
 path, script = os.path.realpath(sys.argv[1]), sys.argv[2]
 with open(path, encoding="utf-8") as fh:
     data = json.load(fh)
@@ -131,7 +132,7 @@ entry = {"type": "command", "command": f"bash {quoted}", "timeout": TIMEOUT_S}
 installed = os.path.isfile(script)
 
 for event in list(dict.fromkeys([*hooks, *(EVENTS if installed else ())])):
-    matcher = EVENTS.get(event) if installed else None
+    wanted = installed and event in EVENTS
     groups, placed, touched = [], False, False
     for group in hooks.get(event, []):
         inner = []
@@ -139,17 +140,18 @@ for event in list(dict.fromkeys([*hooks, *(EVENTS if installed else ())])):
             if not ours(hook):
                 inner.append(hook)
                 continue
-            # Оставляем одну запись на своём месте; matcher важен только для StopFailure.
-            fits = event != "StopFailure" or group.get("matcher") == matcher
-            if matcher and fits and not placed:
+            # Оставляем одну запись на своём месте. StopFailure нужен на любой сбой, не только
+            # на лимит: продолжение после лимита может упасть на другой ошибке.
+            fits = event != "StopFailure" or group.get("matcher") == MATCHER
+            if wanted and fits and not placed:
                 inner.append({**hook, **entry})
                 placed = True
             else:
                 touched = True
         if inner or not group["hooks"]:
             groups.append({**group, "hooks": inner})
-    if matcher and not placed:
-        groups.append({"matcher": matcher, "hooks": [dict(entry)]})
+    if wanted and not placed:
+        groups.append({"matcher": MATCHER, "hooks": [dict(entry)]})
         touched = True
     if groups:
         hooks[event] = groups
