@@ -93,6 +93,84 @@ if "switchModelsOnFlag" not in data:
 PY
 fi
 
+# Хуки уведомления о лимите подписки. Скрипт едет вместе с копией плагина (cwd панели), поэтому
+# в шаблоне settings.json их нет: копия без скрипта не должна получить ни одной нашей записи.
+# Свои записи узнаём по пути scripts/limit-hook.sh, чужие не трогаем; незнакомый вид hooks —
+# файл не меняем. Идёт до копии pii-direct, чтобы хуки попали и в неё.
+if [ -f "$AGENT_WORKSPACE/settings.json" ]; then
+  python3 -I - "$AGENT_WORKSPACE/settings.json" "$PWD/scripts/limit-hook.sh" <<'PY' \
+    || echo "session-exec: не удалось зарегистрировать limit-hook.sh в settings.json" >&2
+import copy, json, os, shutil, sys
+MARK = "/scripts/limit-hook.sh"
+TIMEOUT_S = 5
+EVENTS = {"StopFailure": "rate_limit", "Stop": "*", "UserPromptSubmit": "*"}
+path, script = os.path.realpath(sys.argv[1]), sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    data = json.load(fh)
+
+
+def known_shape(hooks):
+    return isinstance(hooks, dict) and all(
+        isinstance(groups, list) and all(
+            isinstance(g, dict) and isinstance(g.get("hooks"), list)
+            and all(isinstance(h, dict) for h in g["hooks"])
+            for g in groups)
+        for groups in hooks.values())
+
+
+def ours(hook):
+    return isinstance(hook.get("command"), str) and MARK in hook["command"]
+
+
+if not isinstance(data, dict) or not known_shape(data.get("hooks", {})):
+    sys.exit("hooks в settings.json неожиданного вида, файл не меняем")
+before = copy.deepcopy(data)
+hooks = data.get("hooks", {})
+quoted = "'" + script.replace("'", "'\\''") + "'"
+entry = {"type": "command", "command": f"bash {quoted}", "timeout": TIMEOUT_S}
+installed = os.path.isfile(script)
+
+for event in list(dict.fromkeys([*hooks, *(EVENTS if installed else ())])):
+    matcher = EVENTS.get(event) if installed else None
+    groups, placed, touched = [], False, False
+    for group in hooks.get(event, []):
+        inner = []
+        for hook in group["hooks"]:
+            if not ours(hook):
+                inner.append(hook)
+                continue
+            # Оставляем одну запись на своём месте; matcher важен только для StopFailure.
+            fits = event != "StopFailure" or group.get("matcher") == matcher
+            if matcher and fits and not placed:
+                inner.append({**hook, **entry})
+                placed = True
+            else:
+                touched = True
+        if inner or not group["hooks"]:
+            groups.append({**group, "hooks": inner})
+    if matcher and not placed:
+        groups.append({"matcher": matcher, "hooks": [dict(entry)]})
+        touched = True
+    if groups:
+        hooks[event] = groups
+    elif touched:
+        del hooks[event]
+
+if hooks:
+    data["hooks"] = hooks
+elif before.get("hooks"):
+    del data["hooks"]
+
+if data != before:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    shutil.copymode(path, tmp)
+    os.replace(tmp, path)
+PY
+fi
+
 # Напрямую (pii-proxy не ответил на старте): та же настройка без ANTHROPIC_BASE_URL, иначе
 # claude ходил бы в мёртвый прокси. Копию пересобираем на каждом старте из settings.json, чтобы
 # хуки и модель не расходились с оригиналом; адрес из окружения тоже убираем. Через прокси

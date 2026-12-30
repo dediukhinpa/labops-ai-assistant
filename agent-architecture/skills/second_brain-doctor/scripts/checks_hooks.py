@@ -71,6 +71,10 @@ _INTERPRETERS = frozenset(
     {"bash", "sh", "zsh", "python", "python3", "node", "env"}
 )
 
+# Служебные хуки, которые дописывает не шаблон, а запуск агента (session-exec.sh). Они стоят
+# рядом с ожидаемыми и не должны ни засчитываться вместо них, ни считаться чужим именем.
+_AUXILIARY_SCRIPTS = frozenset({"limit-hook.sh"})
+
 # RED / secret-bearing path patterns that must NEVER be chmod'd by the autofix.
 _RED_BASENAMES = frozenset({"CLAUDE.md", "rules.md", "USER.md", ".env"})
 _SECRET_SUFFIXES = (".key", ".pem")
@@ -766,6 +770,9 @@ def run_checks(ctx: "DoctorContext") -> list[CheckResult]:
     expected_events = manifest.expected_events if not manifest.error else []
     entries_by_event: dict[str, list[HookEntry]] = {}
     for e in entries:
+        script = _resolve_command_path(e.command, placeholders)
+        if script is not None and script.name in _AUXILIARY_SCRIPTS:
+            continue
         entries_by_event.setdefault(e.event, []).append(e)
 
     # --- C025 expected_events_registered -----------------------------------

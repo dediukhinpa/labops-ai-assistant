@@ -882,6 +882,37 @@ class TestHooksPhase5:
             f"{registered.message}"
         )
 
+    def test_limit_hook_is_neither_a_substitute_nor_a_mismatch(self, monkeypatch, tmp_path):
+        # limit-hook.sh дописывает session-exec.sh: он не должен менять выводы об ожидаемых хуках.
+        self._isolated_home(monkeypatch)
+        limit = {"type": "command", "command": "bash '/p/a b/scripts/limit-hook.sh'"}
+        scripts = {
+            "SessionStart": "session-start-hook.sh",
+            "Stop": "stop-hook.sh",
+            "PreCompact": "precompact-hook.sh",
+        }
+        hooks = {
+            event: [{"hooks": [{"type": "command", "command": f"bash /h/{name}"}]}]
+            for event, name in scripts.items()
+        }
+        for event in ("Stop", "StopFailure", "UserPromptSubmit"):
+            hooks.setdefault(event, []).append({"hooks": [limit]})
+        settings = tmp_path / "settings.json"
+
+        settings.write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+        results = _HOOKS.run_checks(self._ctx(tmp_path))
+        for name in ("hook_script_basename_matches_manifest", "hook_event_names_valid"):
+            check = _result_by_suffix(results, name)
+            assert check is not None and check.status == "pass", check
+
+        # Без stop-hook одна наша запись не делает событие Stop «подключённым».
+        hooks["Stop"] = [{"hooks": [limit]}]
+        settings.write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+        results = _HOOKS.run_checks(self._ctx(tmp_path))
+        registered = _result_by_suffix(results, "expected_events_registered")
+        assert registered is not None and registered.status == "fail", registered
+        assert "Stop" in registered.message
+
     def test_resolve_command_path_bare_and_quoted(self):
         # C026/C031 path resolution: bare $HOME and ${VAR}, quoted command, and
         # an interpreter-prefixed command must all yield the script path.
